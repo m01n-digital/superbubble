@@ -9,6 +9,11 @@ ROOT="$(cd "$HERE/../.." && pwd)"
 OUT="${1:-/tmp/superbubble-work/notchcheck/notch-beleg.png}"
 WORK="${2:-/tmp/superbubble-work/notchcheck/notch-beleg}"
 BEFORE="${3:-7103c07}"
+# Interner Beleg: braucht nicht veröffentlichte Entwicklungsstände (nicht im öffentlichen Prüfangebot).
+for c in 489d38a "$BEFORE"; do
+  git -C "$ROOT" cat-file -e "$c" 2>/dev/null || {
+    echo "notchcheck/beleg.sh: Vorher/Nachher-Beleg gegen den Entwicklungsstand $c, der nicht Teil dieses Repositorys ist (interne Prüfung)." >&2; exit 3; }
+done
 mkdir -p "$WORK/src" "$WORK/frames" "$WORK/vorher"
 cp "$HERE/main.swift" "$WORK/src/main.swift"
 git -C "$ROOT" show "489d38a:Resources/Shaders.metal" > "$WORK/Shaders-referenz.metal"

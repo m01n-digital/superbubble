@@ -44,6 +44,9 @@ case "${1:-}" in
   belly)
     case "$WORK" in /tmp/?*|/private/tmp/?*) ;; *) echo "Bauch-Prüfung benötigt einen temporären Arbeitsordner." >&2; exit 2 ;; esac
     ROOT="$(cd "$HERE/../.." && pwd)"
+    # Interne Regressionsprüfung gegen den nicht veröffentlichten Entwicklungsstand 67941cd (nicht im öffentlichen Prüfangebot).
+    git -C "$ROOT" cat-file -e 67941cd:Resources/Shaders.metal 2>/dev/null || {
+      echo "fixcheck belly: braucht den Entwicklungsstand 67941cd, der nicht Teil dieses Repositorys ist (interne Prüfung)." >&2; exit 3; }
     git -C "$ROOT" show 67941cd:Resources/Shaders.metal > "$WORK/belly-reference.metal"
     "${SWIFTC[@]}" "${APPFILES[@]}" "$(prep belly belly_main.swift)" -o "$WORK/bellycheck" "${APPFW[@]}"
     "$WORK/bellycheck" "$ROOT/Resources" "$WORK/belly-reference.metal" "$WORK" ;;

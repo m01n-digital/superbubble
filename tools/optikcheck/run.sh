@@ -9,6 +9,8 @@
 #     Probelauf (ScreenCaptureKit wird nie aufgerufen, kein Systemdialog).
 #  5. Quellprüfung: ScreenCaptureKit und Rechte-Anfrage nur in BackdropCapture.swift, nie im Testlauf.
 # Aufruf: run.sh [arbeitsordner] [referenz-commit]        Belege: run.sh belege [ausgabeordner]
+# Der Vergleichslauf (check) ist eine interne Regressionsprüfung: Er braucht die nicht veröffentlichten Entwicklungsstände
+# a3bdfb6 und 4e367fe sowie F3.metal und ist nicht Teil des öffentlichen Prüfangebots. `run.sh belege` braucht nichts davon.
 set -euo pipefail
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ROOT="$(cd "$HERE/../.." && pwd)"
@@ -19,8 +21,15 @@ REF="${2:-a3bdfb6}"
 case "$WORK" in /tmp/?*|/private/tmp/?*) ;; *) echo "FEHLER: Arbeitsordner muss unter /tmp liegen: $WORK" >&2; exit 2 ;; esac
 mkdir -p "$WORK/src"
 cp "$HERE/main.swift" "$WORK/src/main.swift"   # Anweisungen auf oberster Ebene nur in main.swift erlaubt
-git -C "$ROOT" show "$REF:Resources/Shaders.metal" > "$WORK/Shaders-referenz.metal"
-git -C "$ROOT" show "4e367fe:Resources/Shaders.metal" > "$WORK/Shaders-D1.metal"
+if [[ "$MODE" == check ]]; then
+  for c in "$REF" 4e367fe; do
+    git -C "$ROOT" cat-file -e "$c:Resources/Shaders.metal" 2>/dev/null || {
+      echo "optikcheck: Der Vergleichslauf braucht den Entwicklungsstand $c, der nicht Teil dieses Repositorys ist (interne Prüfung)." >&2
+      echo "            Ohne Entwicklungs-Historie verfügbar: run.sh belege [ausgabeordner]" >&2; exit 3; }
+  done
+  git -C "$ROOT" show "$REF:Resources/Shaders.metal" > "$WORK/Shaders-referenz.metal"
+  git -C "$ROOT" show "4e367fe:Resources/Shaders.metal" > "$WORK/Shaders-D1.metal"
+fi
 swiftc -O -swift-version 5 -target arm64-apple-macos14.0 "$ROOT/Sources/BubbleSim.swift" "$ROOT/Sources/L10n.swift" "$ROOT/Sources/OverlayController.swift" \
   "$ROOT/Sources/BubbleRenderer.swift" "$ROOT/Sources/MacCapability.swift" "$ROOT/Sources/BackdropCapture.swift" \
   "$ROOT/Sources/MemoryDefaults.swift" "$HERE/d2.swift" "$HERE/surfaces.swift" "$HERE/belege.swift" "$WORK/src/main.swift" -o "$WORK/optikcheck" \

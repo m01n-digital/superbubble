@@ -9,6 +9,11 @@ ROOT="$(cd "$HERE/../.." && pwd)"
 OUT="${1:-/tmp/superbubble-work/randschattencheck/belege}"
 WORK="${2:-/tmp/superbubble-work/randschattencheck/beleglauf}"
 REF="${3:-c76578b}"
+# Interner Beleg: braucht nicht veröffentlichte Entwicklungsstände (nicht im öffentlichen Prüfangebot).
+for c in "$REF" 23e486a; do
+  git -C "$ROOT" cat-file -e "$c" 2>/dev/null || {
+    echo "randschattencheck/beleg.sh: Vorher/Nachher-Beleg gegen den Entwicklungsstand $c, der nicht Teil dieses Repositorys ist (interne Prüfung)." >&2; exit 3; }
+done
 mkdir -p "$WORK/src" "$WORK/frames"
 cp "$HERE/main.swift" "$WORK/src/main.swift"
 git -C "$ROOT" show "$REF:Resources/Shaders.metal" > "$WORK/Shaders-referenz.metal"

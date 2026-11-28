@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Positions-Gegenprobe (ohne App-Start; Teil 1 und 2 ohne Fenster):
-#  1. unten-rechts bitgleich: dasselbe Ausdrucks-Szenario durch BubbleSim vom Referenzstand (vor den 8 Positionen, Git)
-#     und vom aktuellen Stand; alle Original-Uniforms (25 float4) müssen in jedem Frame Bit für Bit gleich sein.
+#  1. unten-rechts bitgleich: dasselbe Ausdrucks-Szenario durch BubbleSim vom Referenzstand (Git, Standard: veröffentlichter
+#     Stand 0.3.1, Commit 5f87529) und vom aktuellen Stand; alle Original-Uniforms (25 float4) müssen in jedem Frame Bit für Bit gleich sein.
 #     Der aktuelle Stand läuft dafür mit Original-Ursprung der Sprach-Ripples (-D NEU_API); die Mund-Ripples prüft
 #     tools/mundwellencheck, das Umziehen tools/umziehcheck.
 #  2. Geometrie aller 8 Positionen (Panel, Kante, Bildschirmwechsel, Gesicht, Symbole, Wut-Ader/Dampf, Ziehen).
@@ -11,12 +11,20 @@ set -euo pipefail
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ROOT="$(cd "$HERE/../.." && pwd)"
 WORK="${1:-/tmp/superbubble-work/positionscheck}"
-REF="${2:-3b0199c}"
+REF="${2:-5f87529}"
+git -C "$ROOT" cat-file -e "$REF:Sources/BubbleSim.swift" 2>/dev/null || {
+  echo "FEHLER: Referenzstand $REF ist in diesem Repository nicht vorhanden. Einen vorhandenen Commit als 2. Argument angeben." >&2; exit 3; }
 mkdir -p "$WORK/ref" "$WORK/neu" "$WORK/geo"
 git -C "$ROOT" show "$REF:Sources/BubbleSim.swift" > "$WORK/ref/BubbleSim.swift"
+# Referenzstände ab den 8 Positionen brauchen L10n.swift (aus demselben Stand), ab den Mund-Ripples die neue API (-D NEU_API).
+REF_SRC=("$WORK/ref/BubbleSim.swift"); REF_FLAGS=()
+if grep -q 'L10n\.' "$WORK/ref/BubbleSim.swift"; then
+  git -C "$ROOT" show "$REF:Sources/L10n.swift" > "$WORK/ref/L10n.swift"; REF_SRC+=("$WORK/ref/L10n.swift")
+fi
+grep -q 'speechRipplesAtMouth' "$WORK/ref/BubbleSim.swift" && REF_FLAGS=(-D NEU_API)
 cp "$HERE/trace_main.swift" "$WORK/ref/main.swift"
 cp "$HERE/trace_main.swift" "$WORK/neu/main.swift"
-swiftc -O -swift-version 5 "$WORK/ref/BubbleSim.swift" "$WORK/ref/main.swift" -o "$WORK/ref/trace"
+swiftc -O -swift-version 5 "${REF_FLAGS[@]+"${REF_FLAGS[@]}"}" "${REF_SRC[@]}" "$WORK/ref/main.swift" -o "$WORK/ref/trace"
 swiftc -O -swift-version 5 -D NEU_API "$ROOT/Sources/BubbleSim.swift" "$ROOT/Sources/L10n.swift" "$WORK/neu/main.swift" -o "$WORK/neu/trace"
 "$WORK/ref/trace" "$WORK/ref/trace.txt"
 "$WORK/neu/trace" "$WORK/neu/trace.txt"

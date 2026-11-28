@@ -64,7 +64,8 @@ echo "Quellen-Snapshot: $SNAP_ID ($(wc -l < "$RUN/source-hashes-snapshot.txt" | 
 
 # 3. Native-Build aus dem Snapshot in eigenen Ausgabeordner
 NATIVE_OUT="$RUN/native-candidate"
-LAB_OUT_DIR="$NATIVE_OUT" bash "$SNAP/build.sh"
+# Ohne Engine bauen (der Snapshot enthält kein Packaging/); Engine und Hinweise kommen in Schritt 4 dazu.
+SUPERBUBBLE_ENGINE="" LAB_OUT_DIR="$NATIVE_OUT" bash "$SNAP/build.sh"
 BUILT="$NATIVE_OUT/$APP_NAME"
 [[ -x "$BUILT/Contents/MacOS/$EXE" ]] || { echo "FEHLER: Native-Build lieferte kein $EXE" >&2; exit 4; }
 
@@ -76,25 +77,7 @@ ditto "$BUILT" "$APP"
 cp "$ENGINE" "$APP/Contents/MacOS/whisper-server"
 chmod 755 "$APP/Contents/MacOS/whisper-server"
 NOTICES="$APP/Contents/Resources/THIRD-PARTY-NOTICES.txt"
-{
-  echo "Superbubble: Hinweise zu enthaltenen Drittkomponenten"
-  echo
-  echo "Contents/MacOS/whisper-server ist ein statischer Build von whisper.cpp $(head -1 "$WORK/engine/engine-manifest.txt" | cut -d' ' -f2-)"
-  echo "(https://github.com/ggml-org/whisper.cpp) inklusive ggml, cpp-httplib 0.20.0, nlohmann/json 3.11.2,"
-  echo "miniaudio 0.11.24 und stb_vorbis 1.22 (beide wahlweise Public Domain / MIT-0)."
-  echo "Contents/Resources/ggml-silero-v6.2.0.bin ist das Silero-VAD-Modell v6.2.0 (MIT, siehe ggml-silero-v6.2.0.LICENSE.txt)."
-  echo "Die Whisper-Sprachmodelle (ggml-Fassung) sind nicht enthalten; die App lädt das gewählte Modell erst auf Klick von"
-  echo "https://huggingface.co/ggerganov/whisper.cpp (Commit 5359861c) und prüft es per SHA-256. Wählbar sind alle vier Modelle:"
-  echo "  - Whisper Small (ggml-small.bin)"
-  echo "  - Whisper Large v3 Turbo, kompakt Q5_0 (ggml-large-v3-turbo-q5_0.bin)"
-  echo "  - Whisper Large v3 Turbo (ggml-large-v3-turbo.bin)"
-  echo "  - Whisper Large v3 (ggml-large-v3.bin)"
-  echo "Die Whisper-Modellgewichte stehen unter der MIT-Lizenz von OpenAI."
-  for f in whisper.cpp-ggml cpp-httplib-0.20.0 nlohmann-json-3.11.2 openai-whisper-model; do
-    echo; echo "================================================================"; echo "$f"; echo "================================================================"
-    cat "$PKG_DIR/licenses/$f-LICENSE.txt"
-  done
-} > "$NOTICES"
+bash "$PKG_DIR/write-notices.sh" "$NOTICES" "$WORK/engine/engine-manifest.txt"
 
 # 5. Datenschutz-/Pfadprüfung des ausgelieferten Inhalts
 PRIVATE_RE='/Users/[^/ ]+/|/opt/homebrew|Application Support/Bubblehead/'

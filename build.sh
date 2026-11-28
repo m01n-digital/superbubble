@@ -94,8 +94,18 @@ done
 
 # 3b'. Optional: gebündelte Sprach-Engine (whisper-server aus Packaging/build-engine.sh). Ohne sie startet die App,
 #      kann aber nicht diktieren. Aufruf: SUPERBUBBLE_ENGINE=/pfad/zu/whisper-server bash build.sh
+#      Mit Engine kommen dieselben Drittanbieter-Hinweise samt Lizenztexten ins Bundle wie beim Release-Bau
+#      (Contents/Resources/THIRD-PARTY-NOTICES.txt). Dafür muss neben whisper-server das engine-manifest.txt aus
+#      Packaging/build-engine.sh liegen, und die Prüfsumme darin muss zur Engine passen.
 if [[ -n "${SUPERBUBBLE_ENGINE:-}" ]]; then
   [[ -f "$SUPERBUBBLE_ENGINE" && -x "$SUPERBUBBLE_ENGINE" ]] || { echo "FEHLER: SUPERBUBBLE_ENGINE '$SUPERBUBBLE_ENGINE' ist keine ausführbare Datei." >&2; exit 8; }
+  ENGINE_MANIFEST="$(dirname "$SUPERBUBBLE_ENGINE")/engine-manifest.txt"
+  [[ -f "$ENGINE_MANIFEST" ]] || { echo "FEHLER: $ENGINE_MANIFEST fehlt. Die Engine mit Packaging/build-engine.sh bauen." >&2; exit 8; }
+  ENGINE_SHA="$(shasum -a 256 "$SUPERBUBBLE_ENGINE" | cut -d' ' -f1)"
+  [[ "$(tail -1 "$ENGINE_MANIFEST" | cut -d' ' -f1)" == "$ENGINE_SHA" ]] || {
+    echo "FEHLER: Die Engine passt nicht zu $ENGINE_MANIFEST (SHA-256 $ENGINE_SHA). Die Engine mit Packaging/build-engine.sh neu bauen." >&2; exit 8; }
+  [[ -f "$SRC_DIR/Packaging/write-notices.sh" ]] || { echo "FEHLER: Packaging/write-notices.sh fehlt." >&2; exit 8; }
+  bash "$SRC_DIR/Packaging/write-notices.sh" "$STAGE/$APP_NAME/Contents/Resources/THIRD-PARTY-NOTICES.txt" "$ENGINE_MANIFEST" || exit 8
   cp "$SUPERBUBBLE_ENGINE" "$STAGE/$APP_NAME/Contents/MacOS/whisper-server"
   chmod 755 "$STAGE/$APP_NAME/Contents/MacOS/whisper-server"
   codesign --force --sign - --identifier "$BUNDLE_ID.whisper-server" "$STAGE/$APP_NAME/Contents/MacOS/whisper-server"
