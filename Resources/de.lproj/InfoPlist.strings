@@ -1,0 +1,4 @@
+/* Superbubble · Deutsch: lokalisierte Info.plist-Texte (macOS wählt sie nach der Systemsprache). */
+"NSMicrophoneUsageDescription" = "Superbubble nimmt nur auf, solange du diktierst (Diktier-Taste oder Menü), und verwandelt deine Sprache lokal auf diesem Mac per Whisper in Text.";
+"NSHumanReadableCopyright" = "Copyright © 2026 m01n. MIT-Lizenz.";
+"NSScreenCaptureUsageDescription" = "Superbubble verwendet den Bildschirmbereich hinter der Figur für den Götterspeise-Effekt. Die Bilddaten bleiben auf diesem Mac und werden nicht gespeichert.";

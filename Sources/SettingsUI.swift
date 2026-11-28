@@ -1,0 +1,451 @@
+import Cocoa
+
+// Bausteine des Einstellungsfensters im Stil der macOS-Systemeinstellungen.
+// Alles wird in draw(_:) mit dynamischen Systemfarben gezeichnet (keine festen CGColor-Layerfarben): so stimmen Hell- und
+// Dunkelmodus automatisch, und `cacheDisplay` (Fenstertest) zeigt exakt dasselbe wie der Bildschirm.
+
+enum SettingsStyle {
+    static let cardRadius: CGFloat = 10
+    static let rowInsetX: CGFloat = 14
+    static let rowInsetY: CGFloat = 10
+    static let pageInsetX: CGFloat = 26
+    static let sidebarWidth: CGFloat = 196
+
+    static func isDark(_ appearance: NSAppearance) -> Bool {
+        appearance.bestMatch(from: [.aqua, .darkAqua]) == .darkAqua
+    }
+
+    /// Kartenfläche: hell = controlBackgroundColor (weiß auf hellgrauem Fenster), dunkel = leicht aufgehellt über dem Fenster.
+    static let cardFill = NSColor(name: "superbubbleCardFill") { ap in
+        isDark(ap) ? NSColor.labelColor.withAlphaComponent(0.055) : NSColor.controlBackgroundColor
+    }
+    /// Seitenleisten-Ersatzfläche (nur für Fenster-PNGs, siehe `SettingsWindowController.snapshotMode`).
+    static let sidebarSnapshotFill = NSColor(name: "superbubbleSidebarSnapshot") { ap in
+        isDark(ap) ? NSColor.labelColor.withAlphaComponent(0.035) : NSColor.labelColor.withAlphaComponent(0.045)
+    }
+
+    static func symbol(_ name: String, size: CGFloat = 13, weight: NSFont.Weight = .regular) -> NSImage? {
+        NSImage(systemSymbolName: name, accessibilityDescription: nil)?
+            .withSymbolConfiguration(.init(pointSize: size, weight: weight))
+    }
+}
+
+/// Mehrzeiliges Label, das seine Umbruchbreite selbst aus der Layoutbreite nimmt (Auto Layout auf macOS braucht das).
+final class WrappingLabel: NSTextField {
+    convenience init(_ text: String, size: CGFloat = 11.5, color: NSColor = .secondaryLabelColor, weight: NSFont.Weight = .regular) {
+        self.init(wrappingLabelWithString: text)
+        font = .systemFont(ofSize: size, weight: weight)
+        textColor = color
+        isSelectable = false
+        preferredMaxLayoutWidth = 220   // Startwert; layout() übernimmt danach die echte Breite (verhindert Überbreite)
+        setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        setContentHuggingPriority(.defaultLow, for: .horizontal)
+    }
+
+    override func layout() {
+        super.layout()
+        if abs(preferredMaxLayoutWidth - bounds.width) > 0.5 {
+            preferredMaxLayoutWidth = bounds.width
+            invalidateIntrinsicContentSize()
+        }
+    }
+}
+
+final class FlippedStackContainer: NSView {
+    override var isFlipped: Bool { true }
+}
+
+/// Abgesetzte Karte mit gruppierten Zeilen, dazwischen Haarlinien (wie in den Systemeinstellungen).
+final class SettingsCard: NSView {
+    private let stack = NSStackView()
+    var tint: NSColor?   // optionale Hinweis-Tönung (z. B. Einrichtungs-Banner)
+
+    init(rows: [NSView] = [], tint: NSColor? = nil) {
+        self.tint = tint
+        super.init(frame: .zero)
+        translatesAutoresizingMaskIntoConstraints = false
+        stack.orientation = .vertical
+        stack.alignment = .leading
+        stack.spacing = 0
+        stack.translatesAutoresizingMaskIntoConstraints = false
+        addSubview(stack)
+        NSLayoutConstraint.activate([
+            stack.topAnchor.constraint(equalTo: topAnchor),
+            stack.bottomAnchor.constraint(equalTo: bottomAnchor),
+            stack.leadingAnchor.constraint(equalTo: leadingAnchor),
+            stack.trailingAnchor.constraint(equalTo: trailingAnchor)
+        ])
+        setRows(rows)
+    }
+
+    required init?(coder: NSCoder) { fatalError() }
+
+    func setRows(_ rows: [NSView]) {
+        stack.arrangedSubviews.forEach { $0.removeFromSuperview() }
+        for (i, row) in rows.enumerated() {
+            if i > 0 {
+                let line = Hairline()
+                stack.addArrangedSubview(line)
+                line.widthAnchor.constraint(equalTo: stack.widthAnchor).isActive = true
+            }
+            row.translatesAutoresizingMaskIntoConstraints = false
+            stack.addArrangedSubview(row)
+            row.widthAnchor.constraint(equalTo: stack.widthAnchor).isActive = true
+        }
+    }
+
+    override func draw(_ dirtyRect: NSRect) {
+        let r = bounds.insetBy(dx: 0.5, dy: 0.5)
+        let path = NSBezierPath(roundedRect: r, xRadius: SettingsStyle.cardRadius, yRadius: SettingsStyle.cardRadius)
+        SettingsStyle.cardFill.setFill()
+        path.fill()
+        if let t = tint {
+            t.withAlphaComponent(0.10).setFill()
+            path.fill()
+            t.withAlphaComponent(0.45).setStroke()
+        } else {
+            NSColor.separatorColor.setStroke()
+        }
+        path.lineWidth = 1
+        path.stroke()
+    }
+}
+
+/// 1-px-Trennlinie innerhalb einer Karte (links eingerückt).
+final class Hairline: NSView {
+    init() {
+        super.init(frame: .zero)
+        translatesAutoresizingMaskIntoConstraints = false
+        heightAnchor.constraint(equalToConstant: 1).isActive = true
+    }
+    required init?(coder: NSCoder) { fatalError() }
+    override func draw(_ dirtyRect: NSRect) {
+        NSColor.separatorColor.setFill()
+        NSRect(x: SettingsStyle.rowInsetX, y: 0, width: bounds.width - SettingsStyle.rowInsetX, height: 1).fill()
+    }
+}
+
+/// Farbiger Statuspunkt (Erteilt / Erforderlich / Aus).
+final class StatusDot: NSView {
+    var color: NSColor = .systemGreen { didSet { needsDisplay = true } }
+    init(_ color: NSColor = .systemGreen) {
+        self.color = color
+        super.init(frame: NSRect(x: 0, y: 0, width: 8, height: 8))
+        translatesAutoresizingMaskIntoConstraints = false
+        widthAnchor.constraint(equalToConstant: 8).isActive = true
+        heightAnchor.constraint(equalToConstant: 8).isActive = true
+    }
+    required init?(coder: NSCoder) { fatalError() }
+    override func draw(_ dirtyRect: NSRect) {
+        color.setFill()
+        NSBezierPath(ovalIn: bounds.insetBy(dx: 0.5, dy: 0.5)).fill()
+    }
+}
+
+/// Farbiges Abzeichen (z. B. „Empfohlen für diesen Mac“). Hell: zarte Akzentfläche mit Akzentschrift. Dunkel: volle
+/// Akzentfläche mit weißer Schrift (auf dunklem Grund sonst zu schwach). Beides dynamisch, auch im Fenstertest.
+final class BadgeView: NSView {
+    private let label: NSTextField
+    var color: NSColor { didSet { applyColors(); needsDisplay = true } }
+    init(_ text: String, color: NSColor = .controlAccentColor) {
+        self.color = color
+        label = NSTextField(labelWithString: text)
+        super.init(frame: .zero)
+        translatesAutoresizingMaskIntoConstraints = false
+        label.font = .systemFont(ofSize: 10.5, weight: .semibold)
+        label.translatesAutoresizingMaskIntoConstraints = false
+        addSubview(label)
+        NSLayoutConstraint.activate([
+            label.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 7),
+            label.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -7),
+            label.topAnchor.constraint(equalTo: topAnchor, constant: 2),
+            label.bottomAnchor.constraint(equalTo: bottomAnchor, constant: -2)
+        ])
+        setContentHuggingPriority(.required, for: .horizontal)
+        setContentCompressionResistancePriority(.required, for: .horizontal)
+        applyColors()
+    }
+    required init?(coder: NSCoder) { fatalError() }
+
+    private func applyColors() {
+        let base = color
+        label.textColor = NSColor(name: nil) { ap in SettingsStyle.isDark(ap) ? .white : base }
+    }
+
+    override func draw(_ dirtyRect: NSRect) {
+        let p = NSBezierPath(roundedRect: bounds, xRadius: bounds.height / 2, yRadius: bounds.height / 2)
+        (SettingsStyle.isDark(effectiveAppearance) ? color : color.withAlphaComponent(0.15)).setFill()
+        p.fill()
+    }
+
+    override func viewDidChangeEffectiveAppearance() {
+        super.viewDidChangeEffectiveAppearance()
+        needsDisplay = true
+        label.needsDisplay = true
+    }
+}
+
+/// Zeile einer Karte: links Symbol (optional), Titel und Erklärung; rechts ein Bedienelement.
+final class SettingsRow: NSView {
+    let titleLabel: NSTextField
+    let detailLabel: WrappingLabel?
+    private(set) var accessory: NSView?
+    private var accessoryConstraints: [NSLayoutConstraint] = []
+    private let textStack: NSStackView
+
+    init(title: String, detail: String? = nil, symbol: String? = nil, symbolColor: NSColor = .secondaryLabelColor,
+         accessory: NSView? = nil, titleWeight: NSFont.Weight = .regular, leadingView: NSView? = nil, extra: NSView? = nil) {
+        titleLabel = NSTextField(labelWithString: title)
+        titleLabel.font = .systemFont(ofSize: 13, weight: titleWeight)
+        titleLabel.textColor = .labelColor
+        titleLabel.lineBreakMode = .byTruncatingTail
+        titleLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        detailLabel = detail.map { WrappingLabel($0) }
+        textStack = NSStackView(views: [titleLabel] + (detailLabel.map { [$0] } ?? []) + (extra.map { [$0] } ?? []))
+        textStack.orientation = .vertical
+        textStack.alignment = .leading
+        textStack.spacing = 2
+        textStack.translatesAutoresizingMaskIntoConstraints = false
+        super.init(frame: .zero)
+        translatesAutoresizingMaskIntoConstraints = false
+
+        var lead = leadingAnchor
+        var leadConst = SettingsStyle.rowInsetX
+        let left: NSView? = leadingView ?? symbol.flatMap { name -> NSView? in
+            guard let img = SettingsStyle.symbol(name, size: 14, weight: .medium) else { return nil }
+            let iv = NSImageView(image: img)
+            iv.contentTintColor = symbolColor
+            iv.translatesAutoresizingMaskIntoConstraints = false
+            iv.widthAnchor.constraint(equalToConstant: 22).isActive = true
+            return iv
+        }
+        addSubview(textStack)
+        if let l = left {
+            l.translatesAutoresizingMaskIntoConstraints = false
+            addSubview(l)
+            NSLayoutConstraint.activate([
+                l.leadingAnchor.constraint(equalTo: leadingAnchor, constant: SettingsStyle.rowInsetX),
+                l.centerYAnchor.constraint(equalTo: titleLabel.centerYAnchor)
+            ])
+            lead = l.trailingAnchor
+            leadConst = 8
+        }
+        NSLayoutConstraint.activate([
+            textStack.leadingAnchor.constraint(equalTo: lead, constant: leadConst),
+            textStack.topAnchor.constraint(equalTo: topAnchor, constant: SettingsStyle.rowInsetY),
+            textStack.bottomAnchor.constraint(lessThanOrEqualTo: bottomAnchor, constant: -SettingsStyle.rowInsetY),
+            heightAnchor.constraint(greaterThanOrEqualToConstant: 40)
+        ])
+        if let d = detailLabel { d.widthAnchor.constraint(equalTo: textStack.widthAnchor).isActive = true }
+        if let e = extra { textStack.setCustomSpacing(6, after: detailLabel ?? titleLabel); e.widthAnchor.constraint(equalTo: textStack.widthAnchor).isActive = true }
+        setAccessory(accessory)
+    }
+
+    required init?(coder: NSCoder) { fatalError() }
+
+    func setAccessory(_ view: NSView?) {
+        NSLayoutConstraint.deactivate(accessoryConstraints)
+        accessoryConstraints = []
+        accessory?.removeFromSuperview()
+        accessory = view
+        if let a = view {
+            a.translatesAutoresizingMaskIntoConstraints = false
+            a.setContentHuggingPriority(.required, for: .horizontal)
+            a.setContentCompressionResistancePriority(.required, for: .horizontal)
+            addSubview(a)
+            accessoryConstraints = [
+                a.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -SettingsStyle.rowInsetX),
+                a.centerYAnchor.constraint(equalTo: centerYAnchor),
+                a.topAnchor.constraint(greaterThanOrEqualTo: topAnchor, constant: 6),
+                a.bottomAnchor.constraint(lessThanOrEqualTo: bottomAnchor, constant: -6),
+                textStack.trailingAnchor.constraint(lessThanOrEqualTo: a.leadingAnchor, constant: -14)
+            ]
+        } else {
+            accessoryConstraints = [textStack.trailingAnchor.constraint(lessThanOrEqualTo: trailingAnchor, constant: -SettingsStyle.rowInsetX)]
+        }
+        // Text nimmt den freien Platz (Umbruch), Bedienelement bleibt kompakt.
+        let fill = textStack.trailingAnchor.constraint(equalTo: (view?.leadingAnchor ?? trailingAnchor), constant: view == nil ? -SettingsStyle.rowInsetX : -14)
+        fill.priority = NSLayoutConstraint.Priority(740)   // stärker als das Kuscheln der Labels: Text nutzt die freie Breite
+        accessoryConstraints.append(fill)
+        NSLayoutConstraint.activate(accessoryConstraints)
+    }
+}
+
+/// Freie Karteninhalte (z. B. Farbfelder, Display-Vorschau) mit Standard-Innenabstand.
+final class PaddedView: NSView {
+    init(_ content: NSView, insetX: CGFloat = SettingsStyle.rowInsetX, insetY: CGFloat = 12) {
+        super.init(frame: .zero)
+        translatesAutoresizingMaskIntoConstraints = false
+        content.translatesAutoresizingMaskIntoConstraints = false
+        addSubview(content)
+        NSLayoutConstraint.activate([
+            content.leadingAnchor.constraint(equalTo: leadingAnchor, constant: insetX),
+            content.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -insetX),
+            content.topAnchor.constraint(equalTo: topAnchor, constant: insetY),
+            content.bottomAnchor.constraint(equalTo: bottomAnchor, constant: -insetY)
+        ])
+    }
+    required init?(coder: NSCoder) { fatalError() }
+}
+
+// MARK: Gel-Farbfelder
+
+/// Farbfeld mit echtem, von Metal gerendertem Superbubble-Porträt (siehe `FigurePreviewEngine.portrait`), Auswahlring und
+/// lokalisiertem Farbnamen darunter. Ohne Metal (Headless-Prüfung): plastische Gel-Kugel als Ersatz.
+final class ColorSwatchView: NSView {
+    let colorId: Int
+    var isSelected = false { didSet { needsDisplay = true; setAccessibilityValue(isSelected) } }
+    var isEnabled = true
+    var onClick: ((Int) -> Void)?
+    var name: String { didSet { setAccessibilityLabel(name); needsDisplay = true } }
+    /// Metal-Porträt (2x, transparenter Grund) oder nil.
+    var portrait: CGImage? { didSet { needsDisplay = true } }
+    static let diameter: CGFloat = 54
+    static let size = NSSize(width: 76, height: 88)
+
+    init(colorId: Int, name: String, portrait: CGImage? = nil) {
+        self.colorId = colorId
+        self.name = name
+        self.portrait = portrait
+        super.init(frame: NSRect(origin: .zero, size: ColorSwatchView.size))
+        translatesAutoresizingMaskIntoConstraints = false
+        widthAnchor.constraint(equalToConstant: ColorSwatchView.size.width).isActive = true
+        heightAnchor.constraint(equalToConstant: ColorSwatchView.size.height).isActive = true
+        setAccessibilityRole(.radioButton)
+        setAccessibilityLabel(name)
+    }
+    required init?(coder: NSCoder) { fatalError() }
+
+    override var isFlipped: Bool { true }
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+    override func mouseDown(with event: NSEvent) { if isEnabled { onClick?(colorId) } }
+
+    var circleRect: NSRect {
+        let d = ColorSwatchView.diameter
+        return NSRect(x: (bounds.width - d) / 2, y: 7, width: d, height: d)
+    }
+
+    override func draw(_ dirtyRect: NSRect) {
+        let circle = circleRect
+        // zarte Bühne hinter dem Kopf, damit helle und dunkle Gel-Farben gleich gut stehen
+        let plate = NSBezierPath(ovalIn: circle)
+        (SettingsStyle.isDark(effectiveAppearance) ? NSColor.white.withAlphaComponent(0.06) : NSColor.black.withAlphaComponent(0.04)).setFill()
+        plate.fill()
+        if isSelected {
+            let ring = NSBezierPath(ovalIn: circle.insetBy(dx: -4, dy: -4))
+            ring.lineWidth = 2.5
+            NSColor.controlAccentColor.setStroke()
+            ring.stroke()
+        } else {
+            NSColor.separatorColor.setStroke()
+            plate.lineWidth = 0.75
+            plate.stroke()
+        }
+        if let img = portrait {
+            // rund zugeschnitten wie ein Avatar: Kopf mit Gesicht, der Hals endet am Kreisrand
+            NSGraphicsContext.saveGraphicsState()
+            NSBezierPath(ovalIn: circle.insetBy(dx: 0.5, dy: 0.5)).addClip()
+            NSGraphicsContext.current?.cgContext.interpolationQuality = .high
+            NSImage(cgImage: img, size: circle.size).draw(in: circle, from: .zero, operation: .sourceOver,
+                                                         fraction: 1, respectFlipped: true, hints: nil)
+            NSGraphicsContext.restoreGraphicsState()
+        } else {
+            drawFallbackSphere(in: circle.insetBy(dx: 8, dy: 8))
+        }
+        let attrs: [NSAttributedString.Key: Any] = [
+            .font: NSFont.systemFont(ofSize: 11, weight: isSelected ? .semibold : .regular),
+            .foregroundColor: isSelected ? NSColor.labelColor : NSColor.secondaryLabelColor
+        ]
+        let s = NSAttributedString(string: name, attributes: attrs)
+        let sz = s.size()
+        s.draw(at: NSPoint(x: (bounds.width - sz.width) / 2, y: circle.maxY + 8))
+    }
+
+    /// Ersatz ohne Metal: plastisch-glänzende Gel-Kugel.
+    private func drawFallbackSphere(in circle: NSRect) {
+        let pal = StatusIcon.palette(colorId: colorId)
+        let d = circle.width
+        let body = NSBezierPath(ovalIn: circle)
+        NSGradient(colors: [pal.light, pal.mid, pal.shadow], atLocations: [0, 0.45, 1], colorSpace: .sRGB)?
+            .draw(in: body, relativeCenterPosition: NSPoint(x: -0.35, y: 0.4))
+        let gloss = NSRect(x: circle.minX + d * 0.2, y: circle.minY + d * 0.12, width: d * 0.42, height: d * 0.26)
+        NSGradient(starting: NSColor.white.withAlphaComponent(0.85), ending: NSColor.white.withAlphaComponent(0.0))?
+            .draw(in: NSBezierPath(ovalIn: gloss), angle: -90)
+    }
+}
+
+// MARK: Seitenleiste
+
+/// Eintrag der Seitenleiste: farbige Symbolkachel + Titel, Auswahl als Akzentfläche.
+final class SidebarItemView: NSView {
+    let index: Int
+    var isSelected = false { didSet { updateColors(); needsDisplay = true } }
+    var onClick: ((Int) -> Void)?
+    private let tile: SymbolTile
+    private let label: NSTextField
+
+    init(index: Int, title: String, symbol: String, tileColor: NSColor) {
+        self.index = index
+        tile = SymbolTile(symbol: symbol, color: tileColor)
+        label = NSTextField(labelWithString: title)
+        super.init(frame: .zero)
+        translatesAutoresizingMaskIntoConstraints = false
+        label.font = .systemFont(ofSize: 13)
+        label.translatesAutoresizingMaskIntoConstraints = false
+        addSubview(tile); addSubview(label)
+        NSLayoutConstraint.activate([
+            heightAnchor.constraint(equalToConstant: 30),
+            tile.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 8),
+            tile.centerYAnchor.constraint(equalTo: centerYAnchor),
+            label.leadingAnchor.constraint(equalTo: tile.trailingAnchor, constant: 8),
+            label.centerYAnchor.constraint(equalTo: centerYAnchor),
+            label.trailingAnchor.constraint(lessThanOrEqualTo: trailingAnchor, constant: -8)
+        ])
+        setAccessibilityRole(.button)
+        setAccessibilityLabel(title)
+        updateColors()
+    }
+    required init?(coder: NSCoder) { fatalError() }
+
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+    override func mouseDown(with event: NSEvent) { onClick?(index) }
+
+    private func updateColors() {
+        label.textColor = isSelected ? .alternateSelectedControlTextColor : .labelColor
+        label.font = .systemFont(ofSize: 13, weight: isSelected ? .medium : .regular)
+    }
+
+    override func draw(_ dirtyRect: NSRect) {
+        guard isSelected else { return }
+        NSColor.controlAccentColor.setFill()
+        NSBezierPath(roundedRect: bounds, xRadius: 6, yRadius: 6).fill()
+    }
+}
+
+/// Weißes SF-Symbol auf farbiger, abgerundeter Kachel (20 × 20 pt).
+final class SymbolTile: NSView {
+    private let color: NSColor
+    private let image: NSImage?
+    init(symbol: String, color: NSColor, size: CGFloat = 20) {
+        self.color = color
+        image = SettingsStyle.symbol(symbol, size: size * 0.55, weight: .semibold)
+        super.init(frame: NSRect(x: 0, y: 0, width: size, height: size))
+        translatesAutoresizingMaskIntoConstraints = false
+        widthAnchor.constraint(equalToConstant: size).isActive = true
+        heightAnchor.constraint(equalToConstant: size).isActive = true
+    }
+    required init?(coder: NSCoder) { fatalError() }
+    override func draw(_ dirtyRect: NSRect) {
+        let p = NSBezierPath(roundedRect: bounds, xRadius: bounds.width * 0.26, yRadius: bounds.width * 0.26)
+        NSGradient(starting: color.blended(withFraction: 0.18, of: .white) ?? color, ending: color)?.draw(in: p, angle: -90)
+        guard let img = image else { return }
+        let tinted = NSImage(size: img.size, flipped: false) { r in
+            img.draw(in: r)
+            NSColor.white.set()
+            r.fill(using: .sourceAtop)
+            return true
+        }
+        let sz = img.size
+        tinted.draw(in: NSRect(x: (bounds.width - sz.width) / 2, y: (bounds.height - sz.height) / 2, width: sz.width, height: sz.height))
+    }
+}

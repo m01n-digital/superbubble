@@ -1,0 +1,21 @@
+# macOS
+.DS_Store
+
+# Build output (build.sh writes to /tmp/superbubble-work by default; these catch local overrides)
+dist/
+*.dmg
+*.zip
+*.app/
+.stage/
+.build/
+
+# Release/update artefacts and keys – never commit
+latest.json
+latest.json.sig
+*.key
+*.pem
+*.p12
+
+# Downloaded speech models (the app fetches them at runtime)
+ggml-*.bin
+!Resources/ggml-silero-v6.2.0.bin

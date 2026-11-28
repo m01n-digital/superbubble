@@ -1,0 +1,602 @@
+import Foundation
+
+/// Eigener whisper-server von Superbubble: eigenes Process-Objekt, eigener Loopback-Port 18974.
+/// Regeln: nie den Port des Originals (18971) oder der bisherigen Lab-App (18972), nie einen fremden Server übernehmen oder beenden,
+/// kein Start beim App-Start (nur wenn wirklich diktiert wird), begrenzte Wiederholungen.
+/// Die Engine kommt aus dem eigenen App-Bundle (`Contents/MacOS/whisper-server`), nicht aus Homebrew.
+final class WhisperService {
+    enum State: Equatable {
+        case stopped
+        case starting
+        case ready
+        case failed(String)
+
+        var label: String {
+            switch self {
+            case .stopped: return L10n.t("aus")
+            case .starting: return L10n.t("startet (Modell wird geladen)")
+            case .ready: return L10n.t("bereit")
+            case .failed(let m): return L10n.f("Fehler: %@", L10n.display(m))
+            }
+        }
+    }
+
+    struct WhisperError: Error, CustomStringConvertible {
+        let description: String
+        var cancelled = false
+    }
+
+    static let port = 18974
+    static let originalPort = 18971
+    /// Port der bisherigen Lab-App („Bubblehead Lab“), die parallel laufen kann.
+    static let legacyLabPort = 18972
+    /// Höchstens 180 s für das Laden des Modells (langsame Platte, wenig RAM), dann klarer Fehler statt Endlosschleife.
+    private static let maxReadinessAttempts = 360
+
+    private(set) var state: State = .stopped { didSet { if state != oldValue { onStateChange?() } } }
+    private var process: Process?
+    private var runningModelPath: String?
+    private var readinessAttempts = 0
+    private var waiters: [(WhisperError?) -> Void] = []
+    private var terminatedByUs = false
+    private var restartAfterExit = false
+    private var restartPending = false
+    private var recoveryID: UUID?
+    private let signalOrphan: (pid_t, Int32) -> Int32
+    private var currentTask: URLSessionDataTask?
+    /// Der eine laufende Transkriptionsauftrag: Kennung und sein Abschluss. Der Abschluss läuft höchstens einmal.
+    private var activeJob = 0
+    private var jobCounter = 0
+    private var activeFinish: ((Swift.Result<Transcription, WhisperError>) -> Void)?
+    private let session: URLSession = {
+        let c = URLSessionConfiguration.ephemeral
+        c.requestCachePolicy = .reloadIgnoringLocalCacheData
+        c.urlCache = nil
+        c.timeoutIntervalForResource = 24 * 3600
+        return URLSession(configuration: c)
+    }()
+    private let modelPathProvider: () -> String?
+    private let engineOverride: String?
+    private let vadModelOverride: String?
+    private let promptProvider: (() -> String?)?
+    /// Port dieser Instanz. Die App benutzt immer `WhisperService.port` (18974); ein anderer Wert ist nur für isolierte Dienstprüfungen.
+    let port: Int
+
+    var onStateChange: (() -> Void)?
+    /// Diktier-Sprache je Anfrage (App: gespeicherte Einstellung). Gemessen an whisper-server v1.9.5 (siehe README/Bericht):
+    /// das Formularfeld `language` in `POST /inference` gilt genau für diese eine Anfrage und überstimmt `-l`; danach gilt wieder
+    /// die Startsprache. Deshalb wird es bei JEDER Anfrage mitgeschickt: ein Sprachwechsel braucht keinen Server-Neustart.
+    var languageProvider: () -> DictationLanguage = { .standard }
+    /// Bevorzugte Systemsprachen für den Kurzdiktat-Schutz (`DictationLanguage.effectiveForInference`), austauschbar für Prüfungen.
+    var preferredLanguagesProvider: () -> [String] = { Locale.preferredLanguages }
+    var processID: Int32? { (process?.isRunning ?? false) ? process?.processIdentifier : nil }
+    var isProcessRunning: Bool { process?.isRunning ?? false }
+
+    /// - Parameters:
+    ///   - modelPathProvider: liefert den Pfad des geprüften Modells oder nil.
+    ///   - engineOverride: nur für Entwicklungs-/Testläufe (`--engine <pfad>`); im Paket nil.
+    ///   - vadModelOverride: nur für kompilierte Dienstprüfungen; im Nutzerbetrieb immer nil = Modell aus dem eigenen Bundle.
+    ///   - promptProvider: liefert optionalen Hinweis-Prompt für Fachbegriffe und Eigennamen.
+    init(modelPathProvider: @escaping () -> String?, engineOverride: String?, port: Int = WhisperService.port, vadModelOverride: String? = nil, promptProvider: (() -> String?)? = nil,
+         signalOrphan: @escaping (pid_t, Int32) -> Int32 = Darwin.kill) {
+        self.modelPathProvider = modelPathProvider
+        self.engineOverride = engineOverride
+        self.vadModelOverride = vadModelOverride
+        self.promptProvider = promptProvider
+        self.signalOrphan = signalOrphan
+        self.port = port
+    }
+
+    /// Pfad der Engine: ausdrücklicher Test-Schalter oder die im Bundle mitgelieferte Datei. Kein stiller Rückfall auf Homebrew.
+    var enginePath: String? {
+        if let o = engineOverride { return FileManager.default.isExecutableFile(atPath: o) ? o : nil }
+        guard let url = Bundle.main.url(forAuxiliaryExecutable: "whisper-server"),
+              FileManager.default.isExecutableFile(atPath: url.path) else { return nil }
+        return url.path
+    }
+
+    /// Silero-VAD v6.2.0 (ggml, MIT) liegt im Bundle; Größe laut Resources/ggml-silero-v6.2.0.HERKUNFT.txt.
+    static let vadModelName = "ggml-silero-v6.2.0"
+    static let vadModelSize = 885098
+
+    /// Pfad des geprüften VAD-Modells: ausdrücklicher Test-Pfad oder die Datei im Bundle. Kein Rückfall auf andere Orte.
+    /// nil, wenn die Datei fehlt oder nicht die erwartete Größe hat.
+    var vadModelPath: String? {
+        let path: String
+        if let o = vadModelOverride { path = o }
+        else if let url = Bundle.main.url(forResource: WhisperService.vadModelName, withExtension: "bin") { path = url.path }
+        else { return nil }
+        let size = (try? FileManager.default.attributesOfItem(atPath: path)[.size] as? NSNumber)?.intValue
+        return size == WhisperService.vadModelSize ? path : nil
+    }
+
+    static var threadCount: Int { min(8, max(4, ProcessInfo.processInfo.activeProcessorCount - 2)) }
+
+    /// true, wenn auf 127.0.0.1:port bereits jemand lauscht.
+    static func isLoopbackPortInUse(_ port: Int) -> Bool {
+        let fd = socket(AF_INET, SOCK_STREAM, 0)
+        guard fd >= 0 else { return false }
+        defer { close(fd) }
+        var addr = sockaddr_in()
+        addr.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
+        addr.sin_family = sa_family_t(AF_INET)
+        addr.sin_port = in_port_t(port).bigEndian
+        addr.sin_addr.s_addr = inet_addr("127.0.0.1")
+        // Auch bei voller Listen-Warteschlange bleibt die Prüfung zeitlich begrenzt.
+        guard fcntl(fd, F_SETFL, O_NONBLOCK) == 0 else { return true }
+        let rc = withUnsafePointer(to: &addr) {
+            $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { connect(fd, $0, socklen_t(MemoryLayout<sockaddr_in>.size)) }
+        }
+        if rc == 0 { return true }
+        guard errno == EINPROGRESS else { return errno != ECONNREFUSED }
+        var descriptor = pollfd(fd: fd, events: Int16(POLLOUT), revents: 0)
+        guard poll(&descriptor, 1, 10) > 0 else { return true }
+        var error: Int32 = 0, length = socklen_t(MemoryLayout<Int32>.size)
+        return getsockopt(fd, SOL_SOCKET, SO_ERROR, &error, &length) != 0 || error != ECONNREFUSED
+    }
+
+    /// Startet den eigenen Server, falls nötig, und meldet Bereitschaft (nil) oder einen Fehler.
+    func ensureRunning(_ completion: @escaping (WhisperError?) -> Void) {
+        precondition(Thread.isMainThread)
+        guard let model = modelPathProvider() else {
+            restartAfterExit = false
+            restartPending = false
+            terminateOwnProcess()
+            waiters.append(completion)
+            fail(L10n.t("Das Sprachmodell fehlt. Bitte in den Einstellungen laden."))
+            return
+        }
+        if state == .ready, isProcessRunning, runningModelPath == model {
+            completion(nil)
+            return
+        }
+        waiters.append(completion)
+        if state == .starting, isProcessRunning, runningModelPath == model { return }
+        if restartPending || recoveryID != nil { return }
+        if isProcessRunning, runningModelPath != model {
+            restartAfterExit = true
+            if !terminatedByUs { terminateOwnProcess() }
+            return
+        }
+        launchProcess()
+    }
+
+    private func launchProcess(allowRecovery: Bool = true) {
+        guard !isProcessRunning else { return }
+        guard port != WhisperService.originalPort, port != WhisperService.legacyLabPort else {
+            fail(L10n.t("Interner Fehler: Port entspricht dem Port einer älteren Bubblehead-App")); return
+        }
+        guard let engine = enginePath else {
+            fail(L10n.t("Die Sprach-Engine fehlt in dieser App (whisper-server nicht im App-Bundle)")); return
+        }
+        guard let model = modelPathProvider() else {
+            fail(L10n.t("Das Sprachmodell fehlt. Bitte in den Einstellungen laden.")); return
+        }
+        guard let vadModel = vadModelPath else {
+            fail(L10n.t("Das VAD-Modell (Sprachaktivität) fehlt oder ist beschädigt. Bitte die App neu installieren.")); return
+        }
+        if WhisperService.isLoopbackPortInUse(port) {
+            if allowRecovery, let path = recoveryEnginePath(engine) {
+                recoverOrphans(engine: path)
+            } else {
+                fail(portInUseMessage)
+            }
+            return
+        }
+
+        let proc = Process()
+        proc.executableURL = URL(fileURLWithPath: engine)
+        proc.arguments = WhisperService.serverArguments(model: model, threads: WhisperService.threadCount, port: port, vadModel: vadModel,
+                                                        language: languageProvider())
+        proc.standardOutput = FileHandle.nullDevice
+        proc.standardError = FileHandle.nullDevice
+        proc.terminationHandler = { [weak self] p in
+            DispatchQueue.main.async { self?.processDidExit(p) }
+        }
+        terminatedByUs = false
+        do {
+            try proc.run()
+        } catch {
+            fail(L10n.f("Die Sprach-Engine startet nicht: %@", error.localizedDescription))
+            return
+        }
+        process = proc
+        runningModelPath = model
+        readinessAttempts = 0
+        state = .starting
+        pollReadiness(for: proc)
+    }
+
+    var portInUseMessage: String { L10n.f("Port %@ ist von einem anderen Programm belegt", String(port)) }
+
+    // Im Paket ausschließlich die eigene eingebettete Engine. Entwicklertests dürfen zusätzlich
+    // ein isoliertes Testprogramm im temporären Verzeichnis verwenden.
+    private func recoveryEnginePath(_ engine: String) -> String? {
+        let path = URL(fileURLWithPath: engine).resolvingSymlinksInPath().path
+        let bundle = Bundle.main.bundleURL.resolvingSymlinksInPath()
+        if path == bundle.appendingPathComponent("Contents/MacOS/whisper-server").path { return path }
+        guard engineOverride != nil, !path.split(separator: "/").contains(where: { $0.hasSuffix(".app") }) else { return nil }
+        let roots = [URL(fileURLWithPath: "/tmp"), FileManager.default.temporaryDirectory]
+        return roots.contains { path.hasPrefix($0.resolvingSymlinksInPath().path + "/") } ? path : nil
+    }
+
+    struct OrphanSnapshot: Equatable {
+        var pid: pid_t
+        var uid: uid_t
+        var parent: pid_t
+        var startSeconds: UInt64
+        var startMicros: UInt64
+        var path: String
+        var arguments: [String]  // ohne argv[0] und Umgebung
+
+        func matches(engine: String, port: Int) -> Bool {
+            guard pid > 1, pid != getpid(), uid == getuid(), parent == 1, path == engine,
+                  (1...65535).contains(port), port != originalPort, port != legacyLabPort else { return false }
+            func hasSinglePair(_ option: String, _ value: String) -> Bool {
+                guard let i = arguments.firstIndex(of: option), i + 1 < arguments.count,
+                      arguments[i + 1] == value, arguments.lastIndex(of: option) == i else { return false }
+                return !arguments.contains { $0.hasPrefix(option + "=") }
+            }
+            return hasSinglePair("--host", "127.0.0.1") && hasSinglePair("--port", String(port))
+        }
+    }
+
+    private static let maxArgumentBytes: Int = {
+        var limit: Int32 = 0, size = MemoryLayout<Int32>.size
+        return sysctlbyname("kern.argmax", &limit, &size, nil, 0) == 0 ? Int(limit) : 0
+    }()
+
+    private static func arguments(of pid: pid_t) -> [String]? {
+        guard maxArgumentBytes > 0 else { return nil }
+        var mib: [Int32] = [CTL_KERN, KERN_PROCARGS2, pid]
+        var bytes = [UInt8](repeating: 0, count: maxArgumentBytes), size = bytes.count
+        guard sysctl(&mib, 3, &bytes, &size, nil, 0) == 0, size > MemoryLayout<Int32>.size else { return nil }
+        let argc = Int(bytes.withUnsafeBytes { $0.loadUnaligned(as: Int32.self) })
+        guard argc > 0, argc < size,
+              let endOfPath = bytes[MemoryLayout<Int32>.size..<size].firstIndex(of: 0) else { return nil }
+        var start = endOfPath
+        while start < size && bytes[start] == 0 { start += 1 }
+        var result: [String] = []
+        for i in 0..<argc {
+            guard start < size, let end = bytes[start..<size].firstIndex(of: 0),
+                  let argument = String(bytes: bytes[start..<end], encoding: .utf8) else { return nil }
+            if i > 0 { result.append(argument) }
+            start = end + 1
+        }
+        return result
+    }
+
+    private static func orphan(_ pid: pid_t, engine: String, port: Int) -> OrphanSnapshot? {
+        guard pid > 1, pid != getpid() else { return nil }
+        var info = proc_bsdinfo()
+        let size = Int32(MemoryLayout.size(ofValue: info))
+        guard proc_pidinfo(pid, PROC_PIDTBSDINFO, 0, &info, size) == size, info.pbi_pid == UInt32(pid),
+              info.pbi_uid == getuid(), info.pbi_ppid == 1 else { return nil }
+        var pathBytes = [CChar](repeating: 0, count: Int(MAXPATHLEN) * 4)
+        guard proc_pidpath(pid, &pathBytes, UInt32(pathBytes.count)) > 0 else { return nil }
+        let path = String(cString: pathBytes)
+        guard (path as NSString).lastPathComponent == (engine as NSString).lastPathComponent,
+              URL(fileURLWithPath: path).resolvingSymlinksInPath().path == engine,
+              let args = arguments(of: pid) else { return nil }
+        let candidate = OrphanSnapshot(pid: pid, uid: info.pbi_uid, parent: pid_t(info.pbi_ppid),
+                                       startSeconds: info.pbi_start_tvsec, startMicros: info.pbi_start_tvusec,
+                                       path: engine, arguments: args)
+        return candidate.matches(engine: engine, port: port) ? candidate : nil
+    }
+
+    private static func orphans(engine: String, port: Int) -> [OrphanSnapshot] {
+        let count = proc_listallpids(nil, 0)
+        guard count > 0 else { return [] }
+        var pids = [pid_t](repeating: 0, count: Int(count) + 128)
+        let bytes = Int32(pids.count * MemoryLayout<pid_t>.stride)
+        let found = proc_listallpids(&pids, bytes)
+        return pids.prefix(max(0, Int(found))).compactMap { orphan($0, engine: engine, port: port) }
+    }
+
+    private func recoverOrphans(engine: String) {
+        let id = UUID(), port = self.port
+        recoveryID = id
+        state = .starting
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            let candidates = Self.orphans(engine: engine, port: port)
+            DispatchQueue.main.async { [weak self] in
+                guard let self, self.recoveryID == id else { return }
+                var signalled = false
+                for candidate in candidates {
+                    // PID-Recycling und exec zwischen Suche und Signal ausschließen, soweit Darwin dies zulässt.
+                    guard Self.orphan(candidate.pid, engine: engine, port: port) == candidate else { continue }
+                    if self.signalOrphan(candidate.pid, SIGTERM) == 0 { signalled = true }
+                }
+                guard signalled else { self.fail(self.portInUseMessage); return }
+                self.waitForPort(id: id, deadline: .now() + 2.5)
+            }
+        }
+    }
+
+    private func waitForPort(id: UUID, deadline: DispatchTime) {
+        guard recoveryID == id else { return }
+        if !Self.isLoopbackPortInUse(port) {
+            recoveryID = nil
+            launchProcess(allowRecovery: false)
+        } else if DispatchTime.now() >= deadline {
+            fail(portInUseMessage)
+        } else {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) { [weak self] in
+                self?.waitForPort(id: id, deadline: deadline)
+            }
+        }
+    }
+
+    /// Startargumente der Engine. `-l` = Diktier-Sprache beim Start (`auto` = erkennen); maßgeblich ist trotzdem das Feld
+    /// `language` jeder Anfrage (siehe `inferenceFields`).
+    static func serverArguments(model: String, threads: Int, port: Int, vadModel: String, language: DictationLanguage) -> [String] {
+        [
+            "-m", model,
+            "-l", language.whisperCode,
+            "-t", "\(threads)",
+            "--host", "127.0.0.1",
+            "--port", "\(port)",
+            // LAB: bewusst OHNE "-nt" (keine Zeitmarken) des Originals. Ohne Zeitmarken springt whisper.cpp in festen
+            // 30-s-Fenstern weiter und verliert bei längeren Diktaten Text an den Fenstergrenzen (am 17.11.2026 gemessen).
+            "-sns",
+            // Silero-VAD der Engine: schneidet vor Whisper die Sprachsegmente aus. Ohne Sprache ist der Text leer
+            // (Whisper erfand sonst bei kurzen Geräuschen in stiller Aufnahme Wörter). Standardwerte der Engine.
+            "--vad", "-vm", vadModel
+        ]
+    }
+
+    /// Formularfelder einer `/inference`-Anfrage (ohne die Audiodatei), in dieser Reihenfolge.
+    /// Mit `verbose_json` bricht whisper-server Segmente nach etwa 60 Zeichen um, ohne `split_on_word` mitten im Wort
+    /// (am 27.11.2026 gemessen: `" …Autistin anger"` + `"annt kam."`). Deshalb dort immer `split_on_word=true`.
+    static func inferenceFields(language: DictationLanguage, wantsShout: Bool, prompt: String?) -> [(name: String, value: String)] {
+        var f: [(name: String, value: String)] = [("temperature", "0.0"), ("response_format", wantsShout ? "verbose_json" : "json"),
+                                                  ("language", language.whisperCode)]
+        if wantsShout { f.append(("split_on_word", "true")) }
+        if let p = prompt?.trimmingCharacters(in: .whitespacesAndNewlines), !p.isEmpty { f.append(("prompt", p)) }
+        return f
+    }
+
+    /// Sprache, die eine Anfrage für eine Aufnahme dieser Länge bekommt. Kurzdiktat-Schutz: bei „Automatisch“ und einer
+    /// Aufnahme unter 2 s die Systemsprache (sonst wurde ein kurzes „Ja“ als Englisch erkannt und zu „Yeah.“).
+    func effectiveLanguage(audioSeconds: Double) -> DictationLanguage {
+        DictationLanguage.effectiveForInference(selected: languageProvider(), audioSeconds: audioSeconds,
+                                                preferredLanguages: preferredLanguagesProvider())
+    }
+
+    /// Formularfelder einer konkreten Anfrage in genau dieser Sprache.
+    func requestFields(language: DictationLanguage, wantsShout: Bool) -> [(name: String, value: String)] {
+        WhisperService.inferenceFields(language: language, wantsShout: wantsShout, prompt: promptProvider?())
+    }
+
+    /// Ergebnis einer Transkription: Text und die Sprache, die genau diese Anfrage an die Engine geschickt hat.
+    struct Transcription: Equatable {
+        let text: String
+        let language: DictationLanguage
+    }
+
+    private func pollReadiness(for proc: Process) {
+        guard process === proc, proc.isRunning, state == .starting else { return }
+        var req = URLRequest(url: URL(string: "http://127.0.0.1:\(port)/")!)
+        req.timeoutInterval = 0.6
+        session.dataTask(with: req) { [weak self] _, response, error in
+            DispatchQueue.main.async {
+                guard let self = self, self.process === proc, self.state == .starting else { return }
+                if error == nil, response is HTTPURLResponse, proc.isRunning {
+                    self.state = .ready
+                    self.flushWaiters(nil)
+                    return
+                }
+                self.readinessAttempts += 1
+                if self.readinessAttempts >= WhisperService.maxReadinessAttempts {
+                    self.terminateOwnProcess()
+                    self.fail(L10n.f("Das Sprachmodell war nach %d s noch nicht geladen", WhisperService.maxReadinessAttempts / 2))
+                    return
+                }
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { [weak self] in
+                    self?.pollReadiness(for: proc)
+                }
+            }
+        }.resume()
+    }
+
+    private func processDidExit(_ p: Process) {
+        guard process === p else { return }
+        process = nil
+        runningModelPath = nil
+        if restartAfterExit {
+            restartAfterExit = false
+            restartPending = true
+            state = .stopped
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) { [weak self] in
+                guard let self = self, self.restartPending else { return }
+                self.restartPending = false
+                guard !self.waiters.isEmpty else { return }
+                self.launchProcess()
+            }
+            return
+        }
+        if terminatedByUs {
+            if case .failed = state {} else { state = .stopped }
+            flushWaiters(WhisperError(description: L10n.t("Die Sprach-Engine wurde beendet")))
+        } else {
+            fail(L10n.f("Die Sprach-Engine hat sich beendet (Status %d)", Int(p.terminationStatus)))
+        }
+    }
+
+    private func fail(_ message: String) {
+        recoveryID = nil
+        state = .failed(message)
+        flushWaiters(WhisperError(description: message))
+    }
+
+    private func flushWaiters(_ error: WhisperError?) {
+        let w = waiters
+        waiters.removeAll()
+        w.forEach { $0(error) }
+    }
+
+    private func terminateOwnProcess() {
+        if let p = process, p.isRunning {
+            terminatedByUs = true
+            p.terminate()   // ausschließlich das eigene Process-Objekt
+        }
+    }
+
+    /// Beendet NUR den vom Lab selbst gestarteten Server.
+    func shutdown() {
+        restartAfterExit = false
+        restartPending = false
+        cancelCurrent()
+        terminateOwnProcess()
+        if !isProcessRunning {
+            flushWaiters(WhisperError(description: L10n.t("Die Sprach-Engine wurde beendet")))
+        }
+    }
+
+    /// Wie `shutdown()` (nur der eigene Prozess, nie Port 18971 oder fremde Prozesse), wartet aber ohne den Main-Thread zu
+    /// blockieren auf das bestätigte Ende des EIGENEN `Process`. Lebt er nach der halben Zeitgrenze noch, bekommt genau diese
+    /// eigene, noch nicht abgeholte PID ein SIGKILL. `completion(true)`: keine eigene Engine läuft mehr (Port frei);
+    /// `false`: nach `timeout` noch nicht beendet. Immer auf dem Main-Thread, genau einmal.
+    func shutdownAndWait(timeout: TimeInterval = 4.0, completion: @escaping (Bool) -> Void) {
+        precondition(Thread.isMainThread)
+        let own = process
+        shutdown()
+        guard let p = own, p.isRunning else { completion(true); return }
+        let pid = p.processIdentifier
+        let start = DispatchTime.now()
+        var killed = false
+        func poll() {
+            if !p.isRunning { completion(true); return }
+            let elapsed = Double(DispatchTime.now().uptimeNanoseconds - start.uptimeNanoseconds) / 1e9
+            if elapsed >= timeout { completion(false); return }
+            if !killed && elapsed >= timeout / 2 {
+                killed = true
+                _ = kill(pid, SIGKILL)   // nur das eigene Process-Objekt (läuft noch, PID also noch nicht abgeholt)
+            }
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) { poll() }
+        }
+        poll()
+    }
+
+    /// Bricht den laufenden Transkriptionsauftrag ab – egal, ob er noch auf die Engine wartet (Modell lädt) oder die
+    /// Inferenz schon läuft. Der Auftrag wird sofort und genau einmal als abgebrochen abgeschlossen; was danach noch von
+    /// der Engine oder vom Netzwerk-Auftrag kommt, wird verworfen. Die Aufnahme bleibt beim Aufrufer erhalten.
+    func cancelCurrent() {
+        precondition(Thread.isMainThread)
+        if recoveryID != nil {
+            recoveryID = nil
+            state = .stopped
+            flushWaiters(WhisperError(description: L10n.t("Transkription abgebrochen"), cancelled: true))
+            return
+        }
+        guard let finish = activeFinish else { return }
+        let task = currentTask
+        finish(.failure(WhisperError(description: L10n.t("Transkription abgebrochen"), cancelled: true)))
+        task?.cancel()
+    }
+
+    /// Großzügige Obergrenze statt pauschaler 15 s: schwächere Macs brauchen länger. Der Nutzer kann jederzeit abbrechen.
+    static func inferenceTimeout(audioSeconds: Double) -> TimeInterval {
+        300 + 3 * max(0, audioSeconds)
+    }
+
+    /// Transkribiert eine WAV-Datei über den eigenen Server. Ergebnis immer auf dem Main-Thread, genau einmal.
+    /// LAB: `shoutIntervals` (Schrei-Fenster der Aufnahme, Sekunden) nicht leer -> `verbose_json` anfordern und nur die
+    /// gebrüllten Abschnitte GROSS schreiben (`ShoutText`). Leer -> exakt der bisherige Ablauf mit `json`.
+    func transcribe(wavURL: URL, audioSeconds: Double, shoutIntervals: [ClosedRange<Double>] = [],
+                    completion: @escaping (Swift.Result<String, WhisperError>) -> Void) {
+        transcribeWithLanguage(wavURL: wavURL, audioSeconds: audioSeconds, shoutIntervals: shoutIntervals) { completion($0.map(\.text)) }
+    }
+
+    /// Wie `transcribe`, liefert zusätzlich die beim Aufbau der Anfrage festgelegte und gesendete Sprache dieses Auftrags
+    /// (für die Füllwort-Bereinigung; kein erneutes Lesen der Einstellung nach der Antwort).
+    func transcribeWithLanguage(wavURL: URL, audioSeconds: Double, shoutIntervals: [ClosedRange<Double>] = [],
+                                completion: @escaping (Swift.Result<Transcription, WhisperError>) -> Void) {
+        precondition(Thread.isMainThread)
+        // Es gibt nur einen Auftrag zur selben Zeit. Sollte doch noch einer offen sein, wird er sauber abgeschlossen.
+        cancelCurrent()
+        jobCounter += 1
+        let job = jobCounter
+        activeJob = job
+        // Einziger Weg zum Abschluss dieses Auftrags. Gilt nur, solange er der aktive ist -> höchstens ein Aufruf,
+        // und ein alter Auftrag kann nie den Abschluss eines neueren auslösen.
+        let finish: (Swift.Result<Transcription, WhisperError>) -> Void = { [weak self] result in
+            guard let self = self, self.activeJob == job else { return }
+            self.activeJob = 0
+            self.activeFinish = nil
+            self.currentTask = nil
+            completion(result)
+        }
+        activeFinish = finish
+
+        ensureRunning { [weak self] error in
+            // Wurde der Auftrag inzwischen abgebrochen (z. B. während das Modell lud), startet KEINE Inferenz mehr.
+            guard let self = self, self.activeJob == job else { return }
+            if let error = error { finish(.failure(error)); return }
+            guard let audioData = try? Data(contentsOf: wavURL) else {
+                finish(.failure(WhisperError(description: L10n.t("Die Aufnahme-Datei ist nicht lesbar")))); return
+            }
+            let boundary = "Boundary-\(UUID().uuidString)"
+            var request = URLRequest(url: URL(string: "http://127.0.0.1:\(self.port)/inference")!)
+            request.httpMethod = "POST"
+            request.setValue("multipart/form-data; boundary=\(boundary)", forHTTPHeaderField: "Content-Type")
+            request.timeoutInterval = WhisperService.inferenceTimeout(audioSeconds: audioSeconds)
+
+            var body = Data()
+            func appendField(_ name: String, _ value: String) {
+                body.append("--\(boundary)\r\n".data(using: .utf8)!)
+                body.append("Content-Disposition: form-data; name=\"\(name)\"\r\n\r\n".data(using: .utf8)!)
+                body.append("\(value)\r\n".data(using: .utf8)!)
+            }
+            let wantsShout = !shoutIntervals.isEmpty
+            // Sprache genau einmal festlegen: sie geht in die Anfrage und mit dem Ergebnis zurück.
+            let language = self.effectiveLanguage(audioSeconds: audioSeconds)
+            for f in self.requestFields(language: language, wantsShout: wantsShout) {
+                appendField(f.name, f.value)
+            }
+            body.append("--\(boundary)\r\n".data(using: .utf8)!)
+            body.append("Content-Disposition: form-data; name=\"file\"; filename=\"audio.wav\"\r\n".data(using: .utf8)!)
+            body.append("Content-Type: audio/wav\r\n\r\n".data(using: .utf8)!)
+            body.append(audioData)
+            body.append("\r\n--\(boundary)--\r\n".data(using: .utf8)!)
+            request.httpBody = body
+
+            let task = self.session.dataTask(with: request) { [weak self] data, response, error in
+                let result: Swift.Result<Transcription, WhisperError>
+                if let error = error as NSError? {
+                    if error.code == NSURLErrorCancelled {
+                        result = .failure(WhisperError(description: L10n.t("Transkription abgebrochen"), cancelled: true))
+                    } else if error.code == NSURLErrorTimedOut {
+                        result = .failure(WhisperError(description: L10n.t("Die Transkription hat zu lange gedauert")))
+                    } else {
+                        result = .failure(WhisperError(description: L10n.f("Transkription fehlgeschlagen: %@", error.localizedDescription)))
+                    }
+                } else if let http = response as? HTTPURLResponse, http.statusCode != 200 {
+                    result = .failure(WhisperError(description: L10n.f("Die Sprach-Engine antwortet mit HTTP %d", http.statusCode)))
+                } else if let data = data,
+                          let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                          let text = json["text"] as? String {
+                    // Die Engine liefert je Segment eine Zeile; für ein Diktat wird daraus fortlaufender Text.
+                    // LAB: mit Schrei-Fenstern die gebrüllten Abschnitte GROSS; nicht verwertbar -> unveränderter Text.
+                    if wantsShout, let composed = ShoutText.compose(json: json, shout: shoutIntervals) {
+                        result = .success(Transcription(text: composed.text, language: language))
+                    } else {
+                        result = .success(Transcription(text: ShoutText.plainText(text), language: language))
+                    }
+                } else {
+                    result = .failure(WhisperError(description: L10n.t("Die Antwort der Sprach-Engine ist nicht lesbar")))
+                }
+                DispatchQueue.main.async {
+                    // Antwort nur gelten lassen, wenn der eigene Server die ganze Zeit lief.
+                    if case .success = result, self?.isProcessRunning != true {
+                        finish(.failure(WhisperError(description: L10n.t("Die Sprach-Engine lief während der Transkription nicht mehr"))))
+                    } else {
+                        finish(result)
+                    }
+                }
+            }
+            self.currentTask = task
+            task.resume()
+        }
+    }
+}

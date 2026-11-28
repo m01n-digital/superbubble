@@ -1,0 +1,14 @@
+Sprachaktivitätserkennung (VAD) für Bubblehead Lab: Silero-VAD v6.2, im ggml-Format für whisper.cpp.
+Läuft lokal in der gebündelten Sprach-Engine; kein Audio verlässt den Rechner.
+
+Datei:     ggml-silero-v6.2.0.bin (unverändert, nicht neu konvertiert)
+Größe:     885098 Bytes
+SHA-256:   2aa269b785eeb53a82983a20501ddf7c1d9c48e33ab63a41391ac6c9f7fb6987
+Quelle:    https://huggingface.co/ggml-org/whisper-vad
+Revision:  9ffd54a1e1ee413ddf265af9913beaf518d1639b (Stand 17.11.2025)
+           Modellkarte dort: "license: mit"; HF-LFS-SHA-256 der Datei = obiger Wert (abgerufen 18.11.2026)
+Original:  https://github.com/snakers4/silero-vad, Tag v6.2 (Commit be95df9152c0d7618fa1edfeb296fc3dae32376f)
+Lizenz:    MIT, Copyright (c) 2020-present Silero Team. Unveränderter Lizenztext des Tags v6.2 in
+           ggml-silero-v6.2.0.LICENSE.txt (SHA-256 2e63e9a38b6e8fc0c7bc37ce174caca1862870856c6daf5697cfb785e925520b).
+Hinweis:   Das ggml-Format stammt von ggml-org (whisper.cpp). Die Datei war auch als models/for-tests-silero-v6.2.0-ggml.bin
+           im whisper.cpp-Quellbaum vorhanden und ist byteidentisch zur veröffentlichten Datei (geprüft per cmp).

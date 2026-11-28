@@ -1,0 +1,4 @@
+/* Superbubble · English: localized Info.plist texts (macOS picks them by system language). */
+"NSMicrophoneUsageDescription" = "Superbubble only records while you dictate (dictation key or menu) and turns your speech into text locally on this Mac with Whisper.";
+"NSHumanReadableCopyright" = "Copyright © 2026 m01n. MIT License.";
+"NSScreenCaptureUsageDescription" = "Superbubble uses the screen area behind the figure for the jelly effect. The images stay on this Mac and are never saved.";
