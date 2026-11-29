@@ -1,26 +1,106 @@
 # Superbubble
 
-Superbubble is a dictation app for the Mac, made for working with AI. Press a key, talk, press again – your words are transcribed and pasted where your cursor is. While you speak, a bubble rises from the edge of your screen and talks along with you.
+**Free native macOS dictation app made for working with AI: press a key, speak your prompt, and an animated bubble listens at the edge of your screen. Shout to get CAPITALS, or park files in its belly tray.**
 
-Product page: **https://superbubble.m01n.com/** · Direct download (signed and notarised DMG): **https://superbubble.m01n.com/download/Superbubble-0.3.1-arm64.dmg**
+**[Website & download: superbubble.m01n.com](https://superbubble.m01n.com/)** · **[Releases (signed DMG)](https://github.com/m01n-digital/superbubble/releases/latest)**
 
-- **Talk instead of typing.** Long prompts, notes, messages – dictation goes straight into any app.
-- **Shout → CAPITALS.** Raise your voice and only the shouted parts come out in CAPITAL LETTERS. Useful when you want an AI to really get the point.
-- **The bubble.** An animated bubble with a face appears while you record, thinks while the text is being transcribed and disappears afterwards. Six colours (Mint, Cobalt, Sun Yellow, Lava, Slime Green, Raspberry), eight screen positions; you can poke it and drag it to another edge.
-- **Speech recognition on your Mac.** Recording, speech recognition ([whisper.cpp](https://github.com/ggml-org/whisper.cpp) with the Whisper models), history and dictionary stay on your Mac, as does the screen image behind the bubble that the transparency effect uses (screen recording permission). The bundled engine is only reachable via 127.0.0.1.
-- **Where your text goes.** The recognised text is pasted where your cursor is and, for that, placed on the macOS clipboard. Depending on your settings, macOS can share the clipboard with your other devices (Universal Clipboard). Whatever you paste into an AI service is sent to that service.
-- **Network access.** Superbubble connects to the internet only for:
-  - the Whisper model download from Hugging Face, when you click to download a model (setup or settings);
-  - the update check at `superbubble.m01n.com`: automatically about once a day (*Check for updates automatically*, can be switched off in the settings) or when you click *Check for Updates*. The request sends the app version as User-Agent (`Superbubble/<version>`);
-  - the update download from `superbubble.m01n.com`, when you click to download an update.
-- Dictation in 11 languages plus automatic detection; user interface in German and English.
-- Native Swift + Metal, no web view.
+Built in Swift and Metal with no WebView, **Superbubble** (by [m01n](https://m01n.com/) / m01n digital) runs speech recognition on your Mac via `whisper.cpp` and pastes straight where your cursor is. Raise your voice mid-sentence and only the shouted words arrive in CAPITAL LETTERS. Drag files or screenshots straight into the bubble's belly to keep them visible on screen, then pull them out into any app with tangible resistance and a pop.
+
+`macOS 14+` · `Apple Silicon` · `Swift + Metal` · `No WebView` · `whisper.cpp` · `MIT` · `EN / DE`
+
+[At a glance](#at-a-glance) · [Features](#features) · [Requirements](#requirements) · [Privacy & network](#privacy--network) · [Build from source](#build-from-source) · [Third-party](#third-party-components) · [Deutsch](#deutsch)
+
+<table>
+  <tr>
+    <td align="center" valign="bottom">
+      <img src="docs/media/shout-bubble.png" width="168" alt="Superbubble glowing red with steam puffs and an angry vein while shouting"><br>
+      <sub><b>Shout → CAPITALS</b><br>Glows red when you raise your voice</sub>
+    </td>
+    <td align="center" valign="bottom">
+      <img src="docs/media/refraction-bubble.png" width="323" alt="Lava bubble with transparency and refraction hovering over Swift code"><br>
+      <sub><b>Transparency with refraction</b><br>Live backdrop refraction over your editor</sub>
+    </td>
+    <td align="center" valign="bottom">
+      <img src="docs/media/belly-tray.png" width="181" alt="Mint bubble holding five files in its belly tray while pulling one out"><br>
+      <sub><b>Belly tray</b><br>Park up to 8 files and pull them out with a pop</sub>
+    </td>
+  </tr>
+</table>
+
+## At a glance
+
+| Capability | What you get |
+|---|---|
+| **Shout → CAPITALS** | Raise your voice mid-dictation and only the shouted words arrive in CAPITAL LETTERS while the bubble glows red. |
+| **Belly tray** | Built-in visual clipboard inside the bubble's belly: drag in up to 8 files, folders, or screenshots and pull them out into any app with elastic resistance and a pop. |
+| **Transparency with refraction** | Optional live refraction of whatever sits behind the bubble (Apple Silicon, 16 GB RAM+), with 6 colours, 8 screen positions including the MacBook notch, and 3 sizes. |
+| **Local speech recognition** | Recording and transcription run on your Mac via `whisper.cpp` on `127.0.0.1`, in 11 dictation languages plus automatic detection. |
+| **Dictionary & snippets** | Custom Whisper vocabulary hints, case-insensitive fixed replacements, and multi-line text snippets (`⌥↩`). |
+| **Everyday dictation** | Tap or hold to dictate (`⌘ Right` by default), Escape cancels cleanly, microphone picker, filler-word cleanup, optional media muting, searchable history (up to 200 entries), and autostart. |
+| **Native macOS feel** | Written in Swift and Metal with no WebView, optional click-through mode, fast duck-and-pop across macOS Spaces, and instant EN / DE interface switching. |
+| **One-click signed updates** | Built-in updater verifies an Ed25519 manifest signature, SHA-256 checksum, Apple code signature, and Hardened Runtime before replacing the app. |
+
+## Features
+
+### Shout → CAPITALS
+
+When you are dictating a prompt and want an AI to really get a constraint, raise your voice on those words. Superbubble detects sustained loud speech with the same engine that makes the bubble swell, glow red, and puff steam:
+
+> **You say:** "Summarise the report in three sentences and *(shouted)* don't invent any numbers!"  
+> **Superbubble pastes:** `Summarise the report in three sentences and DON'T INVENT ANY NUMBERS!`
+
+Only words that fall mostly inside the shouted passage turn into capitals (German `ß` becomes `SS`). Everything spoken calmly before and after stays normal, and whenever the detection is uncertain the app inserts your regular text so no word is ever lost. Enabled by default and toggleable in Settings under **General → Dictation behavior**.
+
+### Belly tray
+
+Superbubble includes a visual file clipboard directly inside the bubble's belly:
+
+- **Drop up to 8 items:** Drag files, folders, or screenshots straight to the edge of your screen (the bubble comes out to meet you) or onto the menu bar icon.
+- **Visible while holding:** As long as the belly holds items, the bubble stays quietly at the screen edge with its standby face so you can see what is parked inside.
+- **Pull out with a pop:** Grab any item from the belly and pull it out into an AI chat, browser, editor, or Finder. The bubble stretches with elastic resistance, gives two-stage trackpad haptics, and releases with a crisp pop sound.
+- **Non-destructive:** The belly stores references to your original files (temporary pasted images are cleaned up automatically). Right-click the bubble to list all items, reveal one in Finder, or clear the belly. Restarting for an update clears the belly while leaving all original files untouched.
+
+### The bubble & transparency with refraction
+
+In normal use outside of dictation and an active belly tray (with screen-edge preview off), Superbubble stays hidden and idle. While active, the Metal-rendered bubble reacts to every syllable (babbling, whispering, shouting, thinking, *Aha!*, *Huh?*) and can be poked or stretched with the mouse:
+
+- **6 colours, 8 positions, 3 sizes:** Mint, Cobalt, Sun Yellow, Lava, Slime Green, and Raspberry; four corners and four edge centres (Top Centre tucks under the MacBook notch); Small, Medium, or Large. Hold `⌥ Option` and drag the bubble to any edge or another display at any time.
+- **Transparency with refraction:** On Apple Silicon Macs with at least 16 GB unified memory (60 Hz recommended on Pro/Max/Ultra or 14+ GPU cores; 30 Hz on 16 GB base chips), the bubble can refract the real screen content behind it in real time, complete with configurable density, light direction, and 3D bezel and notch shadows.
+- **Stays out of your way:** Optional click-through mode (with `⌥ Option` still letting you grab the bubble), optional hover peek to fade slightly under the pointer, and fast duck-and-pop when switching macOS Spaces or working beside full-screen apps.
+
+<table>
+  <tr>
+    <td align="center">
+      <img src="docs/media/settings-bubble.png" width="540" alt="Superbubble native macOS settings window showing Figure and Appearance with eight screen positions including the MacBook notch, six colours, three sizes, and expression previews"><br>
+      <sub>Native macOS Settings: 8 screen positions (including the MacBook notch), 6 colours, 3 sizes, and live expression previews</sub>
+    </td>
+  </tr>
+</table>
+
+### Everyday dictation & comfort
+
+- **Flexible trigger & modes:** Defaults to Right `⌘` in *Hold or tap (automatic)* mode (tap to start/stop, or hold for push-to-talk). Also supports Right `⌥`, Right `⌃`, `Fn`/Globe, or a custom shortcut, plus dedicated *Hold only (push to talk)* and *Tap only (start / stop)* modes. Pressing `Esc` cancels an active dictation without leaking the key to the app behind it.
+- **11 dictation languages + auto:** German, English, French, Spanish, Italian, Dutch, Polish, Portuguese, Turkish, Ukrainian, and Japanese, plus automatic detection with short-dictation fallback (< 2 s uses your system language). The app interface switches immediately between English and German without restarting.
+- **4 local Whisper models:** Small, Large v3 Turbo (compact Q5), Large v3 Turbo, and Large v3, with a RAM-based recommendation during the 3-step first-run setup.
+- **Dictionary & multi-line snippets:** Add domain terms and names as Whisper hints, define whole-word case-insensitive replacements, and insert line breaks with `⌥↩` for reusable multi-line prompt blocks or signatures.
+- **Audio & cleanup:** Pick a dedicated microphone (with automatic fallback to the system default), optionally mute playing media during dictation, strip filler words (*uh*, *um*, German *äh*, *ähm*, plus stuttered duplicate words), and play built-in sounds (toggleable).
+- **History, paste safety & updates:** Stores up to 200 dictations locally with instant search, one-click copy/repaste of the last dictation, and *Transcribe Again* if recognition fails. Target-window protection avoids pasting into the wrong app if you switched windows (keeping the text on the clipboard instead), optional clipboard restore brings back your previous clipboard after ~0.25 s, autostart is opt-in, and the built-in updater installs verified releases in one click.
 
 ## Requirements
 
 - macOS 14 Sonoma or later
 - Apple Silicon (M1 or later); there is no Intel build
 - Microphone and Accessibility permission (to paste the text); the app asks on first launch
+- Screen Recording permission is optional and only requested if you enable transparency with refraction (requires Apple Silicon with at least 16 GB unified memory)
+
+## Privacy & network
+
+- **Speech recognition on your Mac.** Recording, speech recognition ([whisper.cpp](https://github.com/ggml-org/whisper.cpp) with the Whisper models), history, and dictionary stay on your Mac, as does the screen image behind the bubble used by transparency with refraction (Screen Recording permission; nothing is saved or sent). The bundled engine is only reachable via `127.0.0.1`.
+- **Where your text goes.** The recognised text is pasted where your cursor is and, for that, placed on the macOS clipboard. Depending on your settings, macOS can share the clipboard with your other devices (Universal Clipboard). Whatever you paste into an AI service is sent to that service.
+- **Network access.** Superbubble connects to the internet only for:
+  - the Whisper model download from Hugging Face (`huggingface.co/ggerganov/whisper.cpp`, pinned revision, SHA-256 checked), when you click to download a model (setup or settings);
+  - the update check at `superbubble.m01n.com`: automatically about once a day (*Check for updates automatically*, can be switched off in the settings) or when you click *Check for Updates*. The request sends the app version as User-Agent (`Superbubble/<version>`);
+  - the update download from `superbubble.m01n.com`, when you click to download an update.
 
 ## Build from source
 
@@ -30,9 +110,9 @@ You need the Xcode command line tools (`swiftc`, `codesign`). No Xcode project, 
 bash build.sh
 ```
 
-This compiles the app, checks the shaders and localisations and signs it ad hoc. The result is `/tmp/superbubble-work/superbubble-build/Superbubble.app` (change with `LAB_OUT_DIR=/some/folder`). The script does not start, install or quit anything.
+This compiles the app, checks the shaders and localisations, and signs it ad hoc. The result is `/tmp/superbubble-work/superbubble-build/Superbubble.app` (change with `LAB_OUT_DIR=/some/folder`). The script does not start, install, or quit anything.
 
-This build has **no speech engine** yet: it starts and shows the bubble, but cannot dictate. To build the engine (`whisper-server` from whisper.cpp v1.9.5, static, Metal) you additionally need `git`, network access and [`uv`](https://github.com/astral-sh/uv) (it puts cmake/ninja into a local venv; nothing is installed globally):
+This build has **no speech engine** yet: it starts and shows the bubble, but cannot dictate. To build the engine (`whisper-server` from `whisper.cpp` v1.9.5, static, Metal) you additionally need `git`, network access, and [`uv`](https://github.com/astral-sh/uv) (it puts `cmake`/`ninja` into a local venv; nothing is installed globally):
 
 ```bash
 bash Packaging/build-engine.sh          # result: /tmp/superbubble-work/superbubble-package/engine/whisper-server
@@ -42,36 +122,50 @@ open /tmp/superbubble-work/superbubble-build/Superbubble.app
 
 On first use, the app downloads the Whisper model you pick in its settings (from Hugging Face, pinned revision, SHA-256 checked) to `~/Library/Application Support/Superbubble/models/`.
 
-Notes:
+### Build & release notes
 
-- A self-built, ad hoc signed copy is meant for your own Mac. macOS asks for the microphone, Accessibility and screen recording permissions again for every new build.
-- Self-built copies still check the official update feed (`https://superbubble.m01n.com/updates/latest.json`). The client accepts an update only if the manifest carries a valid Ed25519 signature for the public key in this repository (only the public key is here), the archive matches the size and SHA-256 from the manifest, and the app inside passes Apple's code signature check (strict, including nested code and all architectures) against a fixed requirement: Apple certificate chain (`anchor apple generic`), bundle ID `com.m01n.superbubble`, team ID `UA3AACQWP2` in the leaf certificate. In addition the signature must use the Hardened Runtime and carry that team ID. The client does not check the certificate type (Developer ID Application) separately; `Packaging/publish-update.sh` checks it before publishing.
-- `Packaging/build-release.sh` builds a Developer ID-signed, notarised DMG. It needs your own Apple developer account (`PKG_SIGN_ID`, `PKG_NOTARY_PROFILE`). `Packaging/publish-update.sh` signs and uploads update packages. If you publish your own builds, use your own key pair (`Packaging/update-sign.swift`), host and team ID in `Sources/AppUpdater.swift`, and a bundle ID of your own.
-- `tools/` holds the test and check tools used during development (`bash tools/<name>/run.sh`). They write only to folders under `/tmp`. Code comments and most tool output are in German. `notchcheck`, `randschattencheck` and `positionscheck` compare bit for bit against the published state 0.3.1 (commit `5f87529`) by default; pass another commit as the second argument. Not part of the public checks, because they need unpublished development states (they stop with exit code 3): the comparison run of `optikcheck` (`bash tools/optikcheck/run.sh belege` works without it), `bash tools/fixcheck/run.sh belly` and the before/after sheets `tools/notchcheck/beleg.sh` and `tools/randschattencheck/beleg.sh`.
+- **Self-built permissions:** A self-built, ad hoc signed copy is meant for your own Mac. macOS asks for the Microphone, Accessibility, and Screen Recording permissions again for every new build.
+- **Update signature verification:** Self-built copies still check the official update feed (`https://superbubble.m01n.com/updates/latest.json`). The client accepts an update only if the manifest carries a valid Ed25519 signature for the public key in this repository (only the public key is here), the archive matches the size and SHA-256 from the manifest, and the app inside passes Apple's code signature check (strict, including nested code and all architectures) against a fixed requirement: Apple certificate chain (`anchor apple generic`), bundle ID `com.m01n.superbubble`, team ID `UA3AACQWP2` in the leaf certificate. In addition the signature must use the Hardened Runtime and carry that team ID. The client does not check the certificate type (Developer ID Application) separately; `Packaging/publish-update.sh` checks it before publishing.
+- **Signed releases & custom forks:** `Packaging/build-release.sh` builds a Developer ID-signed, notarised DMG. It needs your own Apple developer account (`PKG_SIGN_ID`, `PKG_NOTARY_PROFILE`). `Packaging/publish-update.sh` signs and uploads update packages. If you publish your own builds, use your own key pair (`Packaging/update-sign.swift`), host and team ID in `Sources/AppUpdater.swift`, and a bundle ID of your own.
+- **Development checks (`tools/`):** `tools/` holds the test and check tools used during development (`bash tools/<name>/run.sh`). They write only to folders under `/tmp`. Code comments and most tool output are in German. `notchcheck`, `randschattencheck`, and `positionscheck` compare bit for bit against the published 0.3.1 baseline (commit `5f87529`) by default (pass another commit as the second argument; release 0.3.2 adds Space-switching duck-and-pop on top). Checks that need unpublished development states stop with exit code 3: the comparison run of `optikcheck` (`bash tools/optikcheck/run.sh belege` works without it), `bash tools/fixcheck/run.sh belly`, and the before/after sheets `tools/notchcheck/beleg.sh` and `tools/randschattencheck/beleg.sh`.
 
 ## Third-party components
 
-whisper.cpp/ggml, cpp-httplib, nlohmann/json, the Silero VAD model and the OpenAI Whisper model weights are under the MIT licence. Two more components are compiled into the engine from the whisper.cpp source: stb_vorbis 1.22 (MIT or public domain; Superbubble uses it under the MIT licence) and miniaudio 0.11.24 (public domain or MIT-0; Superbubble uses it under MIT-0). Details, additional copyright notices and full licence texts: [`THIRD-PARTY-NOTICES.md`](THIRD-PARTY-NOTICES.md), `Packaging/licenses/` and `Resources/ggml-silero-v6.2.0.LICENSE.txt`. Every app bundle with an embedded engine, self-built or release, contains them as `Contents/Resources/THIRD-PARTY-NOTICES.txt`. The Whisper models are not part of this repository; the app downloads them on request.
+`whisper.cpp/ggml`, `cpp-httplib`, `nlohmann/json`, the Silero VAD model, and the OpenAI Whisper model weights are under the MIT licence. Two more components are compiled into the engine from the `whisper.cpp` source: `stb_vorbis 1.22` (MIT or public domain; Superbubble uses it under the MIT licence) and `miniaudio 0.11.24` (public domain or MIT-0; Superbubble uses it under MIT-0). Details, additional copyright notices, and full licence texts are in [`THIRD-PARTY-NOTICES.md`](THIRD-PARTY-NOTICES.md), [`Packaging/licenses/`](Packaging/licenses/), and [`Resources/ggml-silero-v6.2.0.LICENSE.txt`](Resources/ggml-silero-v6.2.0.LICENSE.txt). Every app bundle with an embedded engine, self-built or release, contains them as `Contents/Resources/THIRD-PARTY-NOTICES.txt`. The Whisper models are not part of this repository; the app downloads them on request.
 
 ## Licence
 
-MIT – see [`LICENSE`](LICENSE). Copyright (c) 2026 m01n.
+MIT, see [`LICENSE`](LICENSE). Copyright (c) 2026 [m01n](https://m01n.com/) (m01n digital).
 
 ---
 
 ## Deutsch
 
-Superbubble ist eine Diktier-App für den Mac, gemacht für die Arbeit mit KI: Taste drücken, sprechen, nochmal drücken – der Text landet dort, wo der Cursor steht. Beim Sprechen taucht am Bildschirmrand eine Bubble auf und plappert mit. Wer schreit, bekommt die geschrienen Stellen in GROSSBUCHSTABEN.
+**Superbubble** ist eine kostenlose native macOS-Diktier-App von [m01n](https://m01n.com/) (m01n digital), gemacht für die Arbeit mit KI (Swift + Metal, ohne WebView). Taste drücken, Prompt sprechen, loslassen oder nochmal drücken: Der Text landet direkt an deinem Cursor, während am Bildschirmrand eine animierte Bubble mitplappert.
 
-Datenschutz: Aufnahme, Spracherkennung (whisper.cpp), History und Wörterbuch bleiben auf dem Mac, ebenso das Bildschirmbild hinter der Bubble, das der Transparenz-Effekt nutzt (Bildschirmaufnahme-Recht); die mitgelieferte Engine ist nur über 127.0.0.1 erreichbar. Der erkannte Text wird dort eingefügt, wo der Cursor steht, und liegt dafür in der macOS-Zwischenablage. Je nach Einstellung kann macOS die Zwischenablage mit deinen anderen Geräten teilen (geräteübergreifende Zwischenablage). Was du in eine KI einfügst, geht an diese KI.
+**[Produktseite & Download: superbubble.m01n.com](https://superbubble.m01n.com/)** · **[Releases (signierte DMG)](https://github.com/m01n-digital/superbubble/releases/latest)**
 
-Netzwerkzugriffe gibt es nur für:
-- den Download eines Whisper-Modells von Hugging Face, wenn du ihn anklickst (Einrichtung oder Einstellungen);
-- die Update-Prüfung bei `superbubble.m01n.com`: automatisch etwa einmal am Tag (*Automatisch nach Updates suchen*, in den Einstellungen abschaltbar) oder auf Klick auf *Nach Updates suchen*. Dabei geht die App-Version als User-Agent mit (`Superbubble/<Version>`);
-- den Download eines Updates von `superbubble.m01n.com`, wenn du ihn anklickst.
+### Das Wichtigste auf einen Blick
 
-Voraussetzungen: macOS 14 oder neuer, Apple Silicon. Produktseite: **https://superbubble.m01n.com/** · Direkter Download (signierte, notarisierte DMG): **https://superbubble.m01n.com/download/Superbubble-0.3.1-arm64.dmg**
+- **Schreien → GROSSBUCHSTABEN:** Wirst du beim Diktieren laut, glüht die Bubble rot auf und genau die geschrienen Abschnitte landen in GROSSBUCHSTABEN. Der Rest bleibt normal; im Zweifel kommt der reguläre Text ohne Textverlust.
+- **Bauch-Ablage:** Eingebaute visuelle Zwischenablage direkt im Bubble-Bauch. Ziehe bis zu 8 Dateien, Ordner oder Screenshots in die Bubble (oder aufs Menüleisten-Symbol), behalte sie im Blick und ziehe sie mit spürbarem Widerstand, Trackpad-Haptik und einem Plopp in jede andere App oder den Finder heraus. Die Originaldateien bleiben unberührt.
+- **Transparenz mit Lichtbrechung:** Auf Apple-Silicon-Macs ab 16 GB Arbeitsspeicher scheint der echte Bildschirminhalt hinter der Bubble gebrochen und eingefärbt durch. Dazu kommen 6 Farben (Mint, Kobalt, Sonnengelb, Lava, SlimeGrün, Himbeere), 8 Positionen inklusive MacBook-Notch, 3 Größen, optionaler Durchklick-Modus und schnelles Ab- und Wiederauftauchen beim Wechsel zwischen macOS-Schreibtischen.
+- **Alltags-Komfort:** 11 Diktiersprachen plus Automatisch (mit Kurzdiktat-Schutz unter 2 s), sofort umschaltbare Oberfläche auf Deutsch und Englisch, lokales Wörterbuch und mehrzeilige Textbausteine (`⌥↩`), Füllwörter-Filter, Mikrofonwahl, optionales Stummschalten laufender Medien beim Diktieren, durchsuchbare History (bis zu 200 Einträge), Autostart und ein Ed25519-signierter Ein-Klick-Updater.
 
-Aus dem Quelltext bauen: `bash build.sh` (App ohne Sprach-Engine). Mit Engine: erst `bash Packaging/build-engine.sh` (braucht `git`, `uv` und Netz), dann `SUPERBUBBLE_ENGINE=/tmp/superbubble-work/superbubble-package/engine/whisper-server bash build.sh`; das Bundle enthält dann auch die Drittanbieter-Hinweise (`Contents/Resources/THIRD-PARTY-NOTICES.txt`). Details oben im englischen Teil.
+### Datenschutz & Netzwerk
 
-Lizenz: MIT, Copyright (c) 2026 m01n. Drittkomponenten: siehe [`THIRD-PARTY-NOTICES.md`](THIRD-PARTY-NOTICES.md) (stb_vorbis wird unter MIT genutzt, miniaudio unter MIT-0).
+- **Auf deinem Mac:** Aufnahme, Spracherkennung (`whisper.cpp` lokal auf `127.0.0.1`), History, Wörterbuch und der Bildschirmausschnitt hinter der Bubble für Transparenz mit Lichtbrechung (Bildschirmaufnahme-Freigabe, nichts wird gespeichert oder gesendet) bleiben auf dem Mac.
+- **Wohin dein Text geht:** Der erkannte Text wird an deinem Cursor eingefügt und liegt dafür in der macOS-Zwischenablage. Je nach macOS-Einstellung kann die Zwischenablage mit deinen anderen Geräten geteilt werden (geräteübergreifende Zwischenablage / Universal Clipboard). Was du in eine KI einfügst, geht an diese KI.
+- **Netzwerkzugriffe gibt es nur für:**
+  - den Download eines Whisper-Modells von Hugging Face, wenn du ihn anklickst (Einrichtung oder Einstellungen);
+  - die Update-Prüfung bei `superbubble.m01n.com`: automatisch etwa einmal am Tag (*Automatisch nach Updates suchen*, in den Einstellungen abschaltbar) oder auf Klick auf *Nach Updates suchen*. Dabei wird die App-Version als User-Agent gesendet (`Superbubble/<Version>`);
+  - den Download eines Updates von `superbubble.m01n.com`, wenn du ihn anklickst.
+
+### Voraussetzungen & Bauen aus dem Quelltext
+
+- **Voraussetzungen:** macOS 14 Sonoma oder neuer, Apple Silicon (kein Intel-Build), Freigaben für Mikrofon und Bedienungshilfen (Bildschirmaufnahme nur optional für Transparenz mit Lichtbrechung ab 16 GB RAM).
+- **Selbst bauen:** `bash build.sh` baut die App ohne Sprach-Engine. Mit Engine zuerst `bash Packaging/build-engine.sh` (braucht `git`, `uv` und Netz), danach `SUPERBUBBLE_ENGINE=/tmp/superbubble-work/superbubble-package/engine/whisper-server bash build.sh`; das Bundle enthält dann auch die Drittanbieter-Hinweise (`Contents/Resources/THIRD-PARTY-NOTICES.txt`). Alle technischen Hinweise zu Selbst-Builds, Ed25519-/Apple-Signaturprüfung, Release-Skripten und `tools/` stehen oben im englischen Abschnitt [Build from source](#build-from-source).
+
+### Lizenz & Drittkomponenten
+
+MIT, siehe [`LICENSE`](LICENSE), Copyright (c) 2026 [m01n](https://m01n.com/) (m01n digital). Drittkomponenten (`whisper.cpp/ggml`, `cpp-httplib`, `nlohmann/json`, Silero VAD, OpenAI Whisper weights, `stb_vorbis 1.22` unter MIT, `miniaudio 0.11.24` unter MIT-0): siehe [`THIRD-PARTY-NOTICES.md`](THIRD-PARTY-NOTICES.md), [`Packaging/licenses/`](Packaging/licenses/) und [`Resources/ggml-silero-v6.2.0.LICENSE.txt`](Resources/ggml-silero-v6.2.0.LICENSE.txt).

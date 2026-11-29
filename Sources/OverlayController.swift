@@ -250,6 +250,16 @@ final class OverlayController: NSObject, MTKViewDelegate {
         var spaceChangeEvents = 0        // NSWorkspace.activeSpaceDidChange (empfangen, verborgen nur gezählt)
         var spaceReasserts = 0           // Figuren-Panel nicht auf dem aktiven Space (beim Aufwachen/Wechsel): frisch angelegt
         var markerSpaceReasserts = 0     // dasselbe für die Ziel-Marke
+        var spaceDucks = 0               // Space-Duck begonnen (sichtbare Figur, Schreibtischwechsel)
+        var spaceDuckRestarts = 0        // weiterer Wechsel während des laufenden Duck (bleibt unten bis der neueste frisch ist)
+        var spaceDuckSkips = 0           // Wechsel bei angefasster Figur/Bauch, Datei-Drag oder Umziehen: kein Duck
+        var spaceDuckPopsFresh = 0       // wieder aufgetaucht mit frischem Götterspeise-Frame nach dem Wechsel
+        var spaceDuckPopsTimeout = 0     // wieder aufgetaucht nach Maximal-Wartezeit (statischer Schreibtisch / Aufnahme-Pause)
+        var spaceDuckPopsDirect = 0      // wieder aufgetaucht ohne Götterspeise bzw. ohne laufende Aufnahme
+        var spaceDuckPopsInteraction = 0 // abgebrochen und aufgetaucht, weil die Figur während des Abtauchens angefasst wurde
+        var spaceDuckAborts = 0          // abgebrochen ohne Auftauchen (Aktivitätsende, forceHide, Positions-/Bildschirmwechsel)
+        var spaceDuckReactionsSuppressed = 0 // nachgereichte Abschluss-Reaktion nach Aktivitätsende im Duck verworfen
+        var spaceDuckLastBottomMs = -1.0 // Dauer unten vor dem letzten Wiederauftauchen
     }
 
     /// Ungeklemmte Abstände zwischen draw()-Aufrufen der aktuellen bzw. letzten sichtbaren Phase (seit wake()).
@@ -446,6 +456,19 @@ final class OverlayController: NSObject, MTKViewDelegate {
     private var observers: [NSObjectProtocol] = []
     private var panelObservers: [NSObjectProtocol] = []
     private var spaceObserver: NSObjectProtocol?
+    /// Space-Duck: Zeitpunkt (`mach_absolute_time`) des letzten Schreibtischwechsels und Ankunft unten (0 = noch nicht unten).
+    private var spaceDuckChangeMach: UInt64 = 0
+    private var spaceDuckBottomSince: CFTimeInterval = 0
+    /// Space-Duck durch Aktivitätsende abgebrochen: bis zum Verbergen bzw. nächsten Antrieb keine nachgereichte Abschluss-Reaktion
+    /// (sie würde die Figur aus dem Rückzug wieder hochholen).
+    private var spaceDuckEndedByIdle = false
+    /// Space-Duck: Anzeigezeit des zuletzt veröffentlichten Götterspeise-Frames (`BackdropCapture.lastDeliveredDisplayTime`),
+    /// nil = keine laufende Aufnahme (dann wird nicht auf einen Frame gewartet). Nur im laufenden draw()-Takt abgefragt.
+    var backdropFrameClock: (() -> UInt64?)?
+    /// Kurzer, lesbarer Boden-Moment, bevor die Figur wieder herauskommt.
+    static let spaceDuckMinBottom = 0.03
+    /// Höchstens so lange wartet die Figur unten auf den ersten frischen Frame nach dem Wechsel.
+    static let spaceDuckFreshTimeout = 0.22
     private(set) var frameGaps = FrameGapStats()
     /// Beim Einblenden einmal ermittelter Zielbildschirm (Fallback, solange das Panel noch keinen Bildschirm meldet).
     private var targetDisplayID: CGDirectDisplayID?
@@ -651,6 +674,7 @@ final class OverlayController: NSObject, MTKViewDelegate {
         guard newDrive != drive else { return }
         if newDrive != .none {
             leavingWakeZone = false
+            spaceDuckEndedByIdle = false
         } else if drive == .holding && !leavingWakeZone {
             consumeDragPasteboard()
         }
@@ -663,6 +687,10 @@ final class OverlayController: NSObject, MTKViewDelegate {
             }
             sim.setDrive(newDrive)
         } else {
+            // Aktivität endet während des Space-Duck: kein Wiederauftauchen (auch nicht für eine Abschluss-Reaktion),
+            // normales Abtauchen in den Ruhezustand.
+            if sim.spaceDucking { stats.spaceDuckAborts += 1; sim.cancelReaction(); spaceDuckEndedByIdle = true }
+            spaceDuckBottomSince = 0
             sim.setDrive(.none)
             if presence == .visible { presence = .diving }
         }
@@ -673,6 +701,8 @@ final class OverlayController: NSObject, MTKViewDelegate {
     /// verzögert nichts außerhalb der Figur. Ein neuer Antrieb (`setDrive(.speaking)`) bricht sie sofort ab.
     func playReaction(_ reaction: BubbleSim.Reaction) {
         guard presence != .hidden else { return }
+        // Aktivität endete mitten im Space-Duck: kein Hochploppen für eine nachgereichte Reaktion, weiter in den Ruhezustand.
+        if spaceDuckEndedByIdle { stats.spaceDuckReactionsSuppressed += 1; return }
         sim.startReaction(reaction)
         forceInputTick = true
     }
@@ -745,6 +775,7 @@ final class OverlayController: NSObject, MTKViewDelegate {
         if sim.moving { cancelMove() }
         sim.position = position
         guard presence != .hidden else { return }   // verborgen: beim nächsten Einblenden frisch platziert
+        cancelSpaceDuck()                           // die Figur wächst an der neuen Stelle ohnehin frisch heraus
         // Auf demselben Bildschirm bleiben, nur Kante/Ecke wechseln; die Figur taucht an der neuen Stelle neu auf.
         let screen = window.screen ?? fallbackScreen()
         let rect = frame(on: screen, position: position)
@@ -1005,6 +1036,7 @@ final class OverlayController: NSObject, MTKViewDelegate {
         if sim.moving { cancelMove() }
         let current = window.screen ?? fallbackScreen()
         guard OverlayController.displayID(of: screen) != OverlayController.displayID(of: current) else { return }
+        cancelSpaceDuck()
         targetDisplayID = OverlayController.displayID(of: screen)
         let rect = frame(on: screen, position: position)
         applyPanelFrame(rect, notch: notch(for: screen), display: false)
@@ -1091,6 +1123,8 @@ final class OverlayController: NSObject, MTKViewDelegate {
         renderer.optics.hoverPeek = 0
         renderer.backdrop = nil
         pendingCaptures.removeAll()
+        spaceDuckBottomSince = 0
+        spaceDuckEndedByIdle = false
         hiddenSince = CACurrentMediaTime()
         stats.hideCount += 1
         stats.lastHideUptime = hiddenSince
@@ -1110,6 +1144,9 @@ final class OverlayController: NSObject, MTKViewDelegate {
         belly?.endPull()
         if belly?.count == 0 { renderer.setBellyTiles([]) }
         drive = .none
+        if sim.spaceDucking { stats.spaceDuckAborts += 1 }
+        spaceDuckBottomSince = 0
+        spaceDuckEndedByIdle = false
         sim.forceHidden()
         guard presence != .hidden else { consumeDragPasteboard(); return }
         pendingClear = true
@@ -1126,6 +1163,11 @@ final class OverlayController: NSObject, MTKViewDelegate {
     private func activeSpaceChanged() {
         stats.spaceChangeEvents += 1
         guard presence != .hidden else { return }
+        // Space-Duck nur bei sichtbarer, aktiver und nicht angefasster Figur. Vor der Erneuerung gelesen: die entspannt einen
+        // begonnenen Bauchgriff, der danach nicht mehr als Anfassen zählte.
+        let active = presence == .visible && drive != .none
+        let handling = userHandlingFigure
+        let duck = active && !handling
         // Erst beide Fenster erneuern (Figur, dann Marke unter der neuen Figur), dann genau EINE Meldung mit der
         // vollständigen neuen Fensterliste (ein Filter-Nachzug statt zwei konkurrierender).
         var renewed = renewPanelIfOffActiveSpace()
@@ -1135,6 +1177,74 @@ final class OverlayController: NSObject, MTKViewDelegate {
         }
         if renewed { onOwnWindowsChanged?() }
         onPanelGeometryChanged?()
+        if duck {
+            beginSpaceDuck()
+        } else if active {
+            stats.spaceDuckSkips += 1
+            // Griff/Drag während eines schon laufenden Duck: die Erneuerung oben hat den Griff evtl. schon gelöst, die Absicht
+            // galt aber der Figur -> sofort abbrechen und wieder auftauchen, nicht weiter zum Boden.
+            if handling && sim.spaceDucking {
+                stats.spaceDuckPopsInteraction += 1
+                spaceDuckBottomSince = 0
+                sim.endSpaceDuck(pop: true)
+            }
+        }
+    }
+
+    // MARK: Space-Duck-and-Pop
+
+    /// Figur oder Bauch werden gerade angefasst/bewegt, oder ein Datei-Drag läuft: dann nie aus der Hand abtauchen.
+    private var userHandlingFigure: Bool {
+        sim.pointerDown || sim.moving || belly?.pulledID != nil || belly?.draggingItemID != nil ||
+            bellyDragWake || dropHover || externalDrag || panelDragPoint != nil
+    }
+
+    /// Läuft ein Space-Duck (abtauchend oder unten wartend)?
+    var spaceDuckActive: Bool { sim.spaceDucking }
+
+    /// Schneller Rückzug in die Kante; Antrieb, Ausdruck, Bauch und Vorschau bleiben, der Display-Link läuft weiter.
+    /// Ein weiterer Wechsel setzt Zeitpunkt und Boden-Zeit zurück: sie bleibt unten, bis der NEUESTE Schreibtisch frisch ist.
+    private func beginSpaceDuck() {
+        if sim.spaceDucking { stats.spaceDuckRestarts += 1 } else { stats.spaceDucks += 1 }
+        spaceDuckChangeMach = mach_absolute_time()
+        spaceDuckBottomSince = 0
+        sim.beginSpaceDuck()
+        forceInputTick = true
+    }
+
+    /// Ohne Wiederauftauch-Impuls beenden (Positions-/Bildschirmwechsel: dort wächst die Figur normal neu heraus).
+    private func cancelSpaceDuck() {
+        guard sim.spaceDucking else { return }
+        stats.spaceDuckAborts += 1
+        spaceDuckBottomSince = 0
+        sim.endSpaceDuck(pop: false)
+    }
+
+    /// Im draw()-Takt (kein eigener Timer): unten angekommen auf einen frischen Götterspeise-Frame warten (höchstens
+    /// `spaceDuckFreshTimeout`), ohne Götterspeise/Aufnahme nach dem kurzen Boden-Moment direkt wieder auftauchen.
+    private func updateSpaceDuck(now: CFTimeInterval) {
+        guard sim.spaceDucking else { return }
+        if userHandlingFigure {
+            stats.spaceDuckPopsInteraction += 1
+            spaceDuckBottomSince = 0
+            sim.endSpaceDuck(pop: true)
+            return
+        }
+        guard sim.spaceDuckAtBottom else { return }
+        if spaceDuckBottomSince == 0 { spaceDuckBottomSince = now }
+        let down = now - spaceDuckBottomSince
+        guard down >= OverlayController.spaceDuckMinBottom else { return }
+        let clock = renderer.optics.jellyEnabled ? backdropFrameClock?() : nil
+        if let t = clock {
+            if t >= spaceDuckChangeMach { stats.spaceDuckPopsFresh += 1 }
+            else if down >= OverlayController.spaceDuckFreshTimeout { stats.spaceDuckPopsTimeout += 1 }
+            else { return }
+        } else {
+            stats.spaceDuckPopsDirect += 1
+        }
+        stats.spaceDuckLastBottomMs = down * 1000
+        spaceDuckBottomSince = 0
+        sim.endSpaceDuck(pop: true)
     }
 
     /// Figuren-Panel nicht (mehr) auf dem aktiven Space: durch ein frisches Panel ersetzen (`OverlayPanel.renewed`).
@@ -1333,6 +1443,7 @@ final class OverlayController: NSObject, MTKViewDelegate {
         }
         renderer.optics.hoverPeek = hoverPeek
 
+        updateSpaceDuck(now: now)
         // Volle Frame-Zeit in gleich großen Teilschritten ≤ 40 ms (vorher: Rest über 40 ms verworfen → Zeitlupe).
         let step = OverlayController.advance(sim, by: timing)
         stats.physicsSteps += 1
@@ -1352,6 +1463,11 @@ final class OverlayController: NSObject, MTKViewDelegate {
             return
         }
         belly?.update(sim: sim, renderer: renderer, dt: elapsed)
+        if sim.spaceDuckAtBottom {
+            // Space-Duck unten: sauberer transparenter Frame (wie beim Umziehen); Simulation und Bauch laufen unsichtbar weiter.
+            renderer.renderClear(in: view)
+            return
+        }
         let capture = pendingCaptures.isEmpty ? nil : pendingCaptures.removeFirst()
         renderer.render(in: view, sim: sim, colorId: colorId, captureURL: capture)
     }
@@ -1434,6 +1550,18 @@ final class OverlayController: NSObject, MTKViewDelegate {
             "spaceChangeEvents": stats.spaceChangeEvents,
             "spaceReasserts": stats.spaceReasserts,
             "markerSpaceReasserts": stats.markerSpaceReasserts,
+            "spaceDucks": stats.spaceDucks,
+            "spaceDuckActive": sim.spaceDucking,
+            "spaceDuckAtBottom": sim.spaceDuckAtBottom,
+            "spaceDuckRestarts": stats.spaceDuckRestarts,
+            "spaceDuckSkips": stats.spaceDuckSkips,
+            "spaceDuckPopsFresh": stats.spaceDuckPopsFresh,
+            "spaceDuckPopsTimeout": stats.spaceDuckPopsTimeout,
+            "spaceDuckPopsDirect": stats.spaceDuckPopsDirect,
+            "spaceDuckPopsInteraction": stats.spaceDuckPopsInteraction,
+            "spaceDuckAborts": stats.spaceDuckAborts,
+            "spaceDuckReactionsSuppressed": stats.spaceDuckReactionsSuppressed,
+            "spaceDuckLastBottomMs": stats.spaceDuckLastBottomMs,
             "moveMarkerOnActiveSpace": moveMarker?.isOnActiveSpace ?? false,
             "bellyCount": belly?.count ?? 0,
             "bellyDragWake": bellyDragWake,

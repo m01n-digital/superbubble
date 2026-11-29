@@ -321,6 +321,10 @@ final class BubbleSim {
     private(set) var showAmount = 0.0
     private var fastBellyDive = false
     private var showVel = 0.0
+    /// LAB Space-Duck: Figur taucht beim Schreibtischwechsel kurz ab und wartet unten (Zustand bleibt, nur showAmount sinkt).
+    private(set) var spaceDucking = false
+    /// LAB Space-Duck: zackiges Wiederauftauchen läuft (steifere Feder bis zur Ruhe oben).
+    private(set) var spacePopping = false
     private(set) var mood: Mood = .schlafend
     private var phaseTime = 0.0
     private var nodes = [Node](repeating: Node(), count: BubbleSim.spineCount)
@@ -370,6 +374,43 @@ final class BubbleSim {
     /// Entspricht `shouldPopUp` im Original, erweitert um den Nachdenk-Zustand und die kurze Abschluss-Reaktion.
     /// LAB: während des Umziehens taucht die Figur ab (hat sich gelöst); nach dem Einrasten bleibt sie kurz oben (Ankunft).
     var shouldPopUp: Bool { !moving && (drive != .none || ptr.down || reaction != nil || clockTime < arrivalUntil) }
+
+    // MARK: LAB: Space-Duck-and-Pop (Schreibtischwechsel)
+
+    /// Abtauch-Rate der kritisch gedämpften Space-Duck-Feder: von ganz oben bis showAmount ≤ 0,005 in ≈ 117 ms
+    /// (60 und 120 Hz; `fastBellyDive` = 23 braucht ≈ 330 ms).
+    static let spaceDuckRate = 65.0
+    /// Feder des Wiederauftauchens (Steifigkeit, Dämpfung): 90 % nach ≈ 225 ms, ≈ 3 % Überschwingen. Normales Auftauchen: 28 / 7,8.
+    static let spacePopStiffness = 140.0
+    static let spacePopDamping = 17.0
+
+    /// Unten angekommen und gehalten (das Overlay zeichnet dann nur Transparenz).
+    var spaceDuckAtBottom: Bool { spaceDucking && showAmount == 0 }
+
+    /// Schnell in die Kante abtauchen, ohne Antrieb, Stimme, Ausdruck, Reaktion oder Bauch-Zustand anzufassen.
+    /// Ein erneuter Aufruf (weiterer Wechsel) taucht aus jeder Lage (auch mitten im Auftauchen) wieder ab.
+    func beginSpaceDuck() {
+        guard drive != .none else { return }
+        spaceDucking = true
+        spacePopping = false
+    }
+
+    /// Space-Duck beenden. `pop`: zackig mit dem Hochschnell-Impuls des normalen Auftauchens wieder heraus; ohne `pop` übernimmt
+    /// die normale Feder (z. B. Positionswechsel mit frischem Herauswachsen).
+    func endSpaceDuck(pop: Bool) {
+        guard spaceDucking else { return }
+        spaceDucking = false
+        guard pop, drive != .none else { return }
+        spacePopping = true
+        // Abbruch mitten im Rückzug: keine Einfahrgeschwindigkeit mitnehmen, sonst sänke die Figur unter die Trefferschwelle.
+        if showVel < 0 { showVel = 0 }
+        if showAmount < 0.5 {
+            // Derselbe Impuls wie beim Auftauchen (setDrive, steigende Flanke).
+            kick(0, -0.45, 0.75)
+            kick(1, -0.30, 0.50)
+            spawnRipple(0.65, s: 0, q: lq(-0.4), scripted: true)
+        }
+    }
 
     // MARK: LAB: Sprach-Ripples am Mund
 
@@ -854,6 +895,7 @@ final class BubbleSim {
             voice.speaking = false
         }
         fastBellyDive = drive == .holding && newDrive == .none
+        if newDrive == .none { spaceDucking = false; spacePopping = false }
         drive = newDrive
     }
 
@@ -1019,6 +1061,7 @@ final class BubbleSim {
     func restartEmergence() {
         showAmount = 0
         showVel = 0
+        spacePopping = false
         updateRestPose(force: true)
     }
 
@@ -1030,6 +1073,8 @@ final class BubbleSim {
         arrivalUntil = -99
         showAmount = 0
         showVel = 0
+        spaceDucking = false
+        spacePopping = false
         resetExpression()
     }
 
@@ -1061,7 +1106,20 @@ final class BubbleSim {
         // Feder-Dämpfer für showAmount. LAB: Ruheziel ist IMMER 0.0 (kein 0.55-"cozy idle", kein Schalter).
         let popUp = shouldPopUp
         let targetShow = popUp ? 1.0 : 0.0
-        if fastBellyDive && !popUp {
+        if spaceDucking {
+            // LAB Space-Duck: kritisch gedämpft (exakt integriert wie fastBellyDive), unten gehalten. Danach läuft die übrige
+            // Physik normal weiter (Stimme, Ripples, Mimik), nur unsichtbar: kein resetExpression, kein Abtauch-Ende.
+            let rate = BubbleSim.spaceDuckRate, decay = exp(-rate * dt)
+            let slope = showVel + rate * showAmount
+            showAmount = (showAmount + slope * dt) * decay
+            showVel = (showVel - rate * slope * dt) * decay
+            if showAmount <= 0.005 { showAmount = 0; showVel = 0 }
+        } else if spacePopping && popUp {
+            let showForce = BubbleSim.spacePopStiffness * (1 - showAmount) - BubbleSim.spacePopDamping * showVel
+            showVel += showForce * dt
+            showAmount = clampD(showAmount + showVel * dt, -0.05, 1.18)
+            if abs(1 - showAmount) < 0.01 && abs(showVel) < 0.1 { spacePopping = false }
+        } else if fastBellyDive && !popUp {
             // Critically damped spring, integrated exactly across variable display-link intervals.
             let rate = 23.0, decay = exp(-rate * dt)
             let slope = showVel + rate * showAmount
@@ -1072,7 +1130,8 @@ final class BubbleSim {
             showVel += showForce * dt
             showAmount = clampD(showAmount + showVel * dt, -0.05, 1.18)
         }
-        if showAmount <= 0.005 && !popUp {
+        if !popUp { spacePopping = false }
+        if showAmount <= 0.005 && !popUp && !spaceDucking {
             showAmount = 0
             showVel = 0
             resetExpression()
@@ -1526,6 +1585,8 @@ final class BubbleSim {
             "symbolsActive": symbolsActive,
             "pointerDown": ptr.down,
             "moving": moving,
+            "spaceDucking": spaceDucking,
+            "spacePopping": spacePopping,
             "clock": clockTime
         ]
     }

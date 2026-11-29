@@ -217,6 +217,9 @@ final class BackdropCapture: NSObject, SCStreamOutput, SCStreamDelegate {
     private(set) var liveState: LiveState = .idle
     /// B4: Eine Geometrie-Umstellung hat das Tor geschlossen und wartet auf ihre (oder eine folgende) erfolgreiche Bestätigung.
     private(set) var geometrySuspended = false
+    /// Hauptthread: Anzeigezeit (`mach_absolute_time`-Takt) des zuletzt veröffentlichten Frames dieser Sitzung, 0 = noch keiner.
+    /// Frische-Signal für den Space-Duck (Frame von nach dem Schreibtischwechsel?); kein Neustart, kein Eingriff ins Tor.
+    private(set) var lastDeliveredDisplayTime: UInt64 = 0
 
     // Hauptthread
     private var stream: SCStream?
@@ -363,9 +366,11 @@ final class BackdropCapture: NSObject, SCStreamOutput, SCStreamDelegate {
     }
 
     /// Hauptthread: ein Frame dieser Sitzung wurde veröffentlicht -> Status „live“ (nur beim Wechsel gemeldet).
-    func frameDelivered(gen: Int) {
+    /// `displayTime` nil = undatierter Frame: wird gezeigt, schreibt die Frische-Marke aber nicht fort (Alter nicht belegbar).
+    func frameDelivered(gen: Int, displayTime: UInt64? = nil) {
         stats.framesDelivered += 1
         guard gate.isCurrent(gen), let r = current ?? pendingRequest else { return }
+        if let t = displayTime { lastDeliveredDisplayTime = max(lastDeliveredDisplayTime, t) }
         setLiveState(.live(fps: r.fps, retina: r.scale >= 2))
     }
 
@@ -517,6 +522,7 @@ final class BackdropCapture: NSObject, SCStreamOutput, SCStreamDelegate {
         dryActive = false
         current = nil
         geometrySuspended = false
+        lastDeliveredDisplayTime = 0
         if case .failed = liveState {} else { setLiveState(.idle) }   // ein Fehler bleibt sichtbar bis zum nächsten Start
         if let s = stream {
             stream = nil
@@ -550,10 +556,12 @@ final class BackdropCapture: NSObject, SCStreamOutput, SCStreamDelegate {
         guard let ticket = gate.ticket(stream: ObjectIdentifier(stream), displayTime: displayTime),
               let pb = CMSampleBufferGetImageBuffer(sampleBuffer) else { return }
         DispatchQueue.main.async { [weak self] in self?.stats.framesReceived += 1 }
-        deliver(pixelBuffer: pb, ticket: ticket)
+        // Ohne Anzeigezeit undatiert weiterreichen: gezeigt ja, als „frisch nach dem Schreibtischwechsel“ zählt er nie.
+        deliver(pixelBuffer: pb, ticket: ticket, displayTime: displayTime)
     }
 
-    private func deliver(pixelBuffer pb: CVPixelBuffer, ticket: BackdropGate.Ticket, waitFor event: MTLSharedEvent? = nil) {
+    private func deliver(pixelBuffer pb: CVPixelBuffer, ticket: BackdropGate.Ticket, waitFor event: MTLSharedEvent? = nil,
+                         displayTime: UInt64? = nil) {
         guard gate.isCurrent(ticket.gen) else { return }
         let device = renderer.device
         if resources.textureCache == nil {
@@ -617,7 +625,7 @@ final class BackdropCapture: NSObject, SCStreamOutput, SCStreamDelegate {
                     resources.teardownOnOutputQueue()
                 }
                 hold.cache = nil
-                if ok { DispatchQueue.main.async { [weak self] in self?.frameDelivered(gen: ticket.gen) } }
+                if ok { DispatchQueue.main.async { [weak self] in self?.frameDelivered(gen: ticket.gen, displayTime: displayTime) } }
             }
         }
         cb.commit()
@@ -627,8 +635,9 @@ final class BackdropCapture: NSObject, SCStreamOutput, SCStreamDelegate {
 
     /// Prüfungen: den echten Lieferweg (Zero-Copy-Übernahme, freier Ring-Slot, Blit + Mipmaps, Tor) mit einem eigenen
     /// Pixelpuffer durchlaufen, ohne ScreenCaptureKit. Läuft wie der Sample-Callback auf der Aufnahme-Queue.
-    func deliverForTest(pixelBuffer pb: CVPixelBuffer, ticket: BackdropGate.Ticket, waitFor event: MTLSharedEvent? = nil) {
-        outputQueue.async { [weak self] in self?.deliver(pixelBuffer: pb, ticket: ticket, waitFor: event) }
+    func deliverForTest(pixelBuffer pb: CVPixelBuffer, ticket: BackdropGate.Ticket, waitFor event: MTLSharedEvent? = nil,
+                        displayTime: UInt64? = nil) {
+        outputQueue.async { [weak self] in self?.deliver(pixelBuffer: pb, ticket: ticket, waitFor: event, displayTime: displayTime) }
     }
     /// Prüfungen: Ring-Slots und offene Kopien (auf der Aufnahme-Queue gelesen).
     var ringLeasesForTest: [BackdropLease] { outputQueue.sync { resources.ring.map(\.lease) } }
@@ -662,6 +671,7 @@ final class BackdropCapture: NSObject, SCStreamOutput, SCStreamDelegate {
             "fps": current?.fps ?? 0,
             "scale": Double(current?.scale ?? 0),
             "liveState": liveState.diagnosticName,
+            "lastDeliveredDisplayTime": Int(truncatingIfNeeded: lastDeliveredDisplayTime),
             "geometrySuspended": geometrySuspended
         ]
     }

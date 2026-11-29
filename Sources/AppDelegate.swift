@@ -519,6 +519,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, Settin
             overlay.onPanelGeometryChanged = { [weak self] in self?.updateBackdropCapture() }
             // Ziel-Marke angelegt: Ausschlussliste der Aufnahme nachziehen, bevor sie je sichtbar wird.
             overlay.onOwnWindowsChanged = { [weak self] in self?.updateBackdropCapture() }
+            // Space-Duck: Frische des Götterspeise-Hintergrunds nach einem Schreibtischwechsel (nil = keine laufende Aufnahme).
+            overlay.backdropFrameClock = { [weak self] in
+                guard let c = self?.backdropCapture, c.isRunning else { return nil }
+                return c.lastDeliveredDisplayTime
+            }
             // Stromsparmodus an/aus im laufenden Betrieb: Aufnahme-Bildrate (60/30 ↔ 20 Hz) und Hinweis sofort nachziehen.
             powerStateObserver = NotificationCenter.default.addObserver(forName: .NSProcessInfoPowerStateDidChange, object: nil, queue: nil) { [weak self] _ in
                 DispatchQueue.main.async { self?.powerStateChanged() }
