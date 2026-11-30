@@ -326,7 +326,7 @@ RSYNC_SSH="ssh -i $SSH_KEY -p $SSH_PORT -o IdentitiesOnly=yes -o BatchMode=yes"
 "${SSH[@]}" "$REMOTE" "test -d '$REMOTE_DIR' && mkdir -m 700 '$TMPR'" || die "Zielordner fehlt oder Temp-Ordner nicht anlegbar."
 remote_cleanup() { "${SSH[@]}" "$REMOTE" "rm -rf '$TMPR'" >/dev/null 2>&1 || true; }
 trap 'remote_cleanup; cleanup' EXIT
-COPYFILE_DISABLE=1 rsync -a --chmod=Fu+rw,Fugo-x,Fgo-rw -e "$RSYNC_SSH" "$ZIP" "$MANIFEST" "$SIG" "$REMOTE:$TMPR/" || die "Upload in den Temp-Ordner fehlgeschlagen."
+COPYFILE_DISABLE=1 rsync -rt --no-owner --no-group --chmod=Fu+rw,Fugo-x,Fgo-rw -e "$RSYNC_SSH" "$ZIP" "$MANIFEST" "$SIG" "$REMOTE:$TMPR/" || die "Upload in den Temp-Ordner fehlgeschlagen."
 "${SSH[@]}" "$REMOTE" sh -s -- "$REMOTE_BASE" "$REMOTE_DIR" "$TMPR" "$ZIP_NAME" "$SHA" "$MANIFEST_SHA" "$SIG_SHA" \
   < "$SRC_DIR/Packaging/publish-remote.sh" | sed 's/^/   /' || die "Veröffentlichung auf dem Server abgebrochen (siehe oben)."
 for f in latest.json.sig latest.json; do

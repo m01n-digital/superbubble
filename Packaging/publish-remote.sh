@@ -8,6 +8,8 @@
 #      (eine veröffentlichte, als immutable cachebare ZIP-Adresse bekommt nie andere Bytes). Neu: chmod 644, `mv -n`, prüfen.
 #   3. latest.json.sig per `mv -f`, prüfen.
 #   4. latest.json zuletzt per `mv -f`, prüfen.
+# Läuft das Skript als root, werden die drei hochgeladenen Dateien vor dem Verschieben auf 0:0 gesetzt (kein Eigentümer des
+# Upload-Rechners im Webroot, z. B. keine macOS-UID 501); als Nicht-root bleibt der Eigentümer unverändert (lokale Tests).
 # Der Temp-Ordner wird in jedem Fall entfernt. Exit: 0 ok, 2 Aufruf/Umgebung, 3 Sperre, 4 ZIP-Konflikt, 5 Prüfung fehlgeschlagen.
 set -eu
 [ "$#" -eq 7 ] || { echo "Aufruf: publish-remote.sh <basis> <updates> <temp> <zip> <zip-sha> <manifest-sha> <sig-sha>" >&2; exit 2; }
@@ -45,12 +47,14 @@ if [ -e "$DIR/$ZIP" ] || [ -L "$DIR/$ZIP" ]; then
   fi
 else
   chmod 644 "$TMPD/$ZIP"
+  [ "$(id -u)" -ne 0 ] || chown 0:0 "$TMPD/$ZIP"
   mv -n "$TMPD/$ZIP" "$DIR/$ZIP"
   [ -f "$DIR/$ZIP" ] && [ "$(sha "$DIR/$ZIP")" = "$ZSHA" ] || { echo "ZIP nach dem Verschieben falsch" >&2; exit 5; }
   echo "ZIP $ZIP veröffentlicht"
 fi
 
 chmod 644 "$TMPD/latest.json.sig" "$TMPD/latest.json"
+[ "$(id -u)" -ne 0 ] || chown 0:0 "$TMPD/latest.json.sig" "$TMPD/latest.json"
 mv -f "$TMPD/latest.json.sig" "$DIR/latest.json.sig"
 [ "$(sha "$DIR/latest.json.sig")" = "$SSHA" ] || { echo "latest.json.sig nach dem Verschieben falsch" >&2; exit 5; }
 echo "latest.json.sig veröffentlicht"
