@@ -51,8 +51,8 @@ final class AudioCapture {
         /// Zeit vom Start-Wunsch bis zum ersten gelieferten Audiopuffer. Alles davor wurde NICHT aufgenommen.
         let startLatencyMs: Double?
         let restarts: Int
-        /// Zeitfenster (Sekunden auf der Zeitachse von `samples16k`), in denen die Wut-Hüllkurve – dieselbe, die die Figur
-        /// in den Wut-Modus bringt – über `shoutTimelineLevel` lag. Grundlage der abschnittsweisen Großschreibung.
+        /// Schrei-Fenster (Sekunden auf der Zeitachse von `samples16k`) aus `ShoutTracker`: Einstieg über die Wut-Hüllkurve
+        /// der Figur (`shoutTimelineLevel`), Halten mit Hysterese bis zu normaler Rede. Grundlage der abschnittsweisen Großschreibung.
         var shoutIntervals: [ClosedRange<Double>] = []
     }
 
@@ -133,11 +133,11 @@ final class AudioCapture {
     private var resampler: Resampler?
     private var lastBufferTime: CFTimeInterval = 0
     private var firstBufferLatencyMs: Double?
-    // Schrei-Zeitachse (unter `lock`): abgeschlossene Fenster und Beginn eines offenen Fensters (Sekunden, 16-kHz-Achse).
-    private var shoutClosed: [ClosedRange<Double>] = []
-    private var shoutOpenSince: Double?
+    // Schrei-Zeitachse (unter `lock`, Sekunden auf der 16-kHz-Achse).
+    private var shoutTracker = ShoutTracker()
 
-    /// Ab diesem Wert der Wut-Hüllkurve gilt ein Moment als geschrien (die Figur zeigt dort schon Schrei-Mund und Wut-Symbol).
+    /// Ab diesem Wert der Wut-Hüllkurve beginnt ein Schrei-Fenster (die Figur zeigt dort schon Schrei-Mund und Wut-Symbol);
+    /// wie lange es offen bleibt, entscheidet `ShoutTracker`.
     static let shoutTimelineLevel: Float = 0.45
 
     /// Wird auf dem Main-Thread aufgerufen, wenn die Aufnahme nicht mehr zu retten ist.
@@ -213,7 +213,7 @@ final class AudioCapture {
         samples.removeAll(keepingCapacity: true)
         fastEnv = 0; slowEnv = 0; pitchTilt = 0; maxRMS = 0
         loudEnv = 0; loudHold = 0; angerEnv = 0; softHold = 0; whisperEnv = 0
-        shoutClosed.removeAll(); shoutOpenSince = nil
+        shoutTracker = ShoutTracker()
         resampleAccum = 0
         lastBufferTime = 0
         firstBufferLatencyMs = nil
@@ -239,7 +239,7 @@ final class AudioCapture {
         var result = Result(samples16k: samples, maxRMS: maxRMS, startLatencyMs: firstBufferLatencyMs, restarts: restarts)
         result.shoutIntervals = currentShoutIntervals()
         samples.removeAll()
-        shoutClosed.removeAll(); shoutOpenSince = nil
+        shoutTracker = ShoutTracker()
         fastEnv = 0; slowEnv = 0; pitchTilt = 0
         loudEnv = 0; loudHold = 0; angerEnv = 0; softHold = 0; whisperEnv = 0
         lock.unlock()
@@ -406,13 +406,7 @@ final class AudioCapture {
         }
         samples.append(contentsOf: outChunk)
         // Schrei-Zeitachse: Zustand nach diesem Puffer gilt für sein Ende auf der 16-kHz-Achse.
-        let tEnd = Double(samples.count) / 16000.0
-        if angerEnv >= AudioCapture.shoutTimelineLevel {
-            if shoutOpenSince == nil { shoutOpenSince = tEnd }
-        } else if let since = shoutOpenSince {
-            shoutClosed.append(since...max(since, tEnd))
-            shoutOpenSince = nil
-        }
+        shoutTracker.feed(rms: rms, anger: angerEnv, end: Double(samples.count) / 16000.0, duration: Double(frameLength) / inSampleRate)
         lock.unlock()
         if isFirst {
             DispatchQueue.main.async { [weak self] in
@@ -422,21 +416,23 @@ final class AudioCapture {
         }
     }
 
-    /// Schrei-Fenster bis jetzt (ein offenes Fenster endet am aktuellen Ende der Aufnahme). Nur unter `lock` aufrufen.
+    /// Schrei-Fenster bis jetzt (ein offenes Fenster endet wie bei langer Stille, siehe `ShoutTracker`). Nur unter `lock` aufrufen.
     private func currentShoutIntervals() -> [ClosedRange<Double>] {
-        var out = shoutClosed
-        if let since = shoutOpenSince { out.append(since...max(since, Double(samples.count) / 16000.0)) }
-        return out
+        shoutTracker.intervals(until: Double(samples.count) / 16000.0)
     }
 
-    /// Schrei-Fenster einer vorhandenen 16-kHz-Aufnahme: läuft in 1024er-Puffern durch dieselbe Verarbeitung wie das
-    /// Mikrofon (ohne Engine, ohne Gerät). Für `--transkribiere` und Prüfwerkzeuge.
+    /// Pufferlänge des Datei-Wegs: gleiche Dauer wie ein Mikrofon-Tap-Puffer (1024 Frames bei 48 kHz ≈ 21 ms), damit
+    /// Ein- und Ausstieg der Schrei-Fenster live und aus der Datei auf dieselbe Zeitauflösung fallen.
+    static let fileChunk16k = 341
+
+    /// Schrei-Fenster einer vorhandenen 16-kHz-Aufnahme: läuft in Puffern von Mikrofon-Tap-Dauer (`fileChunk16k`) durch
+    /// dieselbe Verarbeitung wie das Mikrofon (ohne Engine, ohne Gerät). Für `--transkribiere` und Prüfwerkzeuge.
     static func shoutIntervals(samples16k: [Int16]) -> [ClosedRange<Double>] {
         let cap = AudioCapture()
         guard let fmt = AVAudioFormat(commonFormat: .pcmFormatFloat32, sampleRate: 16000, channels: 1, interleaved: false) else { return [] }
         var i = 0
         while i < samples16k.count {
-            let n = min(1024, samples16k.count - i)
+            let n = min(fileChunk16k, samples16k.count - i)
             guard let buf = AVAudioPCMBuffer(pcmFormat: fmt, frameCapacity: AVAudioFrameCount(n)), let ch = buf.floatChannelData?[0] else { return [] }
             buf.frameLength = AVAudioFrameCount(n)
             for k in 0..<n { ch[k] = Float(samples16k[i + k]) / 32767.0 }
@@ -467,6 +463,15 @@ final class AudioCapture {
     /// Startet keine Engine und fasst kein Gerät an.
     func processForTest(_ buffer: AVAudioPCMBuffer) {
         process(buffer: buffer, inSampleRate: buffer.format.sampleRate)
+    }
+
+    /// Nur für Prüfwerkzeuge: den produktiven `AVAudioConverter`-Resampler für eine Eingangsrate einsetzen (wie `startEngine`),
+    /// ohne Engine oder Gerät. Ohne diesen Aufruf nutzt `processForTest` den Nächster-Nachbar-Rückfall. false = nicht verfügbar.
+    @discardableResult
+    func prepareResamplerForTest(inputSampleRate: Double) -> Bool {
+        lock.lock(); defer { lock.unlock() }
+        resampler = Resampler(inputSampleRate: inputSampleRate)
+        return resampler != nil
     }
 
     // MARK: WAV
@@ -504,5 +509,161 @@ final class AudioCapture {
             fileData.append(UnsafeBufferPointer(start: UnsafeRawPointer(ptr.baseAddress)?.assumingMemoryBound(to: UInt8.self), count: Int(dataSize)))
         }
         return fileData
+    }
+}
+
+/// Schrei-Zeitachse für die abschnittsweise Großschreibung: eine deterministische Zustandsmaschine, die das Live-Mikrofon
+/// (`AudioCapture.analyze`) und der Datei-/Prüfweg (`AudioCapture.shoutIntervals(samples16k:)`) identisch durchlaufen.
+/// Je Puffer: Rohpegel (RMS), die unveränderte Wut-Hüllkurve der Figur und die Lage auf der 16-kHz-Achse.
+///
+/// - **Einstieg (streng):** Wut-Hüllkurve ≥ `AudioCapture.shoutTimelineLevel` und zusätzlich `onsetLoud` s laute Stimme
+///   (Rohpegel ≥ `AudioCapture.shoutLow`, leckend gezählt, bei `onsetLoudCap` gekappt und beim Öffnen/Schließen auf 0 gesetzt:
+///   nur der aktuelle Einstieg zählt) – ein kurzer Knall öffnet nichts, auch nicht nach einem langen Schrei. Das Fenster beginnt dort, wo die
+///   erhöhte Stimme anfing, die in den Schrei führte (Lücken bis `elevGap`), höchstens `onsetLookback` vor der Bestätigung.
+/// - **Halten (Hysterese):** Solange die Stimme erhöht ist (geglätteter Pegel ≥ `holdLevel`, weit unter dem Einstieg),
+///   bleibt das Fenster offen. Unbetonte Dellen, Konsonanten und kurze normal laute Stücke sammeln nur Ruhe-Zeit, die jede
+///   neue erhöhte Stelle wieder auf 0 setzt.
+/// - **Atempausen:** Stille (Rohpegel < `voiceFloor`) ist kein normales Sprechen; sie wird bis `maxPause` überbrückt.
+/// - **Ausstieg bei normaler Rede:** erst nach `calmExit` s aktiver normaler Sprechzeit ohne neue erhöhte Stelle. Das Fenster
+///   endet dann rückwirkend an der Grenze zur ruhigen Rede: nahtlos am Beginn der ruhigen Rede, nach einer echten Pause
+///   (`phraseGap`) am Ende der Stimme vor der Pause (abflauendes letztes Wort eingeschlossen, höchstens `tailHold` hinter der
+///   letzten lauten Stelle) – nie in die Pause hinein, in die Whisper den Anfang des ruhigen Satzes legen kann.
+/// - **Grenze vor ruhiger Rede = Textgrenze:** Folgt ruhige Rede, wird das Fensterende um `textTailPad` (= `ShoutText.tailPad`)
+///   vorgezogen. `ShoutText.padded` hängt diesen Nachlauf wieder an; das Textfenster endet so genau an der Grenze, und auch ein
+///   kurzes erstes ruhiges Wort („Ja,“, „und“, „So,“) bleibt normal.
+/// - **Ende durch lange Stille oder Aufnahmeende ohne ruhige Rede danach:** Auslauf bis zum Ende der direkt anschließenden
+///   Stimme (abflauendes letztes Wort), höchstens `tailHold` hinter der letzten lauten Stelle.
+struct ShoutTracker {
+    /// Erhöhte Stimme (geglätteter RMS), die ein offenes Fenster hält. Normales Sprechen ~0,02–0,06, betont ~0,08.
+    static let holdLevel: Float = 0.09
+    /// Darunter gilt ein Puffer als Stille/Atempause (Rauschen ≤ 0,005, leisestes normales Sprechen ~0,02).
+    static let voiceFloor: Float = 0.010
+    /// Laute Stimme (Sekunden), die der Einstieg zusätzlich zur Wut-Hüllkurve verlangt, und die Kappung des Zählers: laute
+    /// Stimme kurz vor dem Einstieg (ansteigendes Brüllen) zählt mit, ein Guthaben über `onsetLoudCap` hinaus nicht. Beim
+    /// Öffnen und Schließen eines Fensters beginnt der Zähler bei 0 (kein Altguthaben aus einem früheren Schrei).
+    static let onsetLoud = 0.25, onsetLoudCap = 0.50
+    /// Rückblick beim Einstieg: Lücke in der erhöhten Stimme, die noch zusammenhängt, und maximale Reichweite.
+    static let elevGap = 0.30, onsetLookback = 1.5
+    /// Aktive normale Sprechzeit (ohne Pausen), nach der „er redet wieder ganz normal“ gilt (~1 s inklusive Wortlücken).
+    static let calmExit = 0.70
+    /// Längste überbrückte Stille im offenen Fenster.
+    static let maxPause = 1.40
+    /// Auslauf hinter der letzten lauten Stelle (abflauendes letztes Wort).
+    static let tailHold = 0.45
+    /// Pause, ab der ruhige Rede ein neuer Satz ist (und kein abflauendes Satzende).
+    static let phraseGap = 0.30
+    /// Glättung des Halte-Pegels (Sekunden): schneller Anstieg, kurzes Abklingen über Silbendellen.
+    static let holdAttack = 0.04, holdRelease = 0.10
+    /// Stille, nach der eine neue Stimmstrecke beginnt.
+    static let voiceGap = 0.12
+    /// Spiegel von `ShoutText.tailPad` (AudioCapture wird auch ohne ShoutText gebaut; `schreitextcheck` prüft die Gleichheit).
+    static let textTailPad = 0.10
+
+    private(set) var closed: [ClosedRange<Double>] = []
+    private var openSince: Double?
+    /// Wut-Hüllkurve über der Schwelle, Bestätigung durch anhaltende Lautstärke steht noch aus.
+    private var pendingSince: Double?
+    /// Erst nach einem Abfall unter die Schwelle darf ein neues Fenster beginnen.
+    private var armed = true
+    private var holdEnv: Float = 0
+    private var loudTime = 0.0
+    private var elevSince: Double?
+    private var lastElev = -Double.infinity
+    private var lastLoud = 0.0
+    private var lastVoice = 0.0
+    /// Ende der Stimme vor dem aktuellen Puffer (nach einer Pause: Ende der Stimme vor der Pause).
+    private var prevVoice = 0.0
+    /// Ende der Stimme vor dem Beginn der ruhigen Rede (`calmStart`).
+    private var calmPrevEnd = 0.0
+    private var voiceOnset = 0.0
+    private var silence = 0.0
+    private var calmStart: Double?
+    private var calmVoiced = 0.0
+
+    /// Ein Puffer, der auf der 16-kHz-Achse bei `end` endet und `duration` s lang ist. Nicht endliche Werte: Pegel 0
+    /// bzw. Puffer ignoriert; der Zustand bleibt immer endlich.
+    mutating func feed(rms: Float, anger: Float, end tEnd: Double, duration dt: Double) {
+        guard tEnd.isFinite, dt.isFinite, dt > 0 else { return }
+        let r = rms.isFinite ? max(0, rms) : 0, a = anger.isFinite ? anger : 0
+        let tStart = max(0, tEnd - dt)
+        let tau = r > holdEnv ? ShoutTracker.holdAttack : ShoutTracker.holdRelease
+        holdEnv += (r - holdEnv) * Float(1 - exp(-dt / tau))
+        if !holdEnv.isFinite { holdEnv = 0 }
+        let voiced = r >= ShoutTracker.voiceFloor, rawLoud = r >= ShoutTracker.holdLevel, elevated = holdEnv >= ShoutTracker.holdLevel
+
+        if voiced {
+            prevVoice = lastVoice
+            if silence >= ShoutTracker.voiceGap { voiceOnset = tStart }
+            // Ruhige Stimme direkt hinter der lauten Stelle, dann eine echte Pause: das war das abflauende Satzende. Die
+            // Ruhe-Zählung beginnt mit dem neuen Satz nach der Pause neu (sonst würde das letzte Wort klein).
+            if silence >= ShoutTracker.phraseGap, let c = calmStart, c - lastLoud < ShoutTracker.phraseGap {
+                calmStart = tStart; calmVoiced = 0; calmPrevEnd = prevVoice
+            }
+            silence = 0; lastVoice = tEnd
+        } else {
+            silence += dt
+        }
+        if elevated {
+            if elevSince == nil || tStart - lastElev > ShoutTracker.elevGap { elevSince = tStart }
+            lastElev = tEnd
+        }
+        // Laute Zeit für den Einstieg: gekappt, damit kein Guthaben aus einem früheren Schrei einen Knall qualifiziert.
+        loudTime = r >= AudioCapture.shoutLow ? min(ShoutTracker.onsetLoudCap, loudTime + dt) : max(0, loudTime - dt * 0.5)
+
+        guard let since = openSince else {
+            if a < AudioCapture.shoutTimelineLevel { armed = true; pendingSince = nil; return }
+            guard armed else { return }
+            if pendingSince == nil { pendingSince = tEnd }
+            if loudTime >= ShoutTracker.onsetLoud - 1e-9, let p = pendingSince {
+                var start = p
+                if let e = elevSince, tEnd - lastElev <= ShoutTracker.elevGap { start = min(p, e) }
+                // Rückblick streng relativ zur Bestätigung (jetzt), nie relativ zu einem lange stehenden Schwellendurchtritt.
+                openSince = max(start, tEnd - ShoutTracker.onsetLookback, closed.last?.upperBound ?? 0)
+                pendingSince = nil; armed = false; loudTime = 0
+                lastLoud = tEnd; calmStart = nil; calmVoiced = 0
+            }
+            return
+        }
+        if elevated {
+            calmStart = nil; calmVoiced = 0
+            if rawLoud { lastLoud = tEnd }
+        } else if voiced {
+            if calmStart == nil { calmStart = max(lastLoud, voiceOnset); calmPrevEnd = prevVoice }
+            calmVoiced += dt
+            if calmVoiced >= ShoutTracker.calmExit, let b = boundaryBeforeCalm() {
+                close(since, at: b - ShoutTracker.textTailPad, anger: a)
+            }
+        } else if silence >= ShoutTracker.maxPause {
+            close(since, at: endAfterVoice(), anger: a)
+        }
+    }
+
+    /// Grenze zur folgenden ruhigen Rede (Rohzeit, vor Abzug von `textTailPad`); nil = keine ruhige Rede in Sicht.
+    /// Nahtlos: Beginn der ruhigen Rede. Nach echter Pause: Ende der Stimme vor der Pause, höchstens `tailHold` hinter der
+    /// letzten lauten Stelle.
+    private func boundaryBeforeCalm() -> Double? {
+        guard let c = calmStart else { return nil }
+        if c - lastLoud >= ShoutTracker.phraseGap { return min(calmPrevEnd, lastLoud + ShoutTracker.tailHold) }
+        return c
+    }
+
+    /// Ende ohne bestätigten Ausstieg (lange Stille, Aufnahmeende). Ruhiger Satz nach echter Pause: Grenze davor (Textgrenze).
+    /// Sonst Auslauf über die direkt anschließende Stimme (abflauendes Satzende) bis `tailHold`.
+    private func endAfterVoice() -> Double {
+        if let c = calmStart, c - lastLoud >= ShoutTracker.phraseGap, let b = boundaryBeforeCalm() { return b - ShoutTracker.textTailPad }
+        return min(lastVoice, lastLoud + ShoutTracker.tailHold)
+    }
+
+    private mutating func close(_ since: Double, at end: Double, anger: Float) {
+        closed.append(since...max(since, end))
+        openSince = nil; calmStart = nil; calmVoiced = 0; loudTime = 0
+        armed = anger < AudioCapture.shoutTimelineLevel
+    }
+
+    /// Alle Fenster bis `now` (Aufnahmeende); ein offenes Fenster endet wie bei langer Stille.
+    func intervals(until now: Double) -> [ClosedRange<Double>] {
+        guard let since = openSince else { return closed }
+        let end = endAfterVoice()
+        return closed + [since...max(since, now.isFinite ? min(end, now) : end)]
     }
 }

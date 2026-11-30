@@ -106,9 +106,13 @@ enum ShoutText {
         // Grenzzustand wie `joinSegments`: true = der bisherige Text endet ohne Leerraum (ein Wort ist offen).
         // Ein leeres Segment ändert ihn nicht, ein reines Leerraum-Segment setzt eine Wortgrenze.
         var open = false
+        // Ein reines Satzzeichen-Stück („.“, „!“, „,“), das ein Wort fortsetzt, übernimmt dessen Entscheidung, verlängert aber
+        // nicht seine Zeitspanne: whisper-server legt das Satzende-Token oft ans Segmentende, bis ~0,45 s in die folgende Pause
+        // (gemessen 30.11.2026: „auf“ 4,37–4,42 s, „.“ 4,88 s) – sonst fiele ein gebrülltes letztes Wort unter die Wortschwelle.
         func add(_ seg: Int, _ piece: String, _ a: Double, _ b: Double, continues: Bool) {
             if continues, !units.isEmpty {
                 units[units.count - 1].pieces.append((seg, piece))
+                guard piece.unicodeScalars.contains(where: CharacterSet.alphanumerics.contains) else { return }
                 units[units.count - 1].a = min(units[units.count - 1].a, a)
                 units[units.count - 1].b = max(units[units.count - 1].b, b)
             } else {
