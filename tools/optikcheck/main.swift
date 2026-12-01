@@ -8,6 +8,8 @@ import CoreVideo
 // Teil „Durchklick live“ zeigt das eigene Testpanel kurz (wie notchcheck Teil 3), sonst wird nichts angezeigt.
 // Aufruf: optikcheck check <Shaders.metal> <Shaders-referenz.metal> <arbeitsordner> <Quellordner> <F3-Referenz>
 //         optikcheck belege <Shaders.metal> <ausgabeordner>
+//         optikcheck eigenefarbe <Shaders.metal> <ausgabeordner>   (Vergleichsbogen eigene Farbe)
+//         check …: optional 7. Argument = Shader vor der eigenen Farbe (4e4b286) für Teil 8
 
 _ = NSApplication.shared
 NSApp.setActivationPolicy(.accessory)
@@ -60,7 +62,7 @@ struct Frame { let image: CGImage; let raw: [UInt8]; let hdrBad: Int; let w: Int
 
 /// Ein Offscreen-Frame (2×). `light`: beliebige Lichtrichtung (360°-Sweep), überschreibt das Licht-Rig der Uniforms.
 func render(_ r: BubbleRenderer, _ sim: BubbleSim, color: Int, optics: RenderOptics = .standard, backdrop: RenderBackdrop? = nil,
-            light: (Double, Double)? = nil, scale: Double = 2) -> Frame {
+            light: (Double, Double)? = nil, scale: Double = 2, custom: CustomBubbleColor = .standard) -> Frame {
     r.optics = optics
     r.backdrop = backdrop
     var bad = 0
@@ -72,7 +74,7 @@ func render(_ r: BubbleRenderer, _ sim: BubbleSim, color: Int, optics: RenderOpt
     } else { r.debugUniformPatch = nil }
     let p = sim.position.panelSize
     let w = Int((p.width * sim.figureScale * scale).rounded()), h = Int((p.height * sim.figureScale * scale).rounded())
-    let img = r.renderOffscreen(sim: sim, colorId: color, width: w, height: h)!
+    let img = r.renderOffscreen(sim: sim, colorId: color, customColor: custom, width: w, height: h)!
     r.debugUniformPatch = nil
     r.debugHDRReadback = nil
     return Frame(image: img, raw: rawBytes(img), hdrBad: bad, w: w, h: h)
@@ -1381,6 +1383,7 @@ case "check":
     partFix()
     partCaptureV2()
     partCaptureTeardown()
+    if args.count >= 8 { partCustomColor(preRef: try! BubbleRenderer(device: device, shaderSource: String(contentsOfFile: args[7], encoding: .utf8))) }
     print("optikcheck: \(failures == 0 ? "BESTANDEN" : "FEHLGESCHLAGEN") (\(passes)/\(passes + failures))")
     exit(failures == 0 ? 0 : 1)
 case "standardvergleich":
@@ -1388,6 +1391,13 @@ case "standardvergleich":
     exit(failures == 0 ? 0 : 1)
 case "belege":
     writeBelege(to: URL(fileURLWithPath: args[3]))
+case "eigenefarbe":
+    writeCustomColorSheet(to: URL(fileURLWithPath: args[3]))
+case "eigenefarbe-check":
+    // Nur Teil 8 (schnell): optikcheck eigenefarbe-check <Shaders.metal> <Shader vor der eigenen Farbe>
+    partCustomColor(preRef: try! BubbleRenderer(device: device, shaderSource: String(contentsOfFile: args[3], encoding: .utf8)))
+    print("optikcheck eigene Farbe: \(failures == 0 ? "BESTANDEN" : "FEHLGESCHLAGEN") (\(passes)/\(passes + failures))")
+    exit(failures == 0 ? 0 : 1)
 case "determinismus":
     // Nur Entwicklung: dieselbe Standardszene wiederholt rendern und gegen den ersten Frame vergleichen.
     var bad = 0, maxBytes = 0, examples: [String] = []

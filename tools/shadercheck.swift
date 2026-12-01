@@ -24,7 +24,17 @@ do {
         FileHandle.standardError.write("Shader-Funktionen fehlen: \(missing.joined(separator: ", "))\n".data(using: .utf8)!)
         exit(1)
     }
-    print("Shader OK (\(device.name)): \(required.joined(separator: ", "))")
+    // Eigene Farbe (Farb-ID 6): eigene Kompilationseinheit wie im Renderer (SUPERBUBBLE_EMPTY_PASS + SUPERBUBBLE_CUSTOM_PASS).
+    let options = MTLCompileOptions()
+    options.preprocessorMacros = ["SUPERBUBBLE_EMPTY_PASS": NSNumber(value: 1), "SUPERBUBBLE_CUSTOM_PASS": NSNumber(value: 1)]
+    let custom = try device.makeLibrary(source: source, options: options)
+    let requiredCustom = ["body_custom_fs", "body_custom_belly_fs", "body_jelly_custom_fs", "body_jelly_custom_belly_fs", "symbol_custom_fs"]
+    let missingCustom = requiredCustom.filter { custom.makeFunction(name: $0) == nil }
+    if !missingCustom.isEmpty {
+        FileHandle.standardError.write("Shader-Funktionen (eigene Farbe) fehlen: \(missingCustom.joined(separator: ", "))\n".data(using: .utf8)!)
+        exit(1)
+    }
+    print("Shader OK (\(device.name)): \(required.joined(separator: ", ")); eigene Farbe: \(requiredCustom.joined(separator: ", "))")
 } catch {
     FileHandle.standardError.write("Shader-Fehler:\n\(error)\n".data(using: .utf8)!)
     exit(1)

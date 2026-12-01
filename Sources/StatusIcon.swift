@@ -4,7 +4,8 @@ import Cocoa
 enum StatusIcon {
     enum Badge { case none, starting, recording, transcribing, demo, error }
 
-    /// (Körperschatten, Mittelton, heller Rand/Glanz) je Farb-ID 0...5: Mint, Kobalt, Sonnengelb, Lava, SlimeGrün, Himbeere.
+    /// (Körperschatten, Mittelton, heller Rand/Glanz) je Farb-ID 0...5: Mint, Kobalt, Sonnengelb, Lava, SlimeGrün, Himbeere
+    /// (Farb-ID 6: siehe `palette(colorId:customColor:)`).
     private static let palettes: [(NSColor, NSColor, NSColor)] = {
         func c(_ r: Int, _ g: Int, _ b: Int) -> NSColor { NSColor(srgbRed: CGFloat(r) / 255, green: CGFloat(g) / 255, blue: CGFloat(b) / 255, alpha: 1) }
         return [
@@ -18,13 +19,20 @@ enum StatusIcon {
     }()
 
     /// (Körperschatten, Mittelton, heller Rand/Glanz) einer Farb-ID – auch für die Farbfelder im Einstellungsfenster.
-    static func palette(colorId: Int) -> (shadow: NSColor, mid: NSColor, light: NSColor) {
-        let p = palettes[min(5, max(0, colorId))]
+    /// Farb-ID 6 („Eigene Farbe“) leitet die Palette aus `customColor` ab; ungültige IDs zeigen Lava.
+    static func palette(colorId: Int, customColor: CustomBubbleColor = .standard) -> (shadow: NSColor, mid: NSColor, light: NSColor) {
+        if colorId == CustomBubbleColor.colorId {
+            let p = customColor.iconPalette
+            func c(_ v: (Double, Double, Double)) -> NSColor { NSColor(srgbRed: v.0, green: v.1, blue: v.2, alpha: 1) }
+            return (c(p.shadow), c(p.mid), c(p.light))
+        }
+        let p = palettes[(0...5).contains(colorId) ? colorId : CustomBubbleColor.defaultColorId]
         return (p.0, p.1, p.2)
     }
 
-    static func image(colorId: Int, badge: Badge = .none) -> NSImage {
-        let pal = palettes[min(5, max(0, colorId))]
+    static func image(colorId: Int, badge: Badge = .none, customColor: CustomBubbleColor = .standard) -> NSImage {
+        let p = palette(colorId: colorId, customColor: customColor)
+        let pal = (p.shadow, p.mid, p.light)
         let img = NSImage(size: NSSize(width: 18, height: 18), flipped: false) { _ in
             drawHead(pal)
             drawBadge(badge)

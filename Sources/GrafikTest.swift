@@ -9,6 +9,9 @@ struct LaunchOptions {
     var thinkSeconds = 2.5
     var quietSeconds = 6.0
     var colorOverride: Int?
+    /// Nur Grafiktest: Wunschfarbe für Farb-ID 6 (`--eigene-farbe #RRGGBB`); `customColorRaw` = Eingabe wie angegeben.
+    var customColorOverride: CustomBubbleColor?
+    var customColorRaw: String?
     /// Nur Grafiktest: Bildschirm-Position (`--position <id>`, Standard unten-rechts). `positionRaw` = Eingabe wie angegeben.
     var positionOverride: OverlayPosition?
     var positionRaw: String?
@@ -101,7 +104,10 @@ struct LaunchOptions {
             case "--plappern": if let v = value(), let d = Double(v) { o.talkSeconds = min(30, max(0.5, d)); i += 1 }
             case "--nachdenken": if let v = value(), let d = Double(v) { o.thinkSeconds = min(30, max(0, d)); i += 1 }
             case "--ruhe": if let v = value(), let d = Double(v) { o.quietSeconds = min(120, max(1, d)); i += 1 }
-            case "--farbe": if let v = value(), let c = Int(v) { o.colorOverride = min(5, max(0, c)); i += 1 }
+            case "--farbe": if let v = value(), let c = Int(v) { o.colorOverride = min(CustomBubbleColor.colorId, max(0, c)); i += 1 }
+            case "--eigene-farbe":
+                // Wunschfarbe "#RRGGBB" (nur dieser Lauf, nie gespeichert); wählt zugleich Farb-ID 6. Ungültig: Exit 64.
+                if let v = value() { o.customColorRaw = v; o.customColorOverride = CustomBubbleColor(hex: v); o.colorOverride = CustomBubbleColor.colorId; i += 1 }
             case "--position": if let v = value() { o.positionRaw = v; o.positionOverride = OverlayPosition.parse(v); i += 1 }
             case "--bleiben": o.stay = true
             case "--engine": if let v = value() { o.enginePath = v; i += 1 }

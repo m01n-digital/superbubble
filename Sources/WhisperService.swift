@@ -35,6 +35,7 @@ final class WhisperService {
 
     private(set) var state: State = .stopped { didSet { if state != oldValue { onStateChange?() } } }
     private var process: Process?
+    private var vadTrace: VADTrace?
     private var runningModelPath: String?
     private var readinessAttempts = 0
     private var waiters: [(WhisperError?) -> Void] = []
@@ -189,7 +190,9 @@ final class WhisperService {
         proc.arguments = WhisperService.serverArguments(model: model, threads: WhisperService.threadCount, port: port, vadModel: vadModel,
                                                         language: languageProvider())
         proc.standardOutput = FileHandle.nullDevice
-        proc.standardError = FileHandle.nullDevice
+        let stderr = Pipe()
+        let trace = VADTrace(reader: stderr.fileHandleForReading)
+        if trace != nil { proc.standardError = stderr } else { proc.standardError = FileHandle.nullDevice }
         proc.terminationHandler = { [weak self] p in
             DispatchQueue.main.async { self?.processDidExit(p) }
         }
@@ -201,6 +204,7 @@ final class WhisperService {
             return
         }
         process = proc
+        vadTrace = trace
         runningModelPath = model
         readinessAttempts = 0
         state = .starting
@@ -340,10 +344,21 @@ final class WhisperService {
             // 30-s-Fenstern weiter und verliert bei längeren Diktaten Text an den Fenstergrenzen (am 17.11.2026 gemessen).
             "-sns",
             // Silero-VAD der Engine: schneidet vor Whisper die Sprachsegmente aus. Ohne Sprache ist der Text leer
-            // (Whisper erfand sonst bei kurzen Geräuschen in stiller Aufnahme Wörter). Standardwerte der Engine.
+            // (Whisper erfand sonst bei kurzen Geräuschen in stiller Aufnahme Wörter). Schwellen: `softVADParameters`.
             "--vad", "-vm", vadModel
-        ]
+        ] + softVADParameters.flatMap { [$0.flag, $0.value] }
     }
+
+    /// Weiche Silero-VAD-Schwellen für kurze Wörter und leise Einsätze.
+    ///   -vt   Sprachschwelle (Standard 0,50): niedriger = auch leise Einsätze zählen als Sprache
+    ///   -vspd kürzeste Sprachdauer in ms (Standard 250): kurze Wörter bleiben
+    ///   -vsd  Mindest-Stille in ms, die Segmente trennt (Standard 100): kurze Pausen zerschneiden Sätze nicht mehr
+    ///   -vo   Überlappung zwischen Segmenten in Sekunden (Standard 0,10)
+    ///   -vp   Speech-Padding in ms (Standard 30): 200 ms erhalten leise Anlaute. Bei 250 ms ordnete Whisper in
+    ///         einigen Übergängen noch ein Schreiwort der Pause zu. ShoutText rechnet die Token-Zeiten je VAD-Block zurück.
+    static let softVADParameters: [(flag: String, value: String)] = [
+        ("-vt", "0.35"), ("-vspd", "100"), ("-vsd", "450"), ("-vo", "0.15"), ("-vp", "200")
+    ]
 
     /// Formularfelder einer `/inference`-Anfrage (ohne die Audiodatei), in dieser Reihenfolge.
     /// Mit `verbose_json` bricht whisper-server Segmente nach etwa 60 Zeichen um, ohne `split_on_word` mitten im Wort
@@ -402,6 +417,7 @@ final class WhisperService {
     private func processDidExit(_ p: Process) {
         guard process === p else { return }
         process = nil
+        vadTrace = nil
         runningModelPath = nil
         if restartAfterExit {
             restartAfterExit = false
@@ -549,13 +565,16 @@ final class WhisperService {
                 body.append("\(value)\r\n".data(using: .utf8)!)
             }
             let wantsShout = !shoutIntervals.isEmpty
+            let filename = wantsShout ? "\(boundary).wav" : "audio.wav"
+            let trace = wantsShout ? self.vadTrace : nil
+            trace?.expect(filename)
             // Sprache genau einmal festlegen: sie geht in die Anfrage und mit dem Ergebnis zurück.
             let language = self.effectiveLanguage(audioSeconds: audioSeconds)
             for f in self.requestFields(language: language, wantsShout: wantsShout) {
                 appendField(f.name, f.value)
             }
             body.append("--\(boundary)\r\n".data(using: .utf8)!)
-            body.append("Content-Disposition: form-data; name=\"file\"; filename=\"audio.wav\"\r\n".data(using: .utf8)!)
+            body.append("Content-Disposition: form-data; name=\"file\"; filename=\"\(filename)\"\r\n".data(using: .utf8)!)
             body.append("Content-Type: audio/wav\r\n\r\n".data(using: .utf8)!)
             body.append(audioData)
             body.append("\r\n--\(boundary)--\r\n".data(using: .utf8)!)
@@ -578,7 +597,8 @@ final class WhisperService {
                           let text = json["text"] as? String {
                     // Die Engine liefert je Segment eine Zeile; für ein Diktat wird daraus fortlaufender Text.
                     // LAB: mit Schrei-Fenstern die gebrüllten Abschnitte GROSS; nicht verwertbar -> unveränderter Text.
-                    if wantsShout, let composed = ShoutText.compose(json: json, shout: shoutIntervals) {
+                    if wantsShout, let composed = ShoutText.compose(json: json, shout: shoutIntervals,
+                            timeline: trace?.timeline(for: filename) ?? .unavailable, wav: audioData) {
                         result = .success(Transcription(text: composed.text, language: language))
                     } else {
                         result = .success(Transcription(text: ShoutText.plainText(text), language: language))
@@ -598,5 +618,111 @@ final class WhisperService {
             self.currentTask = task
             task.resume()
         }
+    }
+}
+
+/// v1.9.5 liefert die VAD-Zuordnung auf stderr, während die HTTP-Antwort nur die verdichteten Wortzeiten enthält.
+/// Die laufend geleerte Pipe speichert ausschließlich die Zeitblöcke der erwarteten Anfrage im Speicher.
+private final class VADTrace {
+    private let queue = DispatchQueue(label: "Superbubble.WhisperVADTrace")
+    private let source: DispatchSourceRead
+    private let fd: Int32
+    private var pending = Data()
+    private var parser = WhisperVADTraceParser()
+
+    init?(reader: FileHandle) {
+        fd = reader.fileDescriptor
+        let flags = fcntl(fd, F_GETFL)
+        guard flags >= 0, fcntl(fd, F_SETFL, flags | O_NONBLOCK) == 0 else { return nil }
+        source = DispatchSource.makeReadSource(fileDescriptor: fd, queue: queue)
+        source.setEventHandler { [weak self] in self?.drain() }
+        source.setCancelHandler { try? reader.close() }
+        source.resume()
+    }
+
+    deinit { source.cancel() }
+
+    func expect(_ filename: String) {
+        queue.sync { parser = WhisperVADTraceParser(filename: filename) }
+    }
+
+    func timeline(for filename: String) -> ShoutText.Timeline {
+        queue.sync {
+            // stderr wird vor dem HTTP-Reply geschrieben. Hier auch die Bytes lesen, deren Read-Event noch aussteht.
+            drain()
+            return parser.takeTimeline(for: filename)
+        }
+    }
+
+    private func drain() {
+        guard !source.isCancelled else { return }
+        var buffer = [UInt8](repeating: 0, count: 8192)
+        while true {
+            let count = buffer.withUnsafeMutableBytes { read(fd, $0.baseAddress, $0.count) }
+            if count == 0 { source.cancel(); return }
+            if count < 0 {
+                if errno == EINTR { continue }
+                if errno != EAGAIN && errno != EWOULDBLOCK { source.cancel() }
+                return
+            }
+            // Nur eine unvollständige Zeile aufbewahren. Fremde Diagnosezeilen werden weder ausgegeben noch gespeichert.
+            var start = 0
+            for i in 0..<count where buffer[i] == 10 {
+                pending.append(contentsOf: buffer[start..<i])
+                parser.consume(String(decoding: pending, as: UTF8.self))
+                pending.removeAll(keepingCapacity: true)
+                start = i + 1
+            }
+            pending.append(contentsOf: buffer[start..<count])
+            if pending.count > 8192 { pending.removeAll(keepingCapacity: true) }
+        }
+    }
+}
+
+/// stdout bleibt verworfen. Die "processing"-Zeile auf stderr enthält den Multipart-Dateinamen und steht unter
+/// dem Inferenz-Mutex vor den Silero-Zeilen. Damit kann eine abgebrochene Anfrage keinen späteren Auftrag verschieben.
+struct WhisperVADTraceParser {
+    private let filename: String?
+    private var capturing = false
+    private var expectedCount: Int?
+    private var spans: [ShoutText.VADSpan] = []
+    private var complete = false
+
+    init(filename: String? = nil) { self.filename = filename }
+
+    mutating func consume(_ line: String) {
+        guard let filename, !complete else { return }
+        if let start = line.range(of: ": processing '"),
+           let end = line[start.upperBound...].firstIndex(of: "'") {
+            capturing = line[start.upperBound..<end] == filename
+            return
+        }
+        guard capturing else { return }
+        let countPrefix = "whisper_vad: detected "
+        let spanPrefix = "whisper_vad: vad_segment_info: "
+        if line.hasPrefix(countPrefix) {
+            expectedCount = line.dropFirst(countPrefix.count).split(separator: " ").first.flatMap { Int($0) }
+        } else if line.hasPrefix(spanPrefix) {
+            let fields = line.dropFirst(spanPrefix.count).split(separator: ", ")
+            let keys = ["orig_start: ", "orig_end: ", "vad_start: ", "vad_end: "]
+            let values = zip(fields, keys).compactMap { field, key in
+                field.hasPrefix(key) ? Double(field.dropFirst(key.count)) : nil
+            }
+            guard fields.count == keys.count, values.count == keys.count, values.allSatisfy({ $0.isFinite && $0 >= 0 }),
+                  values[0] < values[1], values[2] < values[3],
+                  values[0] >= (spans.last?.original.upperBound ?? 0),
+                  values[2] >= (spans.last?.processed.upperBound ?? 0) else { capturing = false; return }
+            spans.append(.init(original: values[0]...values[1], processed: values[2]...values[3]))
+        } else if line.hasPrefix("whisper_vad: Created time mapping table with ") {
+            complete = expectedCount == spans.count && !spans.isEmpty && spans.first?.processed.lowerBound == 0
+            capturing = false
+        }
+    }
+
+    mutating func takeTimeline(for filename: String) -> ShoutText.Timeline {
+        guard self.filename == filename else { return .unavailable }
+        let timeline: ShoutText.Timeline = complete ? .silero(spans) : .unavailable
+        self = WhisperVADTraceParser()
+        return timeline
     }
 }

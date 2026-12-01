@@ -407,7 +407,8 @@ let switchesLocked = allViews(locked.windowForTest?.contentView).compactMap { $0
 let changing: [SettingsAction] = [.figureSize(.small), .bezelShadow(.init(strength: 0)), .color(1), .position(.obenLinks), .display(nil), .hotkey(.fn), .shoutUppercase(false), .restoreClipboard(true), .previewSound, .mode(.holdOnly), .muteMedia(true), .sounds(false), .removeFillers(true), .microphone("uid", "Test"), .shortcutRecording(true),
                                   .launchAtLogin(true), .selectModel(.small), .downloadModel(.small), .cancelDownload, .deleteModel(.largeV3Turbo),
                                   .saveDictionary(prompt: "x", rules: []), .writeDiagnostics, .preview(.confused), .accessibilityGranted,
-                                  .checkForUpdates, .installUpdate, .cancelUpdate, .skipUpdate, .revealUpdate, .autoCheckUpdates(false)]
+                                  .checkForUpdates, .installUpdate, .cancelUpdate, .skipUpdate, .revealUpdate, .autoCheckUpdates(false),
+                                  .color(CustomBubbleColor.colorId), .customColor(CustomBubbleColor(hex: "#22C55E")!)]
 let forwarded = changing.filter { locked.send($0) }
 check("Testlauf-Sperre: keine verändernde Aktion erreicht die App (\(changing.count) geprüft)",
       forwarded.isEmpty && lockedHost.received.isEmpty && locked.blockedActions == changing.count)
@@ -532,10 +533,10 @@ do {
     check("EN: Position, Diktier-Taste, Autostart, Engine-Zustand, Farbnamen",
           OverlayPosition.untenRechts.label == "Bottom Right" && OverlayPosition.obenMitte.label == "Top Center"
           && HotkeyMonitor.Key.rightCommand.label == "Right ⌘" && LaunchAtLogin.Status.notRegistered.label == "Doesn’t open automatically"
-          && WhisperService.State.ready.label == "ready" && SettingsWindowController.colorChoices.map(\.name) == ["Lava", "Cobalt", "Sun Yellow", "Mint", "Slime Green", "Raspberry"])
+          && WhisperService.State.ready.label == "ready" && SettingsWindowController.colorChoices.map(\.name) == ["Lava", "Cobalt", "Sun Yellow", "Mint", "Slime Green", "Raspberry", "Custom"])
     L10n.select(.de)
     check("DE: Farbnamen und Position zurück auf Deutsch",
-          SettingsWindowController.colorChoices.map(\.name) == ["Lava", "Kobalt", "Sonnengelb", "Mint", "SlimeGrün", "Himbeere"] && OverlayPosition.untenRechts.label == "Unten rechts")
+          SettingsWindowController.colorChoices.map(\.name) == ["Lava", "Kobalt", "Sonnengelb", "Mint", "SlimeGrün", "Himbeere", "Eigene Farbe"] && OverlayPosition.untenRechts.label == "Unten rechts")
 
     // Live-Umschaltung des offenen Einstellungsfensters mit ungespeichertem Wörterbuch-Entwurf
     let lHost = FakeHost()
@@ -691,11 +692,14 @@ do {
           svcP.preferredLanguagesProvider() == Locale.preferredLanguages && { svcP.preferredLanguagesProvider = { ["ja-JP"] }; return svcP.preferredLanguagesProvider() == ["ja-JP"] }())
 }
 
-// MARK: I. Live-3D-Vorschau: Zero-Idle, 6 Metal-Farbporträts, 8 Positionen
+// MARK: I. Live-3D-Vorschau: Zero-Idle, 7 Metal-Farbporträts (6 feste + eigene Farbe), 8 Positionen
 print("— I. Metal-Vorschau —")
 let shaderSource = (try? String(contentsOfFile: args[1], encoding: .utf8)) ?? ""
 if let engine = FigurePreviewEngine.make(shaderSource: shaderSource) {
-    // Farbporträts
+    // Farbporträts (die eigene Farbe erst nach dem Übersetzen ihrer Shader, sonst gibt es bewusst noch kein Porträt)
+    let notYet = engine.portrait(colorId: CustomBubbleColor.colorId) == nil
+    check("Porträt der eigenen Farbe vor dem Übersetzen: nil (Ersatz-Kugel), kein Rückfall-Bild im Cache", notYet && engine.portraitRenders == 0)
+    engine.renderer.waitForOwnColor()
     let ids = SettingsWindowController.colorChoices.map(\.id)
     var means: [(Double, Double, Double)] = []
     var portraitsOK = true, faceOK = true
@@ -721,7 +725,7 @@ if let engine = FigurePreviewEngine.make(shaderSource: shaderSource) {
         let out = work.appendingPathComponent("portraet-\(id).png")
         if let d = CGImageDestinationCreateWithURL(out as CFURL, "public.png" as CFString, 1, nil) { CGImageDestinationAddImage(d, img, nil); CGImageDestinationFinalize(d) }
     }
-    check("6 Metal-Farbporträts: je 112×112 px (56 pt @2x), nicht leer (≥ 30 % deckend)", portraitsOK && means.count == 6)
+    check("7 Metal-Farbporträts (6 feste + eigene Farbe Violett): je 112×112 px (56 pt @2x), nicht leer (≥ 30 % deckend)", portraitsOK && means.count == 7)
     check("Porträts zeigen das schwarze Gesicht (dunkle, deckende Pixel)", faceOK)
     var minDist = 9.0
     for i in 0..<means.count { for j in (i + 1)..<means.count {
@@ -732,7 +736,7 @@ if let engine = FigurePreviewEngine.make(shaderSource: shaderSource) {
     let again = engine.portraitRenders
     _ = engine.portrait(colorId: 3)
     check("Porträts je Farbe gecacht (kein zweites Rendern) und ohne gehaltene Render-Ziele",
-          engine.portraitRenders == again && again == 6 && !engine.renderer.hasTargets && engine.renderer.stats.offscreenFrames == 6)
+          engine.portraitRenders == again && again == 7 && !engine.renderer.hasTargets && engine.renderer.stats.offscreenFrames == 7)
 
     // Zero-Idle: Bereich, Schließen
     let pHost = FakeHost()
@@ -839,7 +843,7 @@ check("Ohne Metal: sauberer Rückfall ohne Absturz (Fabrik liefert nil -> Farbfe
     w.previewRequiresVisibleWindow = false
     w.prepareOffscreen(.appearance)
     let sw = allViews(w.windowForTest?.contentView).compactMap { $0 as? ColorSwatchView }
-    return w.previewController == nil && !w.previewActive && sw.count == 6 && sw.allSatisfy { $0.portrait == nil }
+    return w.previewController == nil && !w.previewActive && sw.count == 7 && sw.allSatisfy { $0.portrait == nil }
 }())
 
 // MARK: J. Nachbesserung Paket B2 (Review-Funde 1–3)
@@ -1705,5 +1709,252 @@ do {
     }
     L10n.select(.de)
 }
+// MARK: M. Eigene Farbe (Farb-ID 6): Farbwähler, Sperre, Drosselung, Menüleisten-Icon
+print("— M. Eigene Farbe —")
+do {
+    func swatches(_ w: SettingsWindowController) -> [ColorSwatchView] { allViews(w.windowForTest?.contentView).compactMap { $0 as? ColorSwatchView } }
+    // 1. Gesperrt (Testlauf): Klick zählt nur, kein Farbwähler, nichts an die App
+    let lh = FakeHost()
+    let lw = SettingsWindowController(host: lh, models: modelsReady, dictionary: dict, locked: true, accessibilityTrusted: { true },
+                                      microphoneStatus: { .authorized }, previewEngineFactory: { nil })
+    lw.prepareOffscreen(.appearance)
+    let lCustom = swatches(lw).first { $0.isCustom }
+    let panelBefore = NSColorPanel.sharedColorPanelExists
+    lCustom?.onClick?(CustomBubbleColor.colorId)
+    lw.colorPanelChanged(NSColorPanel.shared)   // auch ein (fremd ausgelöstes) Farbwähler-Ereignis wird ignoriert
+    check("Gesperrt: Klick auf „Eigene Farbe“ öffnet keinen Farbwähler und erreicht die App nicht (blockedActions)",
+          !panelBefore && lCustom != nil && lw.blockedActions == 1 && lw.colorPanelOpens == 0 && !lw.colorPanelTargetsUs
+          && lh.received.isEmpty && lw.customColorsSentForTest == 0, "abgefangen \(lw.blockedActions)")
+    if NSColorPanel.sharedColorPanelExists { NSColorPanel.shared.orderOut(nil) }
+
+    // 2. Normalbetrieb mit App-Ersatz (speichert wie die App und frischt bei festen Farben das Fenster auf)
+    let engine = FigurePreviewEngine.make(shaderSource: shaderSource)
+    let h = FakeHost()
+    let w = SettingsWindowController(host: h, models: modelsReady, dictionary: dict, locked: false, accessibilityTrusted: { true },
+                                     microphoneStatus: { .authorized }, previewEngineFactory: { engine })
+    h.onPerform = { [weak w] a in
+        switch a {
+        case .color(let id): h.snap.colorId = id; w?.refresh()
+        case .customColor(let c): h.snap.customColor = c; h.snap.colorId = CustomBubbleColor.colorId   // wie die App: kein Neuaufbau
+        default: break
+        }
+        return nil
+    }
+    w.previewRequiresVisibleWindow = false
+    w.prepareOffscreen(.appearance)
+    // Shader der eigenen Farbe übersetzen im Hintergrund; das Porträt kommt danach über den Hauptthread-Rückruf.
+    let until = Date().addingTimeInterval(8)
+    while (swatches(w).first { $0.isCustom }?.portrait == nil) && Date() < until { RunLoop.main.run(until: Date().addingTimeInterval(0.02)) }
+    let sw = swatches(w), custom = sw.first { $0.isCustom }, cobalt = sw.first { $0.colorId == 1 }
+    check("7 Farbfelder, das letzte ist „Eigene Farbe“ mit Farbrad-Hinweis und Metal-Porträt (nach Hintergrund-Übersetzung)",
+          sw.count == 7 && sw.last?.isCustom == true && custom?.portrait != nil && custom?.toolTip == "Eigene Farbe frei wählen (öffnet den Farbwähler)")
+    custom?.onClick?(CustomBubbleColor.colorId)
+    let panel = NSColorPanel.shared
+    check("Klick wählt Farb-ID 6 und öffnet den nativen Farbwähler (ohne Alpha, auf die aktuelle Wunschfarbe gesetzt)",
+          h.received.last == .color(6) && w.colorPanelOpens == 1 && w.colorPanelTargetsUs && panel.isVisible && !panel.showsAlpha
+          && CustomBubbleColor(color: panel.color) == .standard && w.previewController?.colorId == 6)
+    // Ziehen im Farbwähler: 60 Zwischenwerte in einem Rutsch -> sofort einer, dann gedrosselt, der letzte kommt an
+    let sentBefore = w.customColorsSentForTest, rendersBefore = engine?.portraitRenders ?? 0
+    var last = CustomBubbleColor.standard
+    for k in 0..<60 {
+        last = CustomBubbleColor(red: Double(k) / 59, green: 0.3, blue: 1 - Double(k) / 59)
+        panel.color = last.nsColor
+        w.colorPanelChanged(panel)
+    }
+    let immediate = w.customColorsSentForTest - sentBefore
+    RunLoop.main.run(until: Date().addingTimeInterval(0.4))
+    let total = w.customColorsSentForTest - sentBefore, renders = (engine?.portraitRenders ?? 0) - rendersBefore
+    check("Live-Ziehen gedrosselt: 60 Zwischenwerte -> \(immediate) sofort, \(total) gesamt, letzte Farbe kommt an (App, Vorschau, Feld)",
+          immediate == 1 && total == 2 && h.received.last == .customColor(last) && w.previewController?.customColor == last && custom?.customColor == last)
+    check("Porträt gedrosselt und gecacht: \(renders) Metal-Rendering(s) für 60 Zwischenwerte, nur das letzte bleibt gemerkt",
+          renders >= 1 && renders <= 2 && engine?.portrait(colorId: 6, customColor: last) === custom?.portrait
+          && (engine?.portraitRenders ?? 0) == rendersBefore + renders)
+    // Feste Farbe: Farbwähler lösen und schließen
+    cobalt?.onClick?(1)
+    check("Wechsel auf eine feste Farbe löst den Farbwähler (Ziel/Aktion) und schließt den von uns geöffneten",
+          h.received.last == .color(1) && !w.colorPanelTargetsUs && !panel.isVisible)
+    // Noch einmal öffnen, dann das Fenster schließen
+    custom?.onClick?(CustomBubbleColor.colorId)
+    let reopened = panel.isVisible && w.colorPanelTargetsUs && w.colorPanelOpens == 2
+    w.windowForTest?.close()
+    check("Fenster schließen: Farbwähler gelöst und geschlossen (keine Zombie-Referenz)", reopened && !w.colorPanelTargetsUs && !panel.isVisible)
+    // Zweiter echter Empfänger desselben Farbwählers (eigene Konfiguration), Wiederherstellung und Fremdübernahme
+    final class Receiver: NSObject { var hits = 0; @objc func took(_ s: Any?) { hits += 1 } }
+    func panelTarget() -> AnyObject? { panel.perform(NSSelectorFromString("target"))?.takeUnretainedValue() }
+    func panelAction() -> Selector? {
+        typealias G = @convention(c) (AnyObject, Selector) -> Selector?
+        return panel.method(for: NSSelectorFromString("action")).map { unsafeBitCast($0, to: G.self)(panel, NSSelectorFromString("action")) } ?? nil
+    }
+    /// Was der Farbwähler bei einer Farbwahl tut: Aktion an das aktuell gebundene Ziel senden.
+    func fire() { if let a = panelAction() { NSApp.sendAction(a, to: panelTarget(), from: panel) } }
+    func bind(_ r: Receiver, alpha: Bool, continuous: Bool) {
+        panel.setTarget(r); panel.setAction(#selector(Receiver.took(_:))); panel.showsAlpha = alpha; panel.isContinuous = continuous
+    }
+    let other = Receiver()
+    bind(other, alpha: true, continuous: false)
+    panel.orderFront(nil)
+    fire(); fire()
+    let w2 = SettingsWindowController(host: h, models: modelsReady, dictionary: dict, locked: false, accessibilityTrusted: { true },
+                                      microphoneStatus: { .authorized }, previewEngineFactory: { nil })
+    w2.prepareOffscreen(.appearance)
+    swatches(w2).first { $0.isCustom }?.onClick?(6)
+    let sent2 = w2.customColorsSentForTest
+    panel.color = NSColor(srgbRed: 0.1, green: 0.8, blue: 0.4, alpha: 1)   // neue Farbe (dieselbe verwirft die Drosselung)
+    fire()   // geht jetzt an uns, nicht an den anderen Empfänger
+    let duringOK = other.hits == 2 && w2.customColorsSentForTest == sent2 + 1 && !panel.showsAlpha && panel.isContinuous && !w2.colorPanelOpenedByUs
+    swatches(w2).first { $0.colorId == 3 }?.onClick?(3)
+    fire()
+    check("Schon offener Farbwähler mit zweitem Empfänger: nach Lava wieder dessen Ziel/Aktion, showsAlpha true, isContinuous false, bleibt offen",
+          duringOK && other.hits == 3 && panelTarget() === other && panelAction() == #selector(Receiver.took(_:)) && panel.showsAlpha
+          && !panel.isContinuous && panel.isVisible && !w2.colorPanelTargetsUs,
+          "während \(duringOK), Treffer \(other.hits), Ziel \(panelTarget() === other), Aktion \(panelAction().map(NSStringFromSelector) ?? "nil"), Alpha \(panel.showsAlpha), stetig \(panel.isContinuous), sichtbar \(panel.isVisible), uns \(w2.colorPanelTargetsUs)")
+    // Fremdübernahme während wir verbunden sind: danach fassen wir nichts an (weder Bindung noch Konfiguration noch Sichtbarkeit)
+    panel.orderOut(nil)
+    swatches(w2).first { $0.isCustom }?.onClick?(6)
+    let thief = Receiver()
+    bind(thief, alpha: true, continuous: false)
+    swatches(w2).first { $0.colorId == 3 }?.onClick?(3)
+    w2.windowForTest?.close()
+    fire()
+    check("Fremdübernahme: Preset-Wechsel und Fenster schließen lassen den neuen Empfänger, Alpha/stetig und Sichtbarkeit unberührt",
+          thief.hits == 1 && panelTarget() === thief && panel.showsAlpha && !panel.isContinuous && panel.isVisible && other.hits == 3)
+    // deinit: ein freigegebenes Fenster gibt den Farbwähler an den Vorbesitzer zurück und schließt nur, was es geöffnet hat
+    panel.orderOut(nil)
+    bind(other, alpha: true, continuous: false)
+    weak var gone: SettingsWindowController?
+    autoreleasepool {
+        let w3 = SettingsWindowController(host: h, models: modelsReady, dictionary: dict, locked: false, accessibilityTrusted: { true },
+                                          microphoneStatus: { .authorized }, previewEngineFactory: { nil })
+        gone = w3
+        w3.prepareOffscreen(.appearance)
+        swatches(w3).first { $0.isCustom }?.onClick?(6)
+        w3.windowForTest?.delegate = nil   // nur den Controller freigeben (kein windowWillClose)
+    }
+    RunLoop.main.run(until: Date().addingTimeInterval(0.1))
+    check("deinit: Farbwähler zurück an den Vorbesitzer (Ziel, Aktion, Alpha, stetig) und wieder geschlossen",
+          gone == nil && panelTarget() === other && panelAction() == #selector(Receiver.took(_:)) && panel.showsAlpha && !panel.isContinuous && !panel.isVisible,
+          "freigegeben \(gone == nil), Ziel \(panelTarget() === other), Aktion \(panelAction().map(NSStringFromSelector) ?? "nil"), Alpha \(panel.showsAlpha), stetig \(panel.isContinuous), sichtbar \(panel.isVisible)")
+    panel.setTarget(nil); panel.setAction(nil); panel.showsAlpha = false; panel.isContinuous = true
+
+    // 700 pt Mindestbreite und 760 pt Standard, DE und EN: alle 7 Felder samt Ring, Abzeichen und Beschriftung in der Karte
+    var layoutReport: [String] = [], layoutOK = true
+    for lang in [AppLanguage.de, .en] {
+        L10n.select(lang)
+        for width in [CGFloat(700), 760] {
+            let lw2 = SettingsWindowController(host: FakeHost(), models: modelsReady, dictionary: dict, locked: true, accessibilityTrusted: { true },
+                                               microphoneStatus: { .authorized }, previewEngineFactory: { nil })
+            lw2.offscreenWidth = width
+            lw2.prepareOffscreen(.appearance)
+            guard let win = lw2.windowForTest, let grid = lw2.swatchGridForTest, let card = grid.superview?.superview else { layoutOK = false; continue }
+            for _ in 0..<3 { win.contentView?.layoutSubtreeIfNeeded() }
+            let s7 = grid.swatches
+            let cardRect = card.convert(card.bounds, to: nil), content = win.contentView!.bounds
+            var why: [String] = []
+            if s7.count != 7 { why.append("Anzahl") }
+            if abs(win.frame.width - width) >= 0.5 { why.append("Fensterbreite \(win.frame.width)") }
+            if cardRect.maxX > min(content.maxX, win.frame.width) + 0.5 { why.append("Karte") }
+            for (i, sw) in s7.enumerated() {
+                let deco = sw.convert(sw.decorationBounds, to: nil), box = sw.convert(sw.bounds, to: nil)
+                sw.isSelected = true   // halbfett = breiteste Beschriftung, dazu der Auswahlring
+                let label = NSAttributedString(string: sw.name, attributes: [.font: sw.labelFont]).size().width
+                if !sw.bounds.contains(sw.decorationBounds) { why.append("Deko\(i) \(sw.decorationBounds)") }
+                if label > sw.bounds.width - 1 { why.append("Text\(i) \(label)") }
+                if !cardRect.insetBy(dx: 1, dy: 1).contains(deco) || !cardRect.contains(box) { why.append("außerhalb\(i) \(box) Karte \(cardRect)") }
+                for other in s7[(i + 1)...] where other.frame.intersects(sw.frame) { why.append("Überlappung\(i)") }
+            }
+            let ok = why.isEmpty
+            if !ok { print("    Layout \(lang.rawValue) \(Int(width)): \(why.prefix(4))") }
+            layoutOK = layoutOK && ok && grid.rows == (width >= 760 ? 1 : 2)
+            layoutReport.append("\(lang.rawValue) \(Int(width)) pt: \(grid.rows) Zeile(n), Karte bis \(Int(cardRect.maxX)) von \(Int(content.maxX))\(ok ? "" : " FEHLER")")
+            lw2.windowForTest?.close()
+        }
+    }
+    L10n.select(.de)
+    check("Farbfelder bei 700 pt (4 + 3) und 760 pt (1 Zeile), DE und EN: Ring, Farbrad, Beschriftung vollständig in der Karte, keine Überlappung",
+          layoutOK, layoutReport.joined(separator: "; "))
+
+    // Nicht blockierende Bereitschaft (Kaltlauf: veränderte Quelle umgeht den Metal-Cache)
+    if let cold = try? BubbleRenderer(device: MTLCreateSystemDefaultDevice()!, shaderSource: shaderSource + "\n// kalt \(UUID().uuidString)\n") {
+        var callbackOnMain = false
+        let t0 = CFAbsoluteTimeGetCurrent()
+        cold.prepareOwnColor { callbackOnMain = Thread.isMainThread }
+        let readyNow = cold.ownColorReady
+        let queryMs = (CFAbsoluteTimeGetCurrent() - t0) * 1000
+        let t1 = CFAbsoluteTimeGetCurrent()
+        let frame = FigurePreviewEngine.renderPortrait(renderer: cold, colorId: 6, customColor: .standard)
+        let frameMs = (CFAbsoluteTimeGetCurrent() - t1) * 1000
+        let fallback = cold.stats.ownColorFallbackFrames
+        let end = Date().addingTimeInterval(10)
+        while !callbackOnMain && Date() < end { RunLoop.main.run(until: Date().addingTimeInterval(0.01)) }
+        let compileMs = cold.stats.ownColorCompileMs
+        let after = FigurePreviewEngine.renderPortrait(renderer: cold, colorId: 6, customColor: .standard)
+        let changed = frame != nil && after != nil && frame!.dataProvider!.data! as Data != after!.dataProvider!.data! as Data
+        check("Kaltlauf: ownColorReady direkt nach prepareOwnColor \(String(format: "%.2f", queryMs)) ms (false), Frame währenddessen "
+              + "\(String(format: "%.1f", frameMs)) ms im Rückfall, Übersetzen \(String(format: "%.0f", compileMs)) ms im Hintergrund, Rückruf auf dem Hauptthread",
+              !readyNow && queryMs < 5 && fallback >= 1 && compileMs > 50 && callbackOnMain && cold.ownColorReady && changed
+              && cold.stats.ownColorFallbackFrames == fallback)
+    } else { check("Kaltlauf-Renderer", false) }
+
+    // Boolesche Farb-ID zurückweisen (CFBoolean), echte Zahlen 0…6 annehmen
+    let bd = MemoryDefaults()
+    bd.set(true, forKey: "colorId")
+    let fromDefaults = CustomBubbleColor.validColorId(bd.object(forKey: "colorId"))
+    check("Farb-ID: true/false (auch aus Defaults) -> Lava 3, NSNumber 0…6 bleibt, 7 -> 3",
+          fromDefaults == 3 && CustomBubbleColor.validColorId(NSNumber(value: true)) == 3 && CustomBubbleColor.validColorId(NSNumber(value: false)) == 3
+          && CustomBubbleColor.validColorId(false) == 3 && (0...6).allSatisfy { CustomBubbleColor.validColorId(NSNumber(value: $0)) == $0 }
+          && CustomBubbleColor.validColorId(7) == 3)
+
+    // 3. Menüleisten-Icon und Farbfeld-Ersatz
+    let violet = StatusIcon.palette(colorId: 6, customColor: .standard)
+    let ip = CustomBubbleColor.standard.iconPalette
+    let black = CustomBubbleColor(hex: "#000000")!.iconPalette
+    check("StatusIcon: Farb-ID 6 aus der Wunschfarbe, feste IDs unverändert, ungültige ID wie Lava, alte Aufrufe ohne neue Parameter",
+          violet.mid.isEqual(NSColor(srgbRed: ip.mid.0, green: ip.mid.1, blue: ip.mid.2, alpha: 1))
+          && StatusIcon.palette(colorId: 9).mid.isEqual(StatusIcon.palette(colorId: 3).mid)
+          && StatusIcon.palette(colorId: 1).mid.isEqual(NSColor(srgbRed: 60 / 255, green: 125 / 255, blue: 250 / 255, alpha: 1))
+          && StatusIcon.image(colorId: 3).size == NSSize(width: 18, height: 18) && max(black.mid.0, black.mid.1, black.mid.2) >= 0.449)
+    // Beleg: Menüleisten-Icons der Beispiel-Wunschfarben (18 pt @2x, daneben 4-fach) auf heller und dunkler Leiste
+    let samples = ["#8B5CF6", "#F472B6", "#38BDF8", "#3B0764", "#1E1B4B", "#F8FAFC", "#000000", "#EAB308"]
+    let cell = 150, iw = samples.count * cell + 40, ih = 2 * 190 + 60
+    let rep = NSBitmapImageRep(bitmapDataPlanes: nil, pixelsWide: iw, pixelsHigh: ih, bitsPerSample: 8, samplesPerPixel: 4, hasAlpha: true,
+                               isPlanar: false, colorSpaceName: .deviceRGB, bytesPerRow: 0, bitsPerPixel: 0)!
+    NSGraphicsContext.saveGraphicsState()
+    NSGraphicsContext.current = NSGraphicsContext(bitmapImageRep: rep)
+    NSColor(white: 0.16, alpha: 1).setFill(); NSRect(x: 0, y: 0, width: iw, height: ih).fill()
+    ("Superbubble · Menüleisten-Icon, eigene Farbe (oben: helle Leiste, unten: dunkle Leiste; 36 px = 18 pt @2x und 4-fach)" as NSString)
+        .draw(at: NSPoint(x: 20, y: ih - 34), withAttributes: [.font: NSFont.systemFont(ofSize: 15, weight: .semibold), .foregroundColor: NSColor.white])
+    for (row, bar) in [NSColor(white: 0.93, alpha: 1), NSColor(white: 0.12, alpha: 1)].enumerated() {
+        let y = CGFloat(ih - 60 - (row + 1) * 190)
+        bar.setFill(); NSRect(x: 20, y: y + 10, width: CGFloat(iw - 40), height: 170).fill()
+        for (i, hex) in samples.enumerated() {
+            let img = StatusIcon.image(colorId: 6, customColor: CustomBubbleColor(hex: hex)!)
+            let x = CGFloat(20 + i * cell + 10)
+            img.draw(in: NSRect(x: x, y: y + 120, width: 36, height: 36))
+            NSGraphicsContext.current?.imageInterpolation = .high
+            img.draw(in: NSRect(x: x + 46, y: y + 66, width: 72, height: 72))
+            (hex as NSString).draw(at: NSPoint(x: x, y: y + 20), withAttributes: [.font: NSFont.monospacedSystemFont(ofSize: 13, weight: .medium),
+                                                                                .foregroundColor: row == 0 ? NSColor.black : NSColor.white])
+        }
+    }
+    NSGraphicsContext.restoreGraphicsState()
+    let iconURL = work.appendingPathComponent("status-icons.png")
+    try? rep.representation(using: .png, properties: [:])?.write(to: iconURL)
+    check("Beleg status-icons.png geschrieben", FileManager.default.fileExists(atPath: iconURL.path), iconURL.path)
+
+    // 4. Quellen: Farb-ID 6 überall akzeptiert, Speicherung nur über die eigene Domain und nie gesperrt
+    let ad = code("AppDelegate.swift")
+    let sel = ad.components(separatedBy: "private func selectCustomColor(_ c: CustomBubbleColor) {").dropFirst().first?.prefix(500) ?? ""
+    check("Quellen: keine Klemmung auf 0…5 mehr, Migration übernimmt colorId unverändert, Speichern nur ungesperrt in settingsDefaults",
+          !["AppDelegate.swift", "StatusIcon.swift", "OverlayController.swift", "GrafikTest.swift", "SuperbubbleMigration.swift"].contains { code($0).contains("min(5, max(0") }
+          && ad.contains("selectedColorId = CustomBubbleColor.validColorId(defaults.object(forKey: \"colorId\"))")
+          && sel.contains("guard !settingsLocked else { return }") && sel.contains("settingsDefaults.set(c.hex, forKey: CustomBubbleColor.defaultsKey)")
+          && code("SuperbubbleMigration.swift").contains("(\"colorId\", .int)"))
+    L10n.select(.en)
+    let en = (SettingsWindowController.colorChoices.last?.name, L10n.t("Eigene Farbe frei wählen (öffnet den Farbwähler)"))
+    L10n.select(.de)
+    check("DE/EN: „Eigene Farbe“ / „Custom“, Hinweis übersetzt", en.0 == "Custom" && en.1 == "Pick your own color (opens the color picker)"
+          && SettingsWindowController.colorChoices.last?.name == "Eigene Farbe")
+}
+
 print("Menüprüfungen insgesamt: \(total), Fehler: \(fails)")
 exit(fails == 0 ? 0 : 1)

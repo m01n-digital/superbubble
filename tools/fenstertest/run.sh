@@ -34,8 +34,11 @@ for v in hell dunkel en-hell en-dunkel; do
   for s in modell mikrofon bedienungshilfen fertig; do SETUP+=("$RUN/fenster/einrichtung-$s-$v.png"); done
 done
 # Optik & Licht: „Figur & Aussehen“ mit eingeschalteter Götterspeise-Vorschau (4 PNGs, nur Abbildung, nichts gespeichert).
-# Dazu dieselbe Karte auf einem M2 mit 8 GiB: Götterspeise gesperrt, klassisches Gel bleibt aktiv (4 PNGs).
-OPTIK=("$RUN"/fenster/einstellungen-optik-{hell,dunkel,en-hell,en-dunkel}.png "$RUN"/fenster/einstellungen-optik-gesperrt-{hell,dunkel,en-hell,en-dunkel}.png)
+# Dazu dieselbe Karte auf einem M2 mit 8 GiB: Götterspeise gesperrt, klassisches Gel bleibt aktiv (4 PNGs), und die Seite mit
+# aktiver eigener Farbe (7. Farbfeld, Wunschfarbe Violett, 4 PNGs, dazu 4 PNGs bei 700 pt Mindestbreite).
+OPTIK=("$RUN"/fenster/einstellungen-optik-{hell,dunkel,en-hell,en-dunkel}.png "$RUN"/fenster/einstellungen-optik-gesperrt-{hell,dunkel,en-hell,en-dunkel}.png
+       "$RUN"/fenster/einstellungen-figur-eigene-{hell,dunkel,en-hell,en-dunkel}.png    # eigene Farbe (Farb-ID 6) aktiv
+       "$RUN"/fenster/einstellungen-figur-eigene-700-{hell,dunkel,en-hell,en-dunkel}.png)   # dasselbe bei 700 pt Mindestbreite
 SHEETS=("$RUN"/fenster/superbubble-ui-{hell,dunkel,en-hell,en-dunkel}.png)
 SETUPSHEETS=("$RUN"/fenster/superbubble-einrichtung-{hell,dunkel,en-hell,en-dunkel}.png)
 for f in "${PNGS[@]}" "${OPTIK[@]}" "${SHEETS[@]}" "${SETUP[@]}" "${SETUPSHEETS[@]}"; do
@@ -46,4 +49,4 @@ done
 mkdir -p "$WORK/fenster"
 cp "${PNGS[@]}" "${OPTIK[@]}" "${SHEETS[@]}" "${SETUP[@]}" "${SETUPSHEETS[@]}" "$WORK/fenster/"
 cp "${SHEETS[@]}" "${SETUPSHEETS[@]}" "$WORK/"
-echo "Fenstertest: Laufordner $RUN; 24 + 8 Optik + 20 Einzel-PNGs in $WORK/fenster, Kontaktbögen $WORK/superbubble-ui-{hell,dunkel,en-hell,en-dunkel}.png und $WORK/superbubble-einrichtung-{hell,dunkel,en-hell,en-dunkel}.png"
+echo "Fenstertest: Laufordner $RUN; 24 + 16 Optik + 20 Einzel-PNGs in $WORK/fenster, Kontaktbögen $WORK/superbubble-ui-{hell,dunkel,en-hell,en-dunkel}.png und $WORK/superbubble-einrichtung-{hell,dunkel,en-hell,en-dunkel}.png"

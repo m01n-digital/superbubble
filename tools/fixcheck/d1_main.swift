@@ -44,6 +44,134 @@ check("Filter vor Textbaustein, längster Auslöser, wörtliches $1, CRLF/CR und
       reload.apply(to: cleaned) == "Ähm $1\nMusterweg 4\nOrt")
 check("Mehrwort-Auslöser über Zeilengrenze", reload.apply(to: "meine\nAnschrift") == "Büro")
 
+// Wörterbuch bei Schrei-Text (ShoutText macht gebrüllte Abschnitte GROSS): Ersetzung folgt je Treffer der Schreibweise des Treffers.
+let shoutDir = root.appendingPathComponent("schrei")
+let shoutDict = DictionaryStore(supportDir: shoutDir, containmentRoot: root)
+try shoutDict.update(prompt: "", replacements: [
+    .init(original: "Clara", with: "Klara"), .init(original: "Kaffee Maschine", with: "Kaffeemaschine"),
+    .init(original: "Strasse", with: "Straße"), .init(original: "Muenchen", with: "München"),
+    .init(original: "Preis", with: "$2 \\2 $0 C:\\x"), .init(original: "a", with: "ein"), .init(original: "Ok", with: "Okay"),
+    .init(original: "1", with: "eins"), .init(original: "MFG", with: "Mit freundlichen Grüßen"), .init(original: "DB", with: "Datenbank"),
+    .init(original: "Adresse", with: "Musterweg 4\nOrt")])
+func shout(_ label: String, _ input: String, _ expected: String) {
+    let got = shoutDict.apply(to: input)
+    check("Schrei+Wörterbuch: \(label): \(input) → \(got)", got == expected)
+}
+shout("gemischt normal + geschrien", "Erst Clara, dann CLARA!", "Erst Klara, dann KLARA!")
+shout("nur normal", "Ich frage Clara und clara.", "Ich frage Klara und Klara.")
+shout("nur geschrien", "CLARA KOMM SOFORT HER", "KLARA KOMM SOFORT HER")
+shout("gemischte Schreibweise bleibt normal", "ClARA kommt", "Klara kommt")
+shout("mehrteilig", "ICH NUTZE KAFFEE MASCHINE JETZT", "ICH NUTZE KAFFEEMASCHINE JETZT")
+shout("mehrteilig normal", "Ich nutze Kaffee Maschine und kaffee maschine", "Ich nutze Kaffeemaschine und Kaffeemaschine")
+shout("mehrteilig über Zeilenumbruch", "KAFFEE\nMASCHINE", "KAFFEEMASCHINE")
+shout("ß wie ShoutText (ß → SS)", "WOHNE IN DER STRASSE", "WOHNE IN DER STRASSE")
+shout("ß normal", "Ich wohne in der Strasse", "Ich wohne in der Straße")
+shout("Umlaut", "MUENCHEN IST SCHÖN", "MÜNCHEN IST SCHÖN")
+shout("Umlaut normal", "muenchen ist schön", "München ist schön")
+check("Konvention wie ShoutText (de_DE-Großschreibung der Ersetzung)",
+      shoutDict.apply(to: "STRASSE") == "Straße".uppercased(with: ShoutText.locale))
+shout("$2, \\2, $0 und Backslash wörtlich (normal)", "Der Preis stimmt", "Der $2 \\2 $0 C:\\x stimmt")
+shout("$2, \\2, $0 und Backslash wörtlich (geschrien)", "DER PREIS STIMMT", "DER $2 \\2 $0 C:\\X STIMMT")
+shout("1 Buchstabe am Satzanfang ist kein Schrei", "A Test", "ein Test")
+shout("1 Buchstabe geschrien wird nie hochgezogen", "ICH BIN A DING", "ICH BIN ein DING")
+shout("reine Zahl", "Nur 1 Stück", "Nur eins Stück")
+shout("Ok normal", "Ok, gut", "Okay, gut")
+shout("OK geschrien", "OK, GUT", "OKAY, GUT")
+shout("Kürzel normal im normalen Satz", "Das ist die DB hier", "Das ist die Datenbank hier")
+shout("Kürzel normal MFG", "Danke dir. MFG", "Danke dir. Mit freundlichen Grüßen")
+shout("Kürzel im geschrienen Satz", "SCHICK MIR DIE DB SOFORT", "SCHICK MIR DIE DATENBANK SOFORT")
+shout("Kürzel MFG im geschrienen Satz", "DANKE UND MFG", "DANKE UND MIT FREUNDLICHEN GRÜSSEN")
+shout("Kürzel am Satzanfang im geschrienen Satz", "DB IST KAPUTT", "DATENBANK IST KAPUTT")
+shout("Kürzel allein bleibt wie gespeichert", "DB", "Datenbank")
+shout("Kürzel: Nachbar anderer Satz zählt nicht", "ICH HASSE ES. Die DB", "ICH HASSE ES. Die Datenbank")
+shout("Kürzel mit gemischtem Umfeld bleibt normal", "SOFORT die DB", "SOFORT die Datenbank")
+shout("Kürzel: Komma hinter dem Treffer", "DB, HILF MIR!", "DATENBANK, HILF MIR!")
+shout("Kürzel: Komma, danach normales Wort", "DIE DB, oder?", "DIE Datenbank, oder?")
+shout("Kürzel: Klammern um den Treffer", "(DB) IST KAPUTT", "(DATENBANK) IST KAPUTT")
+shout("Kürzel: Klammer, Satzende danach", "DAS IST EINE (DB)!", "DAS IST EINE (DATENBANK)!")
+shout("Kürzel: Zahl links wird übersprungen", "SCHICK MIR 2 DB SOFORT", "SCHICK MIR 2 DATENBANK SOFORT")
+shout("Kürzel: Zahl links, Satzende rechts", "ICH WILL 1 DB", "ICH WILL eins DATENBANK")
+shout("Kürzel: Zeilenumbruch ist Satzgrenze", "ICH HASSE ES.\nDB!", "ICH HASSE ES.\nDatenbank!")
+shout("Kürzel: Anführungszeichen und Gedankenstrich", "»DB« – SOFORT", "»DATENBANK« – SOFORT")
+shout("Kürzel: einzelner Großbuchstabe ist neutral", "ICH BIN A DB", "ICH BIN ein DATENBANK")
+shout("Kürzel: normales Wort hinter Komma und Zahl", "SCHICK 2, DB, bitte", "SCHICK 2, Datenbank, bitte")
+shout("Namens-Regel (nicht Kürzel) braucht keinen Kontext", "Ich sagte CLARA nicht", "Ich sagte KLARA nicht")
+shout("mehrere Treffer unterschiedlicher Länge", "CLARA CLARA clara Clara", "KLARA KLARA Klara Klara")
+shout("mehrzeiliges Snippet normal", "Meine Adresse", "Meine Musterweg 4\nOrt")
+shout("mehrzeiliges Snippet im geschrienen Satz bleibt unverändert", "MEINE ADRESSE", "MEINE Musterweg 4\nOrt")
+shout("Guillemets entfernt, Schrei bleibt", "»CLARA«", "KLARA")
+shout("Nicht-BMP-Zeichen vor dem Treffer", "😀 CLARA 😀 clara", "😀 KLARA 😀 Klara")
+shout("Treffer nur als ganzes Wort", "CLARAS und Claras", "CLARAS und Claras")
+// Nachbesserung aus der Gegenprüfung: Umfeld aus dem Ursprungstext (nicht aus dem Ersatz früherer Regeln), Unicode-Zeilentrenner, Zahlzeichen.
+func shoutWith(_ label: String, _ rules: [ReplacementRule], _ input: String, _ expected: String) {
+    let dir = root.appendingPathComponent("schrei-" + UUID().uuidString)
+    let store = DictionaryStore(supportDir: dir, containmentRoot: root)
+    do { try store.update(prompt: "", replacements: rules) } catch { check("Schrei+Wörterbuch: \(label): update \(error)", false); return }
+    let got = store.apply(to: input)
+    check("Schrei+Wörterbuch: \(label): \(input.debugDescription) → \(got.debugDescription)", got == expected)
+}
+let dbRule = ReplacementRule(original: "DB", with: "Datenbank")
+shoutWith("Befund 1A: früherer Ersatz SOFORT macht den kleinen Nachbarn nicht zum Schrei",
+          [dbRule, .init(original: "durch", with: "SOFORT")], "DB durch", "Datenbank SOFORT")
+shoutWith("Befund 1B: Snippet-Ersatz für geschrienen Nachbarn bleibt Schrei-Umfeld",
+          [dbRule, .init(original: "Kontakt", with: "Zentrale\nZimmer 2")], "DB KONTAKT", "DATENBANK Zentrale\nZimmer 2")
+shoutWith("Befund 1B links: Snippet vor dem Kürzel", [dbRule, .init(original: "Kontakt", with: "Zentrale\nZimmer 2")],
+          "KONTAKT DB", "Zentrale\nZimmer 2 DATENBANK")
+shoutWith("Kaskade bleibt: späterer Treffer auf den Ersatz der früheren Regel", [.init(original: "alt", with: "neu"), .init(original: "neu", with: "fertig")],
+          "alt und neu", "fertig und fertig")
+shoutWith("Kaskade mit Kürzel: längere Regel zuerst, Umfeld bleibt Ursprung", [.init(original: "bitte sofort", with: "jetzt"), dbRule],
+          "DB bitte sofort", "Datenbank jetzt")
+shoutWith("leere Ersetzung entfernt das Wort, Kürzel sieht das nächste echte Wort", [.init(original: "äh", with: ""), dbRule],
+          "SCHICK äh DB SOFORT", "SCHICK  DATENBANK SOFORT")
+shoutWith("leere Ersetzung eines normalen Nachbarn: Ursprung zählt nicht mehr, Rest entscheidet", [.init(original: "bitte", with: ""), dbRule],
+          "DB bitte SOFORT", "DATENBANK  SOFORT")
+shoutWith("Emoji und Umlaute: Spur bleibt UTF-16-synchron bei längerem Ersatz", [.init(original: "Hi", with: "Hallo zusammen"), dbRule],
+          "😀 HI 😀 DB SOFORT", "😀 HALLO ZUSAMMEN 😀 DATENBANK SOFORT")
+shoutWith("Emoji: früherer kleiner Nachbar mit längerem Ersatz bleibt klein", [.init(original: "Hi", with: "Hallo zusammen"), dbRule],
+          "😀 Hi 😀 DB SOFORT", "😀 Hallo zusammen 😀 Datenbank SOFORT")
+shoutWith("Emoji direkt vor Kürzel, normaler Satz", [.init(original: "Hi", with: "Hallo zusammen"), dbRule],
+          "😀 Hi 😀 DB bitte", "😀 Hallo zusammen 😀 Datenbank bitte")
+shoutWith("Befund 2: U+2028 im Snippet bleibt unverändert (geschrien)", [.init(original: "Zeile", with: "Erste\u{2028}Zweite")],
+          "JETZT ZEILE", "JETZT Erste\u{2028}Zweite")
+shoutWith("Befund 2: U+2029 im Snippet bleibt unverändert (geschrien)", [.init(original: "Zeile", with: "Erste\u{2029}Zweite")],
+          "JETZT ZEILE", "JETZT Erste\u{2029}Zweite")
+shoutWith("Befund 2: U+0085 (NEL) im Snippet bleibt unverändert (geschrien)", [.init(original: "Zeile", with: "Erste\u{0085}Zweite")],
+          "JETZT ZEILE", "JETZT Erste\u{0085}Zweite")
+shoutWith("Befund 2: Snippet mit U+2028 im normalen Satz", [.init(original: "Zeile", with: "Erste\u{2028}Zweite")],
+          "Jetzt Zeile", "Jetzt Erste\u{2028}Zweite")
+shoutWith("Befund 3: römische Zahlzeichen sind kein Schrei", [.init(original: "ⅰⅱ", with: "Zwei Zahlen")], "Nur ⅠⅡ", "Nur Zwei Zahlen")
+shoutWith("Befund 3: Zahlzeichen neben echtem Schrei-Wort", [.init(original: "ⅰⅱ", with: "Zwei Zahlen")], "NUR ⅠⅡ", "NUR Zwei Zahlen")
+shoutWith("Befund 3: Zahlzeichen als Umfeld sind neutral", [dbRule], "SCHICK Ⅱ DB SOFORT", "SCHICK Ⅱ DATENBANK SOFORT")
+shoutWith("Zahlzeichen: echter Schrei mit Zahl bleibt Schrei", [.init(original: "Elf", with: "Zahl")], "ELF", "ZAHL")
+
+// Abschluss-Nachbesserung: Satzenden im Ersatz bleiben Satzgrenzen, Wortgrenzen exakt wie die Regex-Grenze [\p{L}\p{N}].
+shoutWith("Satzende im Ersatz: Punkt trennt den Satz", [dbRule, .init(original: "Alles gut.", with: "Erledigt.")], "Alles gut. DB HILF!", "Erledigt. DATENBANK HILF!")
+shoutWith("Satzende im Ersatz: Fragezeichen", [dbRule, .init(original: "Alles klar?", with: "Verstanden?")], "Alles klar? DB HILF!", "Verstanden? DATENBANK HILF!")
+shoutWith("Satzende im Ersatz: Ausrufezeichen, geschriener Treffer", [dbRule, .init(original: "Schluss!", with: "Passt!")], "SCHLUSS! DB", "PASST! Datenbank")
+shoutWith("Satzende im Ersatz: Treffer wird zu Schrei-Satzende, Nachbar links", [dbRule, .init(original: "Alles gut.", with: "Erledigt.")], "DB Alles gut.", "Datenbank Erledigt.")
+shoutWith("Wortgrenze: Emoji hinter dem Kürzel", [dbRule], "DB🙂", "Datenbank🙂")
+shoutWith("Wortgrenze: Emoji vor dem Kürzel", [dbRule], "🙂DB", "🙂Datenbank")
+shoutWith("Wortgrenze: Schrägstrich und Zahl", [dbRule], "DB/2", "Datenbank/2")
+shoutWith("Wortgrenze: Unterstrich und Zahl", [dbRule], "DB_2", "Datenbank_2")
+shoutWith("Wortgrenze: Kombizeichen hinter dem Kürzel", [dbRule], "DB\u{0301}", "Datenbank\u{0301}")
+shoutWith("Wortgrenze: Schrei-Satz mit Emoji hinter dem Kürzel", [dbRule], "ICH WILL DB🙂", "ICH WILL DATENBANK🙂")
+shoutWith("Wortgrenze: Umlaut vorkomponiert als Nachbar", [dbRule], "ÜB DB", "ÜB DATENBANK")
+shoutWith("Wortgrenze: Umlaut zerlegt (NFD) als Nachbar", [dbRule], "U\u{0308}B DB", "U\u{0308}B DATENBANK")
+shoutWith("Wortgrenze: Emoji dazwischen trennt, Nachbar dahinter zählt", [dbRule], "SOFORT 🙂 DB 🙂 SOFORT", "SOFORT 🙂 DATENBANK 🙂 SOFORT")
+shoutWith("Wortgrenze: Emoji mit Variationsselektor am Wortrand", [dbRule], "DB\u{2764}\u{FE0F}", "Datenbank\u{2764}\u{FE0F}")
+check("contextMarks: genau eine Markierung je UTF-16-Einheit (Emoji, ZWJ, NFD, Surrogate)",
+      ["", "DB", "🙂DB", "👨‍👩‍👧 DB", "U\u{0308}B DB.", "\u{0301}x", "a\u{2028}b", "𝒜𝒷 ⅠⅡ"].allSatisfy {
+          DictionaryStore.contextMarks(for: $0).count == ($0 as NSString).length })
+
+// Kombination wie im Betrieb: erst ShoutText (gebrüllte Segmente GROSS), dann Wörterbuch.
+let combinedJSON: [String: Any] = [
+    "text": " Erst Clara,\n dann Clara!",
+    "segments": [["text": " Erst Clara,", "start": 0.0, "end": 2.0], ["text": " dann Clara!", "start": 2.0, "end": 4.0]]]
+let composed = ShoutText.compose(json: combinedJSON, shout: [2.0...4.0])
+check("Ende-zu-Ende: ShoutText.compose schreibt nur das gebrüllte Segment GROSS (\(composed?.text ?? "nil"))",
+      composed?.text == "Erst Clara, DANN CLARA!")
+check("Ende-zu-Ende: danach Wörterbuch → \"Erst Klara, DANN KLARA!\"", composed.map { shoutDict.apply(to: $0.text) } == "Erst Klara, DANN KLARA!")
+
 final class Output: MediaOutput {
     var defaultID: AudioDeviceID = 10
     var muted: UInt32? = 0

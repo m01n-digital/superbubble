@@ -484,6 +484,8 @@ final class OverlayController: NSObject, MTKViewDelegate {
         }
     }
     var colorId: Int
+    /// Wunschfarbe für Farb-ID 6 („Eigene Farbe“); bei den festen Farben ohne Wirkung.
+    var customColor = CustomBubbleColor.standard
     /// LAB: Bildschirm-Position (Ecke/Kantenmitte). Wirkt sofort: sichtbar wird das Panel an die neue Kante/Ecke
     /// desselben Bildschirms gesetzt und die Figur taucht dort neu auf; verborgen gilt sie beim nächsten Einblenden.
     var position: OverlayPosition = .standard {
@@ -927,8 +929,8 @@ final class OverlayController: NSObject, MTKViewDelegate {
         guard t != moveTarget else { return }          // nur bei echtem Wechsel neu setzen: kein Flackern
         moveTarget = t
         stats.moveTargetChanges += 1
-        if moveMarker?.show(position: t.position, screenFrame: t.screenFrame, notch: t.notch, colorId: colorId, isOrigin: isOrigin(t),
-                            below: window.windowNumber) == true {
+        if moveMarker?.show(position: t.position, screenFrame: t.screenFrame, notch: t.notch, colorId: colorId, customColor: customColor,
+                            isOrigin: isOrigin(t), below: window.windowNumber) == true {
             stats.markerSpaceReasserts += 1
             onOwnWindowsChanged?()
         }
@@ -1469,7 +1471,7 @@ final class OverlayController: NSObject, MTKViewDelegate {
             return
         }
         let capture = pendingCaptures.isEmpty ? nil : pendingCaptures.removeFirst()
-        renderer.render(in: view, sim: sim, colorId: colorId, captureURL: capture)
+        renderer.render(in: view, sim: sim, colorId: colorId, customColor: customColor, captureURL: capture)
     }
 
     // MARK: Diagnose
@@ -1530,6 +1532,11 @@ final class OverlayController: NSObject, MTKViewDelegate {
             "frameTiming": frameTimingDiagnostics,
             "presence": presence.rawValue,
             "position": position.rawValue,
+            "colorId": colorId,
+            "customColorHex": customColor.hex,
+            "ownColorFrames": rs.ownColorFrames,
+            "ownColorCompileMs": rs.ownColorCompileMs,
+            "ownColorFallbackFrames": rs.ownColorFallbackFrames,
             "notch": currentNotch.map { [Double($0.minX), Double($0.maxX), Double($0.bottomY), Double($0.height)] } ?? [],
             "notchWidthPoints": sim.notchWidthPoints,
             "pinnedDisplayUUID": pinnedDisplayUUID ?? "automatisch",
@@ -1637,11 +1644,21 @@ final class MoveMarker {
     private(set) var contentFrame: NSRect = .zero
 
     /// (Mittelton, heller Rand) je Farb-ID 0...5 wie das Menüleisten-Icon: Mint, Kobalt, Sonnengelb, Lava, SlimeGrün, Himbeere.
+    /// Farb-ID 6 (eigene Farbe): aus `CustomBubbleColor.iconPalette`.
     private static let colors: [(CGColor, CGColor)] = {
         func c(_ r: Int, _ g: Int, _ b: Int) -> CGColor { CGColor(srgbRed: CGFloat(r) / 255, green: CGFloat(g) / 255, blue: CGFloat(b) / 255, alpha: 1) }
         return [(c(15, 215, 180), c(170, 255, 235)), (c(60, 125, 250), c(170, 205, 255)), (c(255, 205, 30), c(255, 245, 160)),
                 (c(255, 125, 15), c(255, 200, 90)), (c(115, 215, 40), c(215, 255, 130)), (c(240, 55, 135), c(255, 175, 215))]
     }()
+
+    /// (Mittelton, heller Rand) der Marke; ungültige IDs wie Lava.
+    static func colors(colorId: Int, customColor: CustomBubbleColor) -> (CGColor, CGColor) {
+        if colorId == CustomBubbleColor.colorId {
+            let p = customColor.iconPalette
+            return (CGColor(srgbRed: p.mid.0, green: p.mid.1, blue: p.mid.2, alpha: 1), CGColor(srgbRed: p.light.0, green: p.light.1, blue: p.light.2, alpha: 1))
+        }
+        return colors[(0...5).contains(colorId) ? colorId : CustomBubbleColor.defaultColorId]
+    }
 
     init() {
         // defer: false: das Fenster hat sofort eine Fensternummer (Ausschluss aus der Götterspeise-Aufnahme, bevor es erscheint).
@@ -1673,7 +1690,8 @@ final class MoveMarker {
     /// (nichts in der Menüleiste links/rechts der Notch).
     /// true = Panel wurde frisch angelegt (neue Fensternummer für den Aufnahme-Ausschluss).
     @discardableResult
-    func show(position: OverlayPosition, screenFrame: NSRect, notch: NotchGeometry? = nil, colorId: Int, isOrigin: Bool, below windowNumber: Int) -> Bool {
+    func show(position: OverlayPosition, screenFrame: NSRect, notch: NotchGeometry? = nil, colorId: Int,
+              customColor: CustomBubbleColor = .standard, isOrigin: Bool, below windowNumber: Int) -> Bool {
         let renewed = !isVisible && !panel.isOnActiveSpace
         if renewed { renewPanel() }
         let R = MoveMarker.radius
@@ -1684,7 +1702,7 @@ final class MoveMarker {
         var visible = square.intersection(MoveMarker.clipFrame(position: position, screenFrame: screenFrame, notch: notch))
         visible.size.height = max(0, floor(visible.maxY * scale + 1e-6) / scale - visible.minY)
         let rect = visible.integral
-        let (mid, hi) = MoveMarker.colors[min(5, max(0, colorId))]
+        let (mid, hi) = MoveMarker.colors(colorId: colorId, customColor: customColor)
         let base = isOrigin ? CGColor(gray: 1, alpha: 1) : mid
         let rim = isOrigin ? CGColor(gray: 1, alpha: 1) : hi
         CATransaction.begin()

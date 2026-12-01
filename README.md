@@ -33,7 +33,7 @@ Built in Swift and Metal with no WebView, **Superbubble** (by [m01n](https://m01
 |---|---|
 | **Shout → CAPITALS** | Raise your voice mid-dictation and only the shouted words arrive in CAPITAL LETTERS while the bubble glows red. |
 | **Belly tray** | Built-in visual clipboard inside the bubble's belly: drag in up to 8 files, folders, or screenshots and pull them out into any app with elastic resistance and a pop. |
-| **Transparency with refraction** | Optional live refraction of whatever sits behind the bubble (Apple Silicon, 16 GB RAM+), with 6 colours, 8 screen positions including the MacBook notch, and 3 sizes. |
+| **Transparency with refraction** | Optional live refraction of whatever sits behind the bubble (Apple Silicon, 16 GB RAM+), with 6 colours plus a custom colour picker, 8 screen positions including the MacBook notch, and 3 sizes. |
 | **Local speech recognition** | Recording and transcription run on your Mac via `whisper.cpp` on `127.0.0.1`, in 11 dictation languages plus automatic detection. |
 | **Dictionary & snippets** | Custom Whisper vocabulary hints, case-insensitive fixed replacements, and multi-line text snippets (`⌥↩`). |
 | **Everyday dictation** | Tap or hold to dictate (`⌘ Right` by default), Escape cancels cleanly, microphone picker, filler-word cleanup, optional media muting, searchable history (up to 200 entries), and autostart. |
@@ -64,7 +64,7 @@ Superbubble includes a visual file clipboard directly inside the bubble's belly:
 
 In normal use outside of dictation and an active belly tray (with screen-edge preview off), Superbubble stays hidden and idle. While active, the Metal-rendered bubble reacts to every syllable (babbling, whispering, shouting, thinking, *Aha!*, *Huh?*) and can be poked or stretched with the mouse:
 
-- **6 colours, 8 positions, 3 sizes:** Mint, Cobalt, Sun Yellow, Lava, Slime Green, and Raspberry; four corners and four edge centres (Top Centre tucks under the MacBook notch); Small, Medium, or Large. Hold `⌥ Option` and drag the bubble to any edge or another display at any time.
+- **6 colours + custom colour picker, 8 positions, 3 sizes:** Mint, Cobalt, Sun Yellow, Lava, Slime Green, and Raspberry, or any colour of your own through the native macOS colour picker; four corners and four edge centres (Top Centre tucks under the MacBook notch); Small, Medium, or Large. Hold `⌥ Option` and drag the bubble to any edge or another display at any time.
 - **Transparency with refraction:** On Apple Silicon Macs with at least 16 GB unified memory (60 Hz recommended on Pro/Max/Ultra or 14+ GPU cores; 30 Hz on 16 GB base chips), the bubble can refract the real screen content behind it in real time, complete with configurable density, light direction, and 3D bezel and notch shadows.
 - **Stays out of your way:** Optional click-through mode (with `⌥ Option` still letting you grab the bubble), optional hover peek to fade slightly under the pointer, and fast duck-and-pop when switching macOS Spaces or working beside full-screen apps.
 
@@ -149,7 +149,7 @@ MIT, see [`LICENSE`](LICENSE). Copyright (c) 2026 [m01n](https://m01n.com/) (m01
 
 - **Schreien → GROSSBUCHSTABEN:** Wirst du beim Diktieren laut, glüht die Bubble rot auf und genau die geschrienen Abschnitte landen in GROSSBUCHSTABEN. Der Rest bleibt normal; im Zweifel kommt der reguläre Text ohne Textverlust.
 - **Bauch-Ablage:** Eingebaute visuelle Zwischenablage direkt im Bubble-Bauch. Ziehe bis zu 8 Dateien, Ordner oder Screenshots in die Bubble (oder aufs Menüleisten-Symbol), behalte sie im Blick und ziehe sie mit spürbarem Widerstand, Trackpad-Haptik und einem Plopp in jede andere App oder den Finder heraus. Die Originaldateien bleiben unberührt.
-- **Transparenz mit Lichtbrechung:** Auf Apple-Silicon-Macs ab 16 GB Arbeitsspeicher scheint der echte Bildschirminhalt hinter der Bubble gebrochen und eingefärbt durch. Dazu kommen 6 Farben (Mint, Kobalt, Sonnengelb, Lava, SlimeGrün, Himbeere), 8 Positionen inklusive MacBook-Notch, 3 Größen, optionaler Durchklick-Modus und schnelles Ab- und Wiederauftauchen beim Wechsel zwischen macOS-Schreibtischen.
+- **Transparenz mit Lichtbrechung:** Auf Apple-Silicon-Macs ab 16 GB Arbeitsspeicher scheint der echte Bildschirminhalt hinter der Bubble gebrochen und eingefärbt durch. Dazu kommen 6 Farben (Mint, Kobalt, Sonnengelb, Lava, SlimeGrün, Himbeere) plus freie eigene Wunschfarbe über den macOS-Farbwähler, 8 Positionen inklusive MacBook-Notch, 3 Größen, optionaler Durchklick-Modus und schnelles Ab- und Wiederauftauchen beim Wechsel zwischen macOS-Schreibtischen.
 - **Alltags-Komfort:** 11 Diktiersprachen plus Automatisch (mit Kurzdiktat-Schutz unter 2 s), sofort umschaltbare Oberfläche auf Deutsch und Englisch, lokales Wörterbuch und mehrzeilige Textbausteine (`⌥↩`), Füllwörter-Filter, Mikrofonwahl, optionales Stummschalten laufender Medien beim Diktieren, durchsuchbare History (bis zu 200 Einträge), Autostart und ein Ed25519-signierter Ein-Klick-Updater.
 
 ### Datenschutz & Netzwerk

@@ -529,3 +529,7 @@
 "Das Update ließ sich nicht vorbereiten. Superbubble bleibt unverändert." = "Das Update ließ sich nicht vorbereiten. Superbubble bleibt unverändert.";
 "Superbubble kann sich an diesem Ort nicht selbst ersetzen." = "Superbubble kann sich an diesem Ort nicht selbst ersetzen.";
 "Update abgebrochen." = "Update abgebrochen.";
+
+/* Eigene Farbe (Farbwähler) */
+"Eigene Farbe" = "Eigene Farbe";
+"Eigene Farbe frei wählen (öffnet den Farbwähler)" = "Eigene Farbe frei wählen (öffnet den Farbwähler)";

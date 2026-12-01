@@ -219,9 +219,173 @@ func shortDictationLanguage() {
     check("Weg C: nicht unterstützte Systemsprache ko-KR bei 0,8 s -> auto", lang(0.8) == "auto")
 }
 
+/// Weiche Silero-VAD-Schwellen und Padding direkt hinter `--vad -vm <Modell>`.
+func softVADArguments() {
+    let args = WhisperService.serverArguments(model: "m.bin", threads: 6, port: 18999, vadModel: "v.bin", language: .de)
+    func values(_ flag: String) -> [String] {
+        args.indices.filter { args[$0] == flag && args.indices.contains($0 + 1) }.map { args[$0 + 1] }
+    }
+    let expected: [(String, String)] = [("-vt", "0.35"), ("-vspd", "100"), ("-vsd", "450"), ("-vo", "0.15"), ("-vp", "200")]
+    let flat = expected.flatMap { [$0.0, $0.1] }
+    for (flag, value) in expected { check("Weiches VAD: \(flag) \(value) genau einmal", values(flag) == [value]) }
+    check("Weiche VAD-Werte und Padding stehen in softVADParameters (in dieser Reihenfolge)",
+          WhisperService.softVADParameters.map { [$0.flag, $0.value] } == expected.map { [$0.0, $0.1] })
+    let head = ["-m", "m.bin", "-l", DictationLanguage.de.whisperCode, "-t", "6", "--host", "127.0.0.1", "--port", "18999", "-sns", "--vad", "-vm", "v.bin"]
+    check("Übrige Argumente unverändert (-m -l -t --host --port -sns --vad -vm), weiche Werte direkt dahinter",
+          args == head + flat)
+    check("Kein -nt (Zeitmarken bleiben an)", !args.contains("-nt"))
+    check("Speech-Padding 200 ms statt Engine-Standard 30 ms", values("-vp") == ["200"] && !args.contains("--vad-speech-pad-ms"))
+    check("Keine alten Engine-Standardwerte (0.50 / 250 ms Sprache / 100 ms Stille / 0.10)",
+          values("-vt") != ["0.50"] && values("-vspd") != ["250"] && values("-vsd") != ["100"] && values("-vo") != ["0.10"])
+    for l in DictationLanguage.allCases {
+        let a = WhisperService.serverArguments(model: "m.bin", threads: 6, port: 18999, vadModel: "v.bin", language: l)
+        check("Weiches VAD in jeder Sprache (\(l.rawValue))", Array(a.suffix(flat.count)) == flat)
+    }
+}
+
+func vadTraceOwnership() {
+    let segment1 = "whisper_vad: vad_segment_info: orig_start: 0.31, orig_end: 4.84, vad_start: 0.00, vad_end: 4.53"
+    let segment2 = "whisper_vad: vad_segment_info: orig_start: 5.30, orig_end: 8.71, vad_start: 4.78, vad_end: 8.19"
+    let complete = "whisper_vad: Created time mapping table with 6 points"
+    let count = "whisper_vad: detected 2 speech segments"
+    var parser = WhisperVADTraceParser(filename: "new.wav")
+    let old = "whisper_vad: vad_segment_info: orig_start: 10.00, orig_end: 10.50, vad_start: 0.00, vad_end: 0.50"
+    for line in ["operator(): processing 'old.wav' (1024 samples)", "whisper_vad: detected 1 speech segments", old, complete] { parser.consume(line) }
+    check("Zeitblöcke eines abgebrochenen Auftrags werden verworfen", parser.takeTimeline(for: "old.wav").originalTime(0) == nil)
+    for line in ["operator(): processing 'new.wav' (132000 samples)", count, segment1, segment2, complete] { parser.consume(line) }
+    let mapped = parser.takeTimeline(for: "new.wav")
+    check("Zwei Silero-Blöcke des aktuellen Auftrags übernommen",
+          abs((mapped.originalTime(0.19) ?? -1) - 0.50) < 0.001 && abs((mapped.originalTime(5.03) ?? -1) - 5.55) < 0.001)
+    check("Überhang und eingefügte Stille bleiben vorwärtsgeordnet",
+          [4.53, 4.62, 4.67, 4.73, 4.78].compactMap(mapped.originalTime).map { Int(($0 * 100).rounded()) } == [484, 493, 498, 530, 530])
+    check("Verbrauchte Zeitblöcke werden nicht wiederverwendet", parser.takeTimeline(for: "new.wav").originalTime(0) == nil)
+    parser = WhisperVADTraceParser(filename: "incomplete.wav")
+    for line in ["operator(): processing 'incomplete.wav' (132000 samples)", count, segment1, complete] { parser.consume(line) }
+    check("Unvollständige VAD-Zuordnung bleibt unverfügbar", parser.takeTimeline(for: "incomplete.wav").originalTime(0) == nil)
+}
+
+/// Optionaler realer Check mit eigener Test-Engine + echtem Modell auf freiem Testport (nie installierte App, nie 18971/18974):
+/// WHISPER_REAL_ENGINE=<whisper-server aus eigenem Arbeitsordner> WHISPER_REAL_MODEL=<ggml-*.bin>. Ohne beide: ausdrücklich übersprungen.
+/// Audio per `say` (Anna): Stille und Klick müssen leer bleiben; auf 154 ms gekürzte Kurzwörter („Ja“, „Nein“, „So“, „Mit“) vor
+/// 300 ms Pause und dem Satz „Klara kommt gleich vorbei.“ müssen mit weichem VAD erhalten bleiben. Die Kontrolle mit den
+/// Engine-Standardwerten wird nur ausgegeben (modellabhängig), nicht geprüft. Das Modell schreibt „Klara“ oft als „Clara“.
+func realVAD() {
+    let env = ProcessInfo.processInfo.environment
+    guard let eng = env["WHISPER_REAL_ENGINE"], let model = env["WHISPER_REAL_MODEL"] else {
+        print("ÜBERSPRUNGEN  Realer VAD-Check (WHISPER_REAL_ENGINE / WHISPER_REAL_MODEL nicht gesetzt)"); return
+    }
+    // Wie tools/schreitextcheck/run.sh: weder Engine noch Modell aus installierten Apps oder deren Datenordnern.
+    let forbidden = ["/Applications/", "Application Support/Bubblehead", "Application Support/Superbubble"]
+    let resolved = [eng, model].map { URL(fileURLWithPath: $0).resolvingSymlinksInPath().path }
+    guard !(([eng, model] + resolved).contains { path in forbidden.contains { path.contains($0) } }) else {
+        check("Realer VAD-Check: Engine und Modell nicht aus /Applications oder den App-Datenordnern", false); return
+    }
+    guard FileManager.default.isExecutableFile(atPath: eng), FileManager.default.fileExists(atPath: model) else {
+        check("Realer VAD-Check: Engine und Modell vorhanden", false); return
+    }
+    guard let port = (18979...18989).first(where: { !WhisperService.isLoopbackPortInUse($0) }) else {
+        check("Realer VAD-Check: freier Testport", false); return
+    }
+    let vad = resources.appendingPathComponent(WhisperService.vadModelName + ".bin").path
+    func say(_ text: String, _ name: String) -> [Int16]? {
+        let url = field.appendingPathComponent(name)
+        let p = Process()
+        p.executableURL = URL(fileURLWithPath: "/usr/bin/say")
+        p.arguments = ["-v", "Anna", "-o", url.path, "--data-format=LEI16@16000", text]
+        guard (try? p.run()) != nil else { return nil }
+        p.waitUntilExit()
+        guard p.terminationStatus == 0, let d = try? Data(contentsOf: url), d.count > 44 else { return nil }
+        var i = 12
+        while i + 8 <= d.count {   // RIFF-Chunks bis "data"
+            let size = Int(d[i + 4]) | Int(d[i + 5]) << 8 | Int(d[i + 6]) << 16 | Int(d[i + 7]) << 24
+            if String(decoding: d[i..<i + 4], as: UTF8.self) == "data" {
+                let body = d[(i + 8)..<min(d.count, i + 8 + size)]
+                return stride(from: body.startIndex, to: body.endIndex - 1, by: 2).map { Int16(bitPattern: UInt16(body[$0]) | UInt16(body[$0 + 1]) << 8) }
+            }
+            i += 8 + size + (size & 1)
+        }
+        return nil
+    }
+    func trimmed(_ a: [Int16]) -> [Int16] {
+        guard let f = a.firstIndex(where: { abs(Int($0)) > 300 }), let l = a.lastIndex(where: { abs(Int($0)) > 300 }) else { return [] }
+        return Array(a[f...l])
+    }
+    func wav(_ samples: [Int16]) -> Data {
+        var d = Data()
+        func u32(_ v: Int) { withUnsafeBytes(of: UInt32(v).littleEndian) { d.append(contentsOf: $0) } }
+        func u16(_ v: Int) { withUnsafeBytes(of: UInt16(v).littleEndian) { d.append(contentsOf: $0) } }
+        d.append(contentsOf: Array("RIFF".utf8)); u32(36 + samples.count * 2); d.append(contentsOf: Array("WAVEfmt ".utf8))
+        u32(16); u16(1); u16(1); u32(16000); u32(32000); u16(2); u16(16); d.append(contentsOf: Array("data".utf8)); u32(samples.count * 2)
+        for s in samples { withUnsafeBytes(of: s.littleEndian) { d.append(contentsOf: $0) } }
+        return d
+    }
+    func silence(_ s: Double) -> [Int16] { [Int16](repeating: 0, count: Int(16000 * s)) }
+    guard let rest = say("Klara kommt gleich vorbei.", "real-rest.wav") else {
+        check("Realer VAD-Check: Testsprache per say erzeugt", false); return
+    }
+    // Kurzwörter, jeweils auf 154 ms gekürzt (10 ms Ausblendung), 0,8 s Stille davor, 300 ms Pause, dann der Satz.
+    // Gemessen am 30.11.2026 mit ggml-small: „Ja“, „Nein“ und „So“ schneidet das Standard-VAD hier ab, das weiche behält sie;
+    // „Mit“ bleibt mit Small in beiden Einstellungen (daher nur Zusatzprüfung).
+    let words = ["Ja", "Nein", "So", "Mit"]
+    var cases: [(String, [Int16])] = []
+    var click = silence(3); for k in 0..<80 { click[24000 + k] = Int16((k % 2 == 0 ? -20000.0 : 20000.0) * (1 - Double(k) / 80)) }
+    cases.append(("silence", silence(3))); cases.append(("click", click))
+    for word in words {
+        guard let raw = say(word, "real-\(word).wav") else { check("Realer VAD-Check: Testsprache „\(word)“ per say erzeugt", false); return }
+        var short = Array(trimmed(raw).prefix(Int(0.154 * 16000)))
+        for k in 0..<min(160, short.count) { short[short.count - 1 - k] = Int16(Double(short[short.count - 1 - k]) * Double(k) / 160) }
+        cases.append((word, silence(0.8) + short + silence(0.3) + trimmed(rest) + silence(0.5)))
+    }
+    func run(extra: Bool) -> [String: String]? {
+        var args = WhisperService.serverArguments(model: model, threads: 6, port: port, vadModel: vad, language: .de)
+        if !extra, let i = args.firstIndex(of: "-vm") { args = Array(args.prefix(i + 2)) }   // Kontrolle: Engine-Standardwerte
+        let p = Process()
+        p.executableURL = URL(fileURLWithPath: eng)
+        p.arguments = args
+        p.standardOutput = FileHandle.nullDevice; p.standardError = FileHandle.nullDevice
+        guard (try? p.run()) != nil else { return nil }
+        defer { p.terminate(); p.waitUntilExit() }
+        guard wait(120, until: { WhisperService.isLoopbackPortInUse(port) }) else { return nil }
+        var out: [String: String] = [:]
+        for (name, samples) in cases {
+            let boundary = "B" + UUID().uuidString
+            var body = Data()
+            func add(_ s: String) { body.append(contentsOf: Array(s.utf8)) }
+            for (k, v) in [("temperature", "0.0"), ("response_format", "json"), ("language", "de")] {
+                add("--\(boundary)\r\nContent-Disposition: form-data; name=\"\(k)\"\r\n\r\n\(v)\r\n")
+            }
+            add("--\(boundary)\r\nContent-Disposition: form-data; name=\"file\"; filename=\"a.wav\"\r\nContent-Type: audio/wav\r\n\r\n")
+            body.append(wav(samples)); add("\r\n--\(boundary)--\r\n")
+            var req = URLRequest(url: URL(string: "http://127.0.0.1:\(port)/inference")!)
+            req.httpMethod = "POST"; req.httpBody = body; req.timeoutInterval = 120
+            req.setValue("multipart/form-data; boundary=\(boundary)", forHTTPHeaderField: "Content-Type")
+            var reply: Data?, done = false
+            URLSession.shared.dataTask(with: req) { d, _, _ in reply = d; done = true }.resume()
+            _ = wait(130) { done }
+            let text = (reply.flatMap { try? JSONSerialization.jsonObject(with: $0) as? [String: Any] })?["text"] as? String
+            out[name] = (text ?? "<keine Antwort>").trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+        return out
+    }
+    if let std = run(extra: false) { print("Info (nur Kontrolle, Engine-Standardwerte): \(std)") }
+    _ = wait(1) { !WhisperService.isLoopbackPortInUse(port) }
+    guard let soft = run(extra: true) else { check("Realer VAD-Check: Engine mit weichem VAD gestartet", false); return }
+    print("Info (weiches VAD): \(soft)")
+    check("Echt: Stille bleibt leer", soft["silence"] == "")
+    check("Echt: Klick bleibt leer", soft["click"] == "")
+    for word in words {
+        check("Echt: 154-ms-Wort „\(word)“ vor 300-ms-Pause bleibt erhalten (weiches VAD): \(soft[word] ?? "nil")",
+              soft[word]?.lowercased().hasPrefix(word.lowercased()) == true && soft[word]?.lowercased().contains("kommt gleich vorbei") == true)
+    }
+    check("Echt: Testport danach frei", wait(3) { !WhisperService.isLoopbackPortInUse(port) })
+}
+
 verification()
+softVADArguments()
+vadTraceOwnership()
 shortDictationLanguage()
 do { try integration() } catch { check("Integration: \(error)", false) }
 do { try shutdownAndWait() } catch { check("shutdownAndWait: \(error)", false) }
+realVAD()
 print("whispercheck: \(passed)/\(passed + failures)")
 exit(failures == 0 ? 0 : 1)

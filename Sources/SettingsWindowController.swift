@@ -33,6 +33,8 @@ struct SettingsSnapshot {
     var engineAvailable = false
     var engineStateText = "aus"
     var colorId = 3
+    /// Wunschfarbe für Farb-ID 6 („Eigene Farbe“).
+    var customColor = CustomBubbleColor.standard
     var position: OverlayPosition = .standard
     var pinnedDisplayUUID: String?
     var shoutUppercase = true
@@ -97,6 +99,8 @@ enum SettingsAction: Equatable {
     case previewSound
     case removeFillers(Bool)
     case color(Int)
+    /// Wunschfarbe aus dem Farbwähler (wählt zugleich Farb-ID 6). Live beim Ziehen, gedrosselt.
+    case customColor(CustomBubbleColor)
     case position(OverlayPosition)
     case display(String?)
     case shoutUppercase(Bool)
@@ -210,9 +214,10 @@ final class SettingsWindowController: NSObject, NSWindowDelegate, NSTextViewDele
         }
     }
 
-    /// Farbfelder in Anzeige-Reihenfolge (Farb-ID, lokalisierter Name).
+    /// Farbfelder in Anzeige-Reihenfolge (Farb-ID, lokalisierter Name); zuletzt die frei wählbare eigene Farbe.
     static var colorChoices: [(id: Int, name: String)] {
-        [(3, L10n.t("Lava")), (1, L10n.t("Kobalt")), (2, L10n.t("Sonnengelb")), (0, L10n.t("Mint")), (4, L10n.t("SlimeGrün")), (5, L10n.t("Himbeere"))]
+        [(3, L10n.t("Lava")), (1, L10n.t("Kobalt")), (2, L10n.t("Sonnengelb")), (0, L10n.t("Mint")), (4, L10n.t("SlimeGrün")), (5, L10n.t("Himbeere")),
+         (CustomBubbleColor.colorId, L10n.t("Eigene Farbe"))]
     }
 
     /// Einstellungsbereich „Datenschutz & Sicherheit → Bedienungshilfen“, in dieser Reihenfolge versucht.
@@ -372,6 +377,7 @@ final class SettingsWindowController: NSObject, NSWindowDelegate, NSTextViewDele
         activeObserver = nil
         if let o = keyObserver { NotificationCenter.default.removeObserver(o) }
         keyObserver = nil
+        detachColorPanel(keepPending: true)   // letzte Wunschfarbe übernehmen, Farbwähler lösen und schließen
         stopPreview()   // Zero-Idle: sofort anhalten und Render-Ziele freigeben
         onClose?()      // Dauer-Vorschau am echten Rand beenden
     }
@@ -381,20 +387,25 @@ final class SettingsWindowController: NSObject, NSWindowDelegate, NSTextViewDele
     /// Verdeckt, ausgeblendet (⌘H) oder auf einem anderen Space: Vorschau anhalten; wieder sichtbar: weiter.
     func windowDidChangeOcclusionState(_ notification: Notification) { updatePreviewActivity() }
 
+    /// Breite des Fensters für Fenster-PNGs und Prüfungen (Standard 760 pt, Mindestbreite 700 pt = `minSize`).
+    var offscreenWidth: CGFloat = 760
+    /// Prüfungen: Farbfeld-Reihe der Seite „Figur & Aussehen“.
+    private(set) weak var swatchGridForTest: SwatchGridView?
+
     /// Nur für Fenster-PNGs/Prüfungen: aufbauen und füllen, ohne das Fenster zu zeigen oder die App nach vorn zu holen.
     func prepareOffscreen(_ section: Section) {
         if window == nil { build() }
         populateDictionary()
         select(section)
         guard let win = window else { return }
-        win.setContentSize(NSSize(width: 760, height: 560))
+        win.setContentSize(NSSize(width: offscreenWidth, height: 560))
         win.contentView?.layoutSubtreeIfNeeded()
         if snapshotMode, let doc = scrollView?.documentView {
             // Fenster-PNG: Fenster auf die Inhaltshöhe ziehen (es ist frei vergrößerbar), damit jeder Bereich ganz sichtbar ist.
             for _ in 0..<3 { win.contentView?.layoutSubtreeIfNeeded() }
             refresh()
             let needed = doc.fittingSize.height + 34
-            win.setContentSize(NSSize(width: 760, height: max(560, min(2400, needed))))
+            win.setContentSize(NSSize(width: offscreenWidth, height: max(560, min(2400, needed))))
             win.contentView?.layoutSubtreeIfNeeded()
         }
     }
@@ -530,6 +541,161 @@ final class SettingsWindowController: NSObject, NSWindowDelegate, NSTextViewDele
 
     /// Zuletzt in der Vorschau gewählter Ausdruck (bestimmt die Demo am echten Rand).
     var lastPreviewExpressionForTest: FigurePreviewController.Expression { lastPreviewExpression }
+
+    // MARK: Eigene Farbe (nativer Farbwähler)
+
+    /// Live-Aktualisierung der Seite „Figur & Aussehen“ (Vorschau, Feld, Porträt) beim Ziehen im Farbwähler.
+    private var customColorLiveUpdate: ((CustomBubbleColor) -> Void)?
+    /// Vorzustand des geteilten Farbwählers vor unserer Übernahme (bisheriger Empfänger nur schwach gehalten).
+    private struct PanelLoan {
+        weak var target: AnyObject?
+        var action: Selector?
+        var showsAlpha: Bool
+        var isContinuous: Bool
+        var wasVisible: Bool
+    }
+    /// non-nil, solange wir den Farbwähler übernommen haben.
+    private var panelLoan: PanelLoan?
+    /// Den Farbwähler haben wir geöffnet (nur dann schließen wir ihn wieder).
+    var colorPanelOpenedByUs: Bool { panelLoan.map { !$0.wasVisible } ?? false }
+    /// Ziel und Aktion des Farbwählers zeigen (noch) auf dieses Fenster.
+    var colorPanelTargetsUs: Bool {
+        panelLoan != nil && NSColorPanel.sharedColorPanelExists && SettingsWindowController.panelIsOurs(NSColorPanel.shared, self)
+    }
+    /// Drosselung: höchstens ~30 Übernahmen pro Sekunde (Figur, Vorschau, Menüleiste), die letzte kommt immer an.
+    private var pendingCustomColor: CustomBubbleColor?
+    private var customColorThrottle: Timer?
+    /// Porträt der eigenen Farbe: höchstens ~8 Metal-Renderings pro Sekunde, immer mit der zuletzt gewählten Farbe.
+    private var customPortraitTimer: Timer?
+    private var customPortraitTarget: (color: CustomBubbleColor, swatch: ColorSwatchView?)?
+    /// Prüfungen: wie oft der Farbwähler geöffnet bzw. eine Wunschfarbe übernommen wurde.
+    private(set) var colorPanelOpens = 0
+    private var customColorsSent = 0
+    var customColorsSentForTest: Int { customColorsSent }
+
+    deinit { detachColorPanel(keepPending: false, deallocating: true) }
+
+    // NSColorPanel hat nur öffentliche Setter. Die Getter `target`/`action` beantwortet AppKit (geprüft per `responds(to:)`);
+    // fehlen sie, gilt die eigene Buchführung (`panelLoan`), Fremd-Empfänger werden dann nicht wiederhergestellt.
+    private static func panelTarget(_ p: NSColorPanel) -> AnyObject? {
+        let sel = NSSelectorFromString("target")
+        guard p.responds(to: sel) else { return nil }
+        return p.perform(sel)?.takeUnretainedValue()
+    }
+    private static func panelAction(_ p: NSColorPanel) -> Selector? {
+        let sel = NSSelectorFromString("action")
+        guard p.responds(to: sel), let imp = p.method(for: sel) else { return nil }
+        typealias Getter = @convention(c) (AnyObject, Selector) -> Selector?
+        return unsafeBitCast(imp, to: Getter.self)(p, sel)
+    }
+    private static var panelAccessorsAvailable: Bool {
+        NSColorPanel.instancesRespond(to: NSSelectorFromString("target")) && NSColorPanel.instancesRespond(to: NSSelectorFromString("action"))
+    }
+    /// Gehören Ziel UND Aktion gerade uns?
+    private static func panelIsOurs(_ p: NSColorPanel, _ me: SettingsWindowController) -> Bool {
+        guard panelAccessorsAvailable else { return me.panelLoan != nil }
+        return panelTarget(p) === me && panelAction(p) == #selector(colorPanelChanged(_:))
+    }
+
+    /// Klick auf ein Farbfeld. „Eigene Farbe“ wählt Farb-ID 6 und öffnet den Farbwähler (auch bei schon aktiver eigener
+    /// Farbe); eine feste Farbe löst den Farbwähler. Gesperrt (Testlauf): nur `blockedActions`, kein Farbwähler.
+    private func pickColor(_ id: Int) {
+        if id == CustomBubbleColor.colorId {
+            guard send(.color(id)) else { return }
+            openColorPanel()
+        } else {
+            detachColorPanel(keepPending: false)
+            send(.color(id))
+        }
+    }
+
+    private func openColorPanel() {
+        guard !locked else { blockedActions += 1; return }
+        let panel = NSColorPanel.shared
+        // Vorzustand nur sichern, wenn der Farbwähler gerade nicht (mehr) an uns hängt.
+        if !(panelLoan != nil && SettingsWindowController.panelIsOurs(panel, self)) {
+            panelLoan = PanelLoan(target: SettingsWindowController.panelTarget(panel), action: SettingsWindowController.panelAction(panel),
+                                  showsAlpha: panel.showsAlpha, isContinuous: panel.isContinuous, wasVisible: panel.isVisible)
+        }
+        panel.setTarget(nil)          // Startfarbe setzen, ohne sie an irgendwen als Änderung zu melden
+        panel.setAction(nil)
+        panel.showsAlpha = false
+        panel.isContinuous = true
+        panel.color = snapshot.customColor.nsColor
+        panel.setTarget(self)
+        panel.setAction(#selector(colorPanelChanged(_:)))
+        colorPanelOpens += 1
+        panel.orderFront(nil)
+    }
+
+    @objc func colorPanelChanged(_ sender: NSColorPanel) {
+        guard !locked, let c = CustomBubbleColor(color: sender.color) else { return }
+        pendingCustomColor = c
+        if customColorThrottle == nil { flushCustomColor() }
+    }
+
+    /// Einmal-Timer auf dem Hauptlauf in allen üblichen Modi (auch `eventTracking` beim Ziehen im Farbwähler).
+    private static func commonTimer(_ interval: TimeInterval, _ block: @escaping (Timer) -> Void) -> Timer {
+        let t = Timer(timeInterval: interval, repeats: false, block: block)
+        RunLoop.main.add(t, forMode: .common)
+        return t
+    }
+
+    private func flushCustomColor() {
+        guard let c = pendingCustomColor else { customColorThrottle = nil; return }
+        pendingCustomColor = nil
+        if c != snapshot.customColor || snapshot.colorId != CustomBubbleColor.colorId {
+            send(.customColor(c))
+            customColorsSent += 1
+        }
+        customColorLiveUpdate?(c)
+        customColorThrottle = SettingsWindowController.commonTimer(1.0 / 30) { [weak self] _ in
+            self?.customColorThrottle = nil
+            if self?.pendingCustomColor != nil { self?.flushCustomColor() }
+        }
+    }
+
+    /// Farbwähler ablösen. Gehören Ziel und Aktion noch uns: bisherigen Empfänger samt Aktion, `showsAlpha` und
+    /// `isContinuous` wiederherstellen und nur schließen, wenn wir ihn geöffnet haben. Hat inzwischen jemand anderes
+    /// übernommen: nichts anfassen. Erzeugt nie einen Farbwähler. `keepPending`: noch gedrosselte letzte Farbe übernehmen.
+    /// `deallocating`: AppKit hält das Ziel des Farbwählers schwach; im `deinit` ist es schon genullt. Dann gilt die Bindung als
+    /// unsere, wenn die Aktion noch unsere ist und kein anderes Ziel gesetzt wurde.
+    private func detachColorPanel(keepPending: Bool, deallocating: Bool = false) {
+        if keepPending, pendingCustomColor != nil { customColorThrottle?.invalidate(); customColorThrottle = nil; flushCustomColor() }
+        customColorThrottle?.invalidate()
+        customColorThrottle = nil
+        pendingCustomColor = nil
+        guard let loan = panelLoan else { return }
+        panelLoan = nil
+        guard NSColorPanel.sharedColorPanelExists else { return }
+        let panel = NSColorPanel.shared
+        if SettingsWindowController.panelAccessorsAvailable {
+            let target = SettingsWindowController.panelTarget(panel)
+            let ours = target === self || (deallocating && target == nil)
+            guard ours, SettingsWindowController.panelAction(panel) == #selector(colorPanelChanged(_:)) else { return }
+        }
+        panel.setTarget(loan.target)
+        panel.setAction(loan.action)
+        panel.showsAlpha = loan.showsAlpha
+        panel.isContinuous = loan.isContinuous
+        if !loan.wasVisible && panel.isVisible { panel.orderOut(nil) }
+    }
+
+    private func scheduleCustomPortrait(_ c: CustomBubbleColor, swatch: ColorSwatchView?) {
+        customPortraitTarget = (c, swatch)
+        if snapshotMode { renderCustomPortrait(); return }   // Fenstertest: sofort und synchron
+        guard customPortraitTimer == nil else { return }
+        customPortraitTimer = SettingsWindowController.commonTimer(0.12) { [weak self] _ in
+            self?.customPortraitTimer = nil
+            self?.renderCustomPortrait()
+        }
+    }
+
+    private func renderCustomPortrait() {
+        guard let t = customPortraitTarget else { return }
+        customPortraitTarget = nil
+        if let img = previewEngine?.portrait(colorId: CustomBubbleColor.colorId, customColor: t.color) { t.swatch?.portrait = img }
+    }
 
     // MARK: Aktionen (eine Schleuse für alles)
 
@@ -1262,12 +1428,35 @@ final class SettingsWindowController: NSObject, NSWindowDelegate, NSTextViewDele
 
         // Gel-Farbe: echte Metal-Porträts
         let engine = ensurePreviewEngine()
-        let swatches = SettingsWindowController.colorChoices.map { ColorSwatchView(colorId: $0.id, name: $0.name, portrait: engine?.portrait(colorId: $0.id)) }
-        for sw in swatches { sw.onClick = { [weak self] id in self?.send(.color(id)) } }
-        let swatchRow = NSStackView(views: swatches)
-        swatchRow.orientation = .horizontal
-        swatchRow.spacing = 2
-        swatchRow.distribution = .equalSpacing
+        // Porträt der eigenen Farbe erst, wenn deren Shader (im Hintergrund) übersetzt sind: bis dahin die Ersatz-Kugel.
+        // Fenster-PNG (nie in der App): auf die Shader warten, damit Bild und Porträt die echte Wunschfarbe zeigen.
+        if snapshotMode { engine?.renderer.waitForOwnColor() }
+        let ownReady = engine?.renderer.ownColorReady == true
+        let swatches = SettingsWindowController.colorChoices.map {
+            ColorSwatchView(colorId: $0.id, name: $0.name, portrait: $0.id == CustomBubbleColor.colorId && !ownReady ? nil
+                            : engine?.portrait(colorId: $0.id, customColor: s0.customColor))
+        }
+        for sw in swatches { sw.onClick = { [weak self] id in self?.pickColor(id) } }
+        let customSwatch = swatches.first { $0.isCustom }
+        customSwatch?.customColor = s0.customColor
+        // Farbwähler live: Figur am Rand und Menüleiste über die App, hier Vorschau sofort und Porträt gedrosselt.
+        let applyCustom: (CustomBubbleColor) -> Void = { [weak self] c in
+            guard let self else { return }
+            preview?.customColor = c
+            preview?.colorId = CustomBubbleColor.colorId
+            for sw in swatches { sw.isSelected = sw.isCustom }
+            customSwatch?.customColor = c
+            self.scheduleCustomPortrait(c, swatch: customSwatch)
+        }
+        customColorLiveUpdate = applyCustom
+        if !ownReady, let e = engine {
+            e.renderer.prepareOwnColor { [weak self] in
+                guard let self else { return }
+                self.scheduleCustomPortrait(self.snapshot.customColor, swatch: customSwatch)
+            }
+        }
+        let swatchRow = SwatchGridView(swatches)
+        swatchGridForTest = swatchRow
         b.heading(L10n.t("Gel-Farbe"))
         b.add(SettingsCard(rows: [PaddedView(swatchRow, insetX: 10, insetY: 10)]), after: 14)
 
@@ -1285,6 +1474,11 @@ final class SettingsWindowController: NSObject, NSWindowDelegate, NSTextViewDele
         return { [weak self] s in
             guard let self = self else { return }
             for sw in swatches { sw.isSelected = sw.colorId == s.colorId }
+            if let cs = customSwatch, cs.customColor != s.customColor {
+                cs.customColor = s.customColor
+                self.scheduleCustomPortrait(s.customColor, swatch: cs)
+            }
+            preview?.customColor = s.customColor
             sizes.selectedSegment = FigureSize.allCases.firstIndex(of: s.figureSize)!
             stage.figureSize = s.figureSize
             stage.selected = s.position
@@ -1295,7 +1489,7 @@ final class SettingsWindowController: NSObject, NSWindowDelegate, NSTextViewDele
             posLabel.stringValue = s.position.label
             // Fenstertest: echter, synchron gerenderter Metal-Frame statt der (offscreen leeren) MTKView
             if self.snapshotMode, let p = preview {
-                let key = "\(s.position.rawValue)-\(s.colorId)-\(s.lightMode.rawValue)-\(s.jellyGlass)-\(s.jellyStrength)-\(s.figureSize.rawValue)-\(s.bezelShadow.strength)-\(s.bezelShadow.softness)-\(s.bezelShadow.depth)"
+                let key = "\(s.position.rawValue)-\(s.colorId)-\(s.customColor.hex)-\(s.lightMode.rawValue)-\(s.jellyGlass)-\(s.jellyStrength)-\(s.figureSize.rawValue)-\(s.bezelShadow.strength)-\(s.bezelShadow.softness)-\(s.bezelShadow.depth)"
                 if self.snapshotKey != key || stage.snapshotImage == nil {
                     self.snapshotKey = key
                     stage.snapshotImage = p.snapshotFrame(scale: stage.scale * 2, backdrop: s.jellyGlass ? stage.backdropImage(for: s.position, scale: 2) : nil)

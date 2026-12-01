@@ -294,6 +294,9 @@ final class PaddedView: NSView {
 /// lokalisiertem Farbnamen darunter. Ohne Metal (Headless-Prüfung): plastische Gel-Kugel als Ersatz.
 final class ColorSwatchView: NSView {
     let colorId: Int
+    /// Farb-ID 6: Wunschfarbe (Ersatz-Kugel ohne Metal) und Farbrad-Abzeichen „frei wählbar“.
+    var customColor = CustomBubbleColor.standard { didSet { if customColor != oldValue { needsDisplay = true } } }
+    var isCustom: Bool { colorId == CustomBubbleColor.colorId }
     var isSelected = false { didSet { needsDisplay = true; setAccessibilityValue(isSelected) } }
     var isEnabled = true
     var onClick: ((Int) -> Void)?
@@ -301,7 +304,8 @@ final class ColorSwatchView: NSView {
     /// Metal-Porträt (2x, transparenter Grund) oder nil.
     var portrait: CGImage? { didSet { needsDisplay = true } }
     static let diameter: CGFloat = 54
-    static let size = NSSize(width: 76, height: 88)
+    /// 7 Felder (6 feste Farben + eigene Farbe) passen so in DE und EN in eine Reihe der Karte.
+    static let size = NSSize(width: 66, height: 88)
 
     init(colorId: Int, name: String, portrait: CGImage? = nil) {
         self.colorId = colorId
@@ -313,6 +317,10 @@ final class ColorSwatchView: NSView {
         heightAnchor.constraint(equalToConstant: ColorSwatchView.size.height).isActive = true
         setAccessibilityRole(.radioButton)
         setAccessibilityLabel(name)
+        if isCustom {
+            toolTip = L10n.t("Eigene Farbe frei wählen (öffnet den Farbwähler)")
+            setAccessibilityHelp(toolTip)
+        }
     }
     required init?(coder: NSCoder) { fatalError() }
 
@@ -352,8 +360,9 @@ final class ColorSwatchView: NSView {
         } else {
             drawFallbackSphere(in: circle.insetBy(dx: 8, dy: 8))
         }
+        if isCustom { drawPickerBadge() }
         let attrs: [NSAttributedString.Key: Any] = [
-            .font: NSFont.systemFont(ofSize: 11, weight: isSelected ? .semibold : .regular),
+            .font: labelFont,
             .foregroundColor: isSelected ? NSColor.labelColor : NSColor.secondaryLabelColor
         ]
         let s = NSAttributedString(string: name, attributes: attrs)
@@ -361,9 +370,59 @@ final class ColorSwatchView: NSView {
         s.draw(at: NSPoint(x: (bounds.width - sz.width) / 2, y: circle.maxY + 8))
     }
 
+    /// Beschriftung 11 pt; ein langer Name („Eigene Farbe“, „Slime Green“) wird so weit verkleinert (höchstens bis 9 pt), dass er
+    /// auch halbfett ins Feld passt und nie in das Nachbarfeld reicht.
+    var labelFont: NSFont {
+        let weight: NSFont.Weight = isSelected ? .semibold : .regular
+        let full = NSAttributedString(string: name, attributes: [.font: NSFont.systemFont(ofSize: 11, weight: .semibold)]).size().width
+        let size = full <= bounds.width - 2 ? 11 : max(9, (11 * (bounds.width - 2) / full * 10).rounded(.down) / 10)
+        return NSFont.systemFont(ofSize: size, weight: weight)
+    }
+
+    /// Farbrad unten rechts am Kreis (ohne den 1,5-pt-Hof).
+    var pickerBadgeRect: NSRect {
+        let d: CGFloat = 19, circle = circleRect
+        return NSRect(x: circle.maxX - d + 3, y: circle.maxY - d + 3, width: d, height: d)
+    }
+    /// Gezeichneter Bereich von Auswahlring (inkl. halber Strichstärke) und Farbrad-Abzeichen (inkl. Hof): liegt immer im Feld.
+    var decorationBounds: NSRect {
+        let ring = circleRect.insetBy(dx: -4 - 1.25, dy: -4 - 1.25)
+        return isCustom ? ring.union(pickerBadgeRect.insetBy(dx: -1.5, dy: -1.5)) : ring
+    }
+
+    /// Farbrad unten rechts am Kreis: zeigt, dass sich diese Farbe frei einstellen lässt (Klick öffnet den Farbwähler).
+    private func drawPickerBadge() {
+        let r = pickerBadgeRect
+        let center = NSPoint(x: r.midX, y: r.midY)
+        NSColor.windowBackgroundColor.setFill()
+        NSBezierPath(ovalIn: r.insetBy(dx: -1.5, dy: -1.5)).fill()
+        let wheel = r.insetBy(dx: 1, dy: 1), steps = 24
+        for k in 0..<steps {
+            let a0 = CGFloat(k) / CGFloat(steps) * 360, a1 = CGFloat(k + 1) / CGFloat(steps) * 360 + 0.6
+            let wedge = NSBezierPath()
+            wedge.move(to: center)
+            wedge.appendArc(withCenter: center, radius: wheel.width / 2, startAngle: -a0 - 90, endAngle: -a1 - 90, clockwise: true)
+            wedge.close()
+            NSColor(hue: CGFloat(k) / CGFloat(steps), saturation: 0.85, brightness: 1, alpha: 1).setFill()
+            wedge.fill()
+        }
+        // Mitte: aktuelle Wunschfarbe als kleiner Punkt.
+        let p = customColor.iconPalette.mid
+        let dot = NSBezierPath(ovalIn: NSRect(x: center.x - 3.6, y: center.y - 3.6, width: 7.2, height: 7.2))
+        NSColor(srgbRed: p.0, green: p.1, blue: p.2, alpha: 1).setFill()
+        dot.fill()
+        NSColor.white.withAlphaComponent(0.9).setStroke()
+        dot.lineWidth = 1.2
+        dot.stroke()
+        NSColor.separatorColor.setStroke()
+        let rim = NSBezierPath(ovalIn: wheel)
+        rim.lineWidth = 0.75
+        rim.stroke()
+    }
+
     /// Ersatz ohne Metal: plastisch-glänzende Gel-Kugel.
     private func drawFallbackSphere(in circle: NSRect) {
-        let pal = StatusIcon.palette(colorId: colorId)
+        let pal = StatusIcon.palette(colorId: colorId, customColor: customColor)
         let d = circle.width
         let body = NSBezierPath(ovalIn: circle)
         NSGradient(colors: [pal.light, pal.mid, pal.shadow], atLocations: [0, 0.45, 1], colorSpace: .sRGB)?
@@ -371,6 +430,62 @@ final class ColorSwatchView: NSView {
         let gloss = NSRect(x: circle.minX + d * 0.2, y: circle.minY + d * 0.12, width: d * 0.42, height: d * 0.26)
         NSGradient(starting: NSColor.white.withAlphaComponent(0.85), ending: NSColor.white.withAlphaComponent(0.0))?
             .draw(in: NSBezierPath(ovalIn: gloss), angle: -90)
+    }
+}
+
+/// Reihe der Farbfelder: eine Zeile, solange alle Felder mit Mindestabstand passen (Standardbreite 760 pt), sonst gleichmäßig
+/// auf zwei Zeilen (4 + 3) im selben Spaltenraster. Keine Eigenbreite: die Karte bestimmt die Breite, nie umgekehrt (bei der
+/// Mindestbreite 700 pt wird so nichts abgeschnitten).
+final class SwatchGridView: NSView {
+    let swatches: [ColorSwatchView]
+    static let minGap: CGFloat = 2, rowGap: CGFloat = 6
+    private(set) var rows = 1
+
+    init(_ swatches: [ColorSwatchView]) {
+        self.swatches = swatches
+        super.init(frame: .zero)
+        translatesAutoresizingMaskIntoConstraints = false
+        for sw in swatches {
+            sw.translatesAutoresizingMaskIntoConstraints = true   // Lage per Rahmen; Breite/Höhe bleiben die festen Werte
+            addSubview(sw)
+        }
+    }
+    required init?(coder: NSCoder) { fatalError() }
+
+    override var isFlipped: Bool { true }
+
+    /// Spalten je Zeile für eine Breite (1 Zeile, wenn alles passt; sonst ausgeglichen, z. B. 4 + 3).
+    static func columns(count: Int, width: CGFloat) -> Int {
+        let w = ColorSwatchView.size.width
+        let fit = max(1, Int((width + minGap) / (w + minGap)))
+        if fit >= count { return count }
+        let rows = Int(ceil(Double(count) / Double(fit)))
+        return Int(ceil(Double(count) / Double(rows)))
+    }
+
+    override var intrinsicContentSize: NSSize {
+        let h = ColorSwatchView.size.height
+        return NSSize(width: NSView.noIntrinsicMetric, height: CGFloat(rows) * h + CGFloat(rows - 1) * SwatchGridView.rowGap)
+    }
+
+    override func layout() {
+        super.layout()
+        guard !swatches.isEmpty, bounds.width > 0 else { return }
+        let size = ColorSwatchView.size
+        let cols = SwatchGridView.columns(count: swatches.count, width: bounds.width)
+        let newRows = Int(ceil(Double(swatches.count) / Double(cols)))
+        // Spaltenraster über die ganze Breite (wie gleichmäßige Abstände), letzte kürzere Zeile mittig im Raster.
+        let pitch = cols > 1 ? (bounds.width - size.width) / CGFloat(cols - 1) : 0
+        for (i, sw) in swatches.enumerated() {
+            let r = i / cols, c = i % cols
+            let inRow = min(cols, swatches.count - r * cols)
+            let x = cols > 1 ? CGFloat(c) * pitch + CGFloat(cols - inRow) * pitch / 2 : (bounds.width - size.width) / 2
+            sw.frame = NSRect(x: x.rounded(), y: CGFloat(r) * (size.height + SwatchGridView.rowGap), width: size.width, height: size.height)
+        }
+        if newRows != rows {
+            rows = newRows
+            invalidateIntrinsicContentSize()
+        }
     }
 }
 
@@ -448,4 +563,16 @@ final class SymbolTile: NSView {
         let sz = img.size
         tinted.draw(in: NSRect(x: (bounds.width - sz.width) / 2, y: (bounds.height - sz.height) / 2, width: sz.width, height: sz.height))
     }
+}
+
+// MARK: Eigene Farbe <-> NSColor (Farbwähler)
+
+extension CustomBubbleColor {
+    /// Beliebige Farbe aus dem Farbwähler (P3, Grau, Katalog …) in sRGB; Werte außerhalb des sRGB-Raums werden geklemmt.
+    init?(color: NSColor) {
+        guard let c = color.usingColorSpace(.sRGB) else { return nil }
+        self.init(red: Double(c.redComponent), green: Double(c.greenComponent), blue: Double(c.blueComponent))
+    }
+
+    var nsColor: NSColor { NSColor(srgbRed: red, green: green, blue: blue, alpha: 1) }
 }

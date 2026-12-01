@@ -356,7 +356,12 @@ func seg(_ text: String, _ s: Double, _ e: Double, words: [(String, Double, Doub
     if let w = words { d["words"] = w.map { ["word": $0.0, "start": $0.1, "end": $0.2] } }
     return d
 }
-// Wie whisper-server mit --vad: Segmentzeiten echt, Token-Zeiten verdichtet (hier um 1,3 s verschoben).
+// Wie whisper-server mit --vad: Segmentzeiten in der Aufnahme, Token-Zeiten im verdichteten Audio.
+let testTimeline: ShoutText.Timeline = .silero([
+    .init(original: 0.5...2.0, processed: 0.0...1.5),
+    .init(original: 3.0...5.0, processed: 1.7...3.7),
+    .init(original: 6.0...7.5, processed: 4.2...5.7),
+])
 let segs: [[String: Any]] = [
     seg(" Ich bin ganz ruhig.", 0.5, 2.0, words: [(" Ich", 0.0, 0.3), (" bin", 0.3, 0.6), (" ganz", 0.6, 0.9), (" ruh", 0.9, 1.1), ("ig", 1.1, 1.3), (".", 1.3, 1.4)]),
     seg(" Jetzt reicht es, du Straße!", 3.0, 5.0, words: [(" Jetzt", 1.7, 2.0), (" reicht", 2.0, 2.4), (" es", 2.4, 2.6), (",", 2.6, 2.7), (" du", 2.7, 2.9), (" Stra", 2.9, 3.2), ("ße", 3.2, 3.4), ("!", 3.4, 3.6)]),
@@ -365,18 +370,18 @@ let segs: [[String: Any]] = [
 let plain = segs.map { ($0["text"] as! String) + "\n" }.joined()
 let resp: [String: Any] = ["text": plain, "segments": segs]
 let plainJoined = ShoutText.plainText(plain)
-check("ohne Schrei-Fenster: Text unverändert", ShoutText.compose(json: resp, shout: [])?.text == plainJoined)
-let mixed = ShoutText.compose(json: resp, shout: [3.1...5.0])
+check("ohne Schrei-Fenster: Text unverändert", ShoutText.compose(json: resp, shout: [], timeline: testTimeline)?.text == plainJoined)
+let mixed = ShoutText.compose(json: resp, shout: [3.1...5.0], timeline: testTimeline)
 check("gemischt: nur der gebrüllte Abschnitt GROSS (ß -> SS), über Wortzeiten",
       mixed?.text == "Ich bin ganz ruhig. JETZT REICHT ES, DU STRASSE! Und wieder leise." && mixed?.mode == "woerter", mixed?.text ?? "nil")
-let all = ShoutText.compose(json: resp, shout: [0.4...7.6])
+let all = ShoutText.compose(json: resp, shout: [0.4...7.6], timeline: testTimeline)
 check("komplett gebrüllt: alles GROSS", all?.text == plainJoined.uppercased(with: de), all?.text ?? "nil")
 // Schrei setzt mitten im Satz ein: nur die Wörter ab dem Einsatz.
-let inner = ShoutText.compose(json: resp, shout: [4.15...5.0])
+let inner = ShoutText.compose(json: resp, shout: [4.15...5.0], timeline: testTimeline)
 check("Einsatz mitten im Segment: nur die Wörter ab dem Einsatz GROSS", inner?.text == "Ich bin ganz ruhig. Jetzt reicht es, DU STRASSE! Und wieder leise.", inner?.text ?? "nil")
 // Token passen nicht zum Segment-Text -> Segment-Ebene.
 var bad = segs; bad[1] = seg(" Jetzt reicht es, du Straße!", 3.0, 5.0, words: [(" Jetzt", 1.7, 2.0), (" reich", 2.0, 2.4)])
-let segLevel = ShoutText.compose(json: ["text": plain, "segments": bad], shout: [3.1...5.0])
+let segLevel = ShoutText.compose(json: ["text": plain, "segments": bad], shout: [3.1...5.0], timeline: testTimeline)
 check("Token unvollständig: Rückfall auf Segment-Ebene", segLevel?.text == "Ich bin ganz ruhig. JETZT REICHT ES, DU STRASSE! Und wieder leise." && segLevel?.mode == "gemischt", segLevel?.text ?? "nil")
 var noWords = segs.map { s -> [String: Any] in var d = s; d.removeValue(forKey: "words"); return d }
 check("ohne words: Segment-Ebene", ShoutText.compose(json: ["text": plain, "segments": noWords], shout: [3.1...5.0])?.mode == "segmente")
@@ -393,19 +398,38 @@ let calm: [String: Any] = ["text": " ruhig\n", "segments": [seg(" ruhig", 0.0, 2
 check("überlappende Fenster zählen nicht doppelt (38,5 % < 50 % -> bleibt klein)",
       ShoutText.compose(json: calm, shout: twoWin)?.text == "ruhig" && abs(ShoutText.overlapFraction(0, 2, merged) - 0.385) < 1e-9,
       String(format: "Überdeckung %.3f, Text %@", ShoutText.overlapFraction(0, 2, merged), ShoutText.compose(json: calm, shout: twoWin)?.text ?? "nil"))
-// Grenzfall: nur das mittlere Wort hat unplausible Zeiten (nach Verschiebung 19–20 s im Segment 10–12 s) -> Segment-Ebene.
+// Grenzfall: ein Wort hat ein unplausibles Ende außerhalb des Segments; die Originalzeiten werden geprüft.
 let midBad: [String: Any] = ["text": " eins zwei drei\n", "segments": [seg(" eins zwei drei", 10.0, 12.0,
-    words: [(" eins", 2.0, 2.5), (" zwei", 11.0, 12.0), (" drei", 3.0, 3.4)])]]
+    words: [(" eins", 10.0, 10.5), (" zwei", 10.5, 20.0), (" drei", 11.0, 11.4)])]]
 let midBadOut = ShoutText.compose(json: midBad, shout: [19.2...20.4])
 check("fehlerhafter mittlerer Wortzeitstempel: ganzes Segment entscheidet (nichts GROSS)",
       midBadOut?.text == "eins zwei drei" && midBadOut?.mode == "segmente", "\(midBadOut?.text ?? "nil") (\(midBadOut?.mode ?? "-"))")
 let backwards: [String: Any] = ["text": " eins zwei drei\n", "segments": [seg(" eins zwei drei", 10.0, 12.0,
-    words: [(" eins", 2.0, 2.5), (" zwei", 2.6, 3.0), (" drei", 2.2, 2.4)])]]
+    words: [(" eins", 10.0, 10.5), (" zwei", 10.6, 11.0), (" drei", 10.2, 10.4)])]]
 check("rückläufige Token-Reihenfolge: Segment-Ebene", ShoutText.compose(json: backwards, shout: [10.6...11.0])?.mode == "segmente")
 let endBeforeStart: [String: Any] = ["text": " eins zwei drei\n", "segments": [seg(" eins zwei drei", 10.0, 12.0,
-    words: [(" eins", 2.0, 2.5), (" zwei", 2.9, 2.6), (" drei", 3.0, 3.4)])]]
+    words: [(" eins", 10.0, 10.5), (" zwei", 10.9, 10.6), (" drei", 11.0, 11.4)])]]
 check("Token-Ende vor Anfang: Segment-Ebene", ShoutText.compose(json: endBeforeStart, shout: [10.6...11.0])?.mode == "segmente")
 check("unendliche Fenstergrenze: kein Absturz, Fenster verworfen", ShoutText.compose(json: resp, shout: [1...Double.infinity])?.text == plainJoined)
+
+let twoBlocks: ShoutText.Timeline = .silero([
+    .init(original: 0.31...1.31, processed: 0.0...1.0),
+    .init(original: 3.5...4.5, processed: 1.25...2.25),
+])
+let spanning: [String: Any] = ["text": " Laut leise\n", "segments": [
+    seg(" Laut leise", 0.31, 4.2, words: [(" Laut", 0.19, 0.43), (" leise", 1.44, 1.60)])
+]]
+let spanningOut = ShoutText.compose(json: spanning, shout: [0.5...1.8], timeline: twoBlocks)
+check("Ein Whisper-Segment über zwei Silero-Blöcke: erste Stimme GROSS, ruhiges Wort nach der entfernten Pause bleibt normal",
+      spanningOut?.text == "LAUT leise" && spanningOut?.mode == "woerter", spanningOut?.text ?? "nil")
+let withoutVAD: [String: Any] = ["text": " Leise laut\n", "segments": [
+    seg(" Leise laut", 3.0, 5.0, words: [(" Leise", 3.19, 3.36), (" laut", 3.65, 3.89)])
+]]
+let withoutVADOut = ShoutText.compose(json: withoutVAD, shout: [3.90...4.1])
+check("Ohne VAD bleibt der Abstand zwischen Segmentstart und erstem Token auf der Originalzeit erhalten",
+      withoutVADOut?.text == "Leise LAUT" && withoutVADOut?.mode == "woerter", withoutVADOut?.text ?? "nil")
+let missingMap = ShoutText.compose(json: spanning, shout: [0.5...1.8], timeline: .unavailable)
+check("Fehlende VAD-Zuordnung fällt auf Segmentzeiten zurück", missingMap?.text == "Laut leise" && missingMap?.mode == "segmente")
 
 print("== 2b. Wortgrenzen an Segmentgrenzen (whisper-server bricht verbose_json-Segmente an Token-Grenzen um)")
 // Gemessen am 27.11.2026 (whisper-server v1.9.5, ohne split_on_word): " …Autistin anger" + "annt kam.", " …zur H" + "altestelle".
@@ -540,6 +564,17 @@ func run(_ f: String, _ shout: [ClosedRange<Double>]) -> String? {
 }
 func words(_ s: String) -> [String] { s.split(whereSeparator: { !$0.isLetter }).map(String.init).filter { $0.count >= 2 } }
 func isUpper(_ w: String) -> Bool { w == w.uppercased(with: de) }
+func middleSentenceShouted(_ composed: String, _ plain: String) -> (Bool, String) {
+    let gw = words(composed), pw = words(plain)
+    let sentences = plain.split(whereSeparator: { ".!?".contains($0) }).map { words(String($0)) }.filter { !$0.isEmpty }
+    let n1 = sentences.first?.count ?? 0, n2 = sentences.count > 1 ? sentences[1].count : 0
+    let ok = gw.count == pw.count && sentences.count >= 3
+        && gw[..<n1].allSatisfy { !isUpper($0) }
+        && gw[n1..<(n1 + n2)].allSatisfy(isUpper)
+        && gw[(n1 + n2)...].allSatisfy { !isUpper($0) }
+        && composed.uppercased(with: de) == plain.uppercased(with: de)
+    return (ok, "Sätze \(sentences.count), Wörter Satz 1/2: \(n1)/\(n2)")
+}
 let ruhigPlain = run("ruhig", [])
 let ruhig = run("ruhig", iv["ruhig"] ?? [])
 let gemischtPlain = run("gemischt", [])
@@ -549,45 +584,43 @@ print("   ruhig:    \(ruhig ?? "nil")\n   gemischt: \(gemischt ?? "nil")\n   lau
 check("(a) komplett normal gesprochen: unverändert", ruhig != nil && ruhig == ruhigPlain && !words(ruhig!).contains { isUpper($0) })
 check("(b) komplett gebrüllt: komplett GROSS", laut.map { !words($0).isEmpty && words($0).allSatisfy(isUpper) } == true)
 if let g = gemischt, let p = gemischtPlain {
-    let gw = words(g), pw = words(p)
-    // Satzgrenzen am Punkt/Ausrufezeichen der unveränderten Fassung: Satz 2 = zweiter Satz.
-    let sentences = p.split(whereSeparator: { ".!?".contains($0) }).map { words(String($0)) }.filter { !$0.isEmpty }
-    let n1 = sentences.first?.count ?? 0, n2 = sentences.count > 1 ? sentences[1].count : 0
-    let ok = gw.count == pw.count && sentences.count >= 3
-        && gw[0..<n1].allSatisfy { !isUpper($0) }
-        && gw[n1..<(n1 + n2)].allSatisfy(isUpper)
-        && gw[(n1 + n2)...].allSatisfy { !isUpper($0) }
-        && g.uppercased(with: de) == p.uppercased(with: de)
-    check("(c) gemischt: nur der gebrüllte Satz GROSS, Text sonst identisch", ok, "Sätze \(sentences.count), Wörter Satz 1/2: \(n1)/\(n2)")
+    let (ok, detail) = middleSentenceShouted(g, p)
+    check("(c) gemischt: nur der gebrüllte Satz GROSS, Text sonst identisch", ok, detail)
 } else { check("(c) gemischt: Transkription", false) }
 check("(d) Schalter aus (keine Schrei-Fenster): Text wie bisher", gemischtPlain != nil && !words(gemischtPlain!).filter { $0.count > 3 }.contains { isUpper($0) })
 
-// (e) Wortgrenzen am echten whisper-server: langer Satz, den die Engine bei verbose_json nach ~60 Zeichen umbricht
-let wg = work.appendingPathComponent("wortgrenzen.wav")
-if FileManager.default.fileExists(atPath: wg.path) {
-    // Rohantwort OHNE split_on_word (so wie vor der Korrektur angefordert) direkt von derselben Engine
-    func rawVerbose(splitOnWord: Bool) -> [String: Any]? {
-        let boundary = "B-\(UUID().uuidString)"
-        var body = Data()
-        var fields = [("temperature", "0.0"), ("response_format", "verbose_json"), ("language", "auto")]   // wie run(): Automatisch bei 15 s
-        if splitOnWord { fields.append(("split_on_word", "true")) }
-        for (n, v) in fields { body.append("--\(boundary)\r\nContent-Disposition: form-data; name=\"\(n)\"\r\n\r\n\(v)\r\n".data(using: .utf8)!) }
-        body.append("--\(boundary)\r\nContent-Disposition: form-data; name=\"file\"; filename=\"a.wav\"\r\nContent-Type: audio/wav\r\n\r\n".data(using: .utf8)!)
-        body.append((try? Data(contentsOf: wg)) ?? Data())
-        body.append("\r\n--\(boundary)--\r\n".data(using: .utf8)!)
-        var req = URLRequest(url: URL(string: "http://127.0.0.1:\(port)/inference")!)
-        req.httpMethod = "POST"; req.httpBody = body; req.timeoutInterval = 300
-        req.setValue("multipart/form-data; boundary=\(boundary)", forHTTPHeaderField: "Content-Type")
-        var out: [String: Any]?, done = false
-        URLSession.shared.dataTask(with: req) { d, _, _ in
-            out = d.flatMap { try? JSONSerialization.jsonObject(with: $0) as? [String: Any] }; done = true
-        }.resume()
-        let end = Date().addingTimeInterval(300)
-        while !done && Date() < end { RunLoop.main.run(until: Date().addingTimeInterval(0.05)) }
-        return out
+func rawVerbose(_ audio: Data, splitOnWord: Bool) -> [String: Any]? {
+    let boundary = "B-\(UUID().uuidString)"
+    var body = Data()
+    var fields = WhisperService.inferenceFields(language: .auto, wantsShout: true, prompt: nil)
+    if !splitOnWord { fields.removeAll { $0.name == "split_on_word" } }
+    for (n, v) in fields { body.append("--\(boundary)\r\nContent-Disposition: form-data; name=\"\(n)\"\r\n\r\n\(v)\r\n".data(using: .utf8)!) }
+    body.append("--\(boundary)\r\nContent-Disposition: form-data; name=\"file\"; filename=\"a.wav\"\r\nContent-Type: audio/wav\r\n\r\n".data(using: .utf8)!)
+    body.append(audio)
+    body.append("\r\n--\(boundary)--\r\n".data(using: .utf8)!)
+    var req = URLRequest(url: URL(string: "http://127.0.0.1:\(port)/inference")!)
+    req.httpMethod = "POST"; req.httpBody = body; req.timeoutInterval = 300
+    req.setValue("multipart/form-data; boundary=\(boundary)", forHTTPHeaderField: "Content-Type")
+    var out: [String: Any]?, done = false
+    let task = URLSession.shared.dataTask(with: req) { data, response, _ in
+        let reply = (response as? HTTPURLResponse)?.statusCode == 200 ? data : nil
+        DispatchQueue.main.async {
+            out = reply.flatMap { try? JSONSerialization.jsonObject(with: $0) as? [String: Any] }
+            done = true
+        }
     }
+    task.resume()
+    let end = Date().addingTimeInterval(300)
+    while !done && Date() < end { RunLoop.main.run(until: Date().addingTimeInterval(0.05)) }
+    if !done { task.cancel() }
+    return out
+}
+
+// (e) Wortgrenzen am echten whisper-server: langer Satz, den die Engine bei verbose_json nach ~60 Zeichen umbricht.
+let wg = work.appendingPathComponent("wortgrenzen.wav")
+if let audio = try? Data(contentsOf: wg) {
     func segTexts(_ j: [String: Any]?) -> [String] { ((j?["segments"] as? [[String: Any]]) ?? []).compactMap { $0["text"] as? String } }
-    let rawOld = rawVerbose(splitOnWord: false), rawNew = rawVerbose(splitOnWord: true)
+    let rawOld = rawVerbose(audio, splitOnWord: false), rawNew = rawVerbose(audio, splitOnWord: true)
     let oldSegs = segTexts(rawOld), newSegs = segTexts(rawNew)
     let cutMidWord = oldSegs.dropFirst().contains { !$0.isEmpty && !($0.first!.isWhitespace) }
     print("   ohne split_on_word: \(oldSegs.map { "„\($0)“" }.joined(separator: " | "))")
@@ -610,17 +643,21 @@ if FileManager.default.fileExists(atPath: wg.path) {
 // „nochmal“/„noch mal“ im gebrüllten Teil).
 let e2eFiles: [(String, String)] = [("tts-anna-pause", "jetzt"), ("tts-anna-nahtlos", "jetzt"), ("tts-eddy-pause", "na"), ("tts-eddy-nahtlos", "na")]
     + kurzWords.flatMap { w, _ in [("kurz-\(w)-0", w), ("kurz-\(w)-20", w)] }
+func transition(_ plain: String, _ composed: String, firstCalm: String) -> (Bool, Int?) {
+    let pw = words(plain), gw = words(composed)
+    guard let idx = pw.indices.first(where: { $0 >= 3 && pw[$0].lowercased(with: de) == firstCalm }),
+          gw.count == pw.count, composed.uppercased(with: de) == plain.uppercased(with: de) else { return (false, nil) }
+    return (gw[..<idx].allSatisfy(isUpper) && gw[idx...].allSatisfy { !isUpper($0) }, idx)
+}
 for (name, firstCalm) in e2eFiles {
-    guard let samples = AudioCapture.readWAV16(work.appendingPathComponent("\(name).wav")) else { check("(f) \(name).wav vorhanden", false); continue }
+    let url = work.appendingPathComponent("\(name).wav")
+    guard let samples = AudioCapture.readWAV16(url) else { check("(f) \(name).wav vorhanden", false); continue }
     let shoutIv = AudioCapture.shoutIntervals(samples16k: samples)
     let p = run(name, []), g = run(name, shoutIv)
     guard let p = p, let g = g else { check("(f) \(name): Transkription", false); continue }
-    let gw = words(g), pw = words(p)
     // Anna-Folgesatz beginnt mit „Danach“ (s3), sonst mit dem genannten Wort; gesucht wird das erste Vorkommen nach Wort 3.
     let target = name.hasPrefix("tts-anna") ? "danach" : firstCalm
-    let idx = pw.indices.first { $0 >= 3 && pw[$0].lowercased(with: de) == target }
-    let ok = idx != nil && gw.count == pw.count && g.uppercased(with: de) == p.uppercased(with: de)
-        && gw[0..<idx!].allSatisfy(isUpper) && gw[idx!...].allSatisfy { !isUpper($0) }
+    let (ok, idx) = transition(p, g, firstCalm: target)
     print("   \(name): ohne „\(p)“\n   \(String(repeating: " ", count: name.count)): mit  „\(g)“")
     check("(f) \(name): gebrüllter Satz komplett GROSS, ruhiger Satz ab „\(target)“ normal", ok,
           "erstes ruhiges Wort an Position \(idx.map(String.init) ?? "–"); Fenster \(fmt(shoutIv)), erweitert \(fmt(ShoutText.padded(shoutIv)))")
@@ -628,4 +665,46 @@ for (name, firstCalm) in e2eFiles {
 svc.shutdown()
 RunLoop.main.run(until: Date().addingTimeInterval(1.0))
 check("eigene Engine beendet, Port frei", !WhisperService.isLoopbackPortInUse(port))
+
+func checkWithoutVAD() {
+    // Ein frischer Prozess braucht eigene Zustände: v1.9.5 behält bei einem VAD-Wechsel per Request die alte Segment-Map.
+    guard !WhisperService.isLoopbackPortInUse(port) else { check("(g) freier Testport", false); return }
+    let args = WhisperService.serverArguments(model: a[3], threads: WhisperService.threadCount, port: port, vadModel: a[4], language: .auto)
+    let engine = Process()
+    engine.executableURL = URL(fileURLWithPath: a[2])
+    engine.arguments = Array(args.prefix(while: { $0 != "--vad" }))
+    engine.standardOutput = FileHandle.nullDevice
+    engine.standardError = FileHandle.nullDevice
+    do { try engine.run() } catch { check("(g) Test-Engine ohne VAD gestartet", false, String(describing: error)); return }
+    defer {
+        if engine.isRunning { engine.terminate(); engine.waitUntilExit() }
+        check("(g) Test-Engine ohne VAD beendet, Port frei", !WhisperService.isLoopbackPortInUse(port))
+    }
+    let deadline = Date().addingTimeInterval(120)
+    while engine.isRunning && !WhisperService.isLoopbackPortInUse(port) && Date() < deadline {
+        RunLoop.main.run(until: Date().addingTimeInterval(0.05))
+    }
+    guard engine.isRunning, WhisperService.isLoopbackPortInUse(port) else { check("(g) Test-Engine ohne VAD bereit", false); return }
+    func runWithoutVAD(_ name: String) -> (plain: String, composed: ShoutText.Composed)? {
+        let url = work.appendingPathComponent("\(name).wav")
+        guard let samples = AudioCapture.readWAV16(url), let audio = try? Data(contentsOf: url),
+              let raw = rawVerbose(audio, splitOnWord: true), let plain = raw["text"] as? String,
+              let composed = ShoutText.compose(json: raw, shout: AudioCapture.shoutIntervals(samples16k: samples), wav: audio) else {
+            return nil
+        }
+        return (ShoutText.plainText(plain), composed)
+    }
+    let mixed = runWithoutVAD("gemischt")
+    check("(g) gemischt ohne VAD: beide Übergänge korrekt, nur der mittlere Satz GROSS",
+          mixed.map { $0.composed.mode == "woerter" && middleSentenceShouted($0.composed.text, $0.plain).0 } == true,
+          mixed?.composed.text ?? "nil")
+    for (name, firstCalm) in e2eFiles {
+        let target = name.hasPrefix("tts-anna") ? "danach" : firstCalm
+        let out = runWithoutVAD(name)
+        check("(g) \(name) ohne VAD: gebrüllt komplett GROSS, erstes ruhiges Wort bleibt normal",
+              out.map { $0.composed.mode == "woerter" && transition($0.plain, $0.composed.text, firstCalm: target).0 } == true,
+              out?.composed.text ?? "nil")
+    }
+}
+checkWithoutVAD()
 finish()

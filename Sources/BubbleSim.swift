@@ -12,6 +12,142 @@ import Foundation
 /// Math.sign
 @inline(__always) private func signD(_ x: Double) -> Double { x > 0 ? 1 : (x < 0 ? -1 : 0) }
 
+/// Eigene Wunschfarbe der Figur (Farb-ID 6) neben den 6 festen Farben (0...5). Gespeichert in der eigenen Defaults-Domain
+/// als sRGB-Hex (`customColorHex`, z. B. "#8B5CF6"). Werte sind immer endlich, auf [0, 1] geklemmt und auf 8-Bit-Stufen
+/// gerundet (gespeicherter und angezeigter Wert sind dadurch identisch).
+struct CustomBubbleColor: Equatable {
+    /// Farb-ID „Eigene Farbe“.
+    static let colorId = 6
+    /// Standard-Farb-ID (Lava), auch für ungültige gespeicherte Werte.
+    static let defaultColorId = 3
+    static let defaultsKey = "customColorHex"
+    /// Vorschlag, solange nichts gespeichert ist: sattes Violett (keine der 6 festen Farben).
+    static let standard = CustomBubbleColor(red: 0x8B / 255.0, green: 0x5C / 255.0, blue: 0xF6 / 255.0)
+
+    let red: Double, green: Double, blue: Double
+
+    init(red: Double, green: Double, blue: Double) {
+        func q(_ v: Double) -> Double {
+            let c = v.isFinite ? min(1, max(0, v)) : (v == .infinity ? 1 : 0)   // NaN und -∞ -> 0, +∞ -> 1
+            return (c * 255).rounded() / 255
+        }
+        self.red = q(red); self.green = q(green); self.blue = q(blue)
+    }
+
+    /// "#RRGGBB" oder "RRGGBB" (Groß-/Kleinschreibung egal), sonst nil.
+    init?(hex: String) {
+        var t = hex.trimmingCharacters(in: .whitespacesAndNewlines)
+        if t.hasPrefix("#") { t.removeFirst() }
+        guard t.count == 6, t.allSatisfy(\.isHexDigit), let v = UInt32(t, radix: 16) else { return nil }
+        self.init(red: Double((v >> 16) & 0xFF) / 255, green: Double((v >> 8) & 0xFF) / 255, blue: Double(v & 0xFF) / 255)
+    }
+
+    var hex: String { String(format: "#%02X%02X%02X", Int((red * 255).rounded()), Int((green * 255).rounded()), Int((blue * 255).rounded())) }
+
+    /// Gespeicherte Wunschfarbe; fehlend oder ungültig -> `standard`.
+    static func stored(in defaults: UserDefaults) -> CustomBubbleColor {
+        (defaults.object(forKey: defaultsKey) as? String).flatMap(CustomBubbleColor.init(hex:)) ?? .standard
+    }
+
+    /// Gültige Farb-ID 0...6 aus einem gespeicherten Wert; alles andere (auch Wahrheitswerte, die `as? Int` sonst als 0/1
+    /// läse) -> Standard (Lava).
+    static func validColorId(_ raw: Any?) -> Int {
+        guard let raw, CFGetTypeID(raw as CFTypeRef) != CFBooleanGetTypeID(),
+              let id = raw as? Int, (0...colorId).contains(id) else { return defaultColorId }
+        return id
+    }
+
+    /// Mittelton der 6 festen Farben (sRGB 0…255, wie Menüleisten-Icon) je Farb-ID 0...5.
+    private static let presetMids: [(Double, Double, Double)] = [(15, 215, 180), (60, 125, 250), (255, 205, 30),
+                                                                 (255, 125, 15), (115, 215, 40), (240, 55, 135)]
+
+    /// Farblich nächste feste Farbe (Rückfall, solange die Shader der eigenen Farbe noch übersetzt werden).
+    var nearestPresetId: Int {
+        let c = (red * 255, green * 255, blue * 255)
+        func d(_ p: (Double, Double, Double)) -> Double { pow(p.0 - c.0, 2) + pow(p.1 - c.1, 2) + pow(p.2 - c.2, 2) }
+        return CustomBubbleColor.presetMids.indices.min { d(CustomBubbleColor.presetMids[$0]) < d(CustomBubbleColor.presetMids[$1]) }!
+    }
+
+    // MARK: Abgeleitete Paletten
+
+    private typealias V3 = SIMD3<Double>
+    private static func linear(_ c: Double) -> Double { c <= 0.04045 ? c / 12.92 : pow((c + 0.055) / 1.055, 2.4) }
+    private static func luma(_ v: V3) -> Double { 0.2126 * v.x + 0.7152 * v.y + 0.0722 * v.z }
+    private static func mix(_ a: V3, _ b: V3, _ t: Double) -> V3 { a + (b - a) * t }
+    private static func clamp01(_ x: Double) -> Double { min(1, max(0, x)) }
+    private static func power(_ v: V3, _ e: Double) -> V3 { V3(pow(v.x, e), pow(v.y, e), pow(v.z, e)) }
+    /// Skaliert `v` auf die Ziel-Helligkeit, ohne dass ein Kanal `cap` übersteigt.
+    private static func scaled(_ v: V3, luma target: Double, cap: Double) -> V3 {
+        v * min(cap / max(v.max(), 1e-6), target / max(luma(v), 1e-6))
+    }
+
+    /// Anzahl float4-Einträge von `BodyUniforms.own` in Shaders.metal.
+    static let shaderVec4Count = 13
+
+    /// HDR-Palette für die Einstiege im Shader-Block SUPERBUBBLE_CUSTOM_PASS (Reihenfolge wie `BodyUniforms.own`).
+    /// Aufbau wie bei den festen Farben: Farbton in den Nebenkanälen geschärft (Kern stärker, Glüh-Rand weicher), Helligkeit
+    /// der Gel-Mitte aus der Wunschfarbe (Schwarz bleibt ein dunkles, glänzendes Gel mit hellem Rand, Weiß ein milchiges Gel).
+    func shaderUniforms() -> [Float] {
+        typealias C = CustomBubbleColor
+        let s = V3(red, green, blue)
+        let lin = V3(C.linear(red), C.linear(green), C.linear(blue))
+        let value = s.max()
+        let sat = value > 0 ? (value - s.min()) / value : 0
+        let peak = lin.max()
+        let hue = peak > 1e-6 ? lin / peak : V3(1, 1, 1)
+        // Satte Wünsche: Nebenkanäle deutlich absenken (wie bei den festen Farben), sonst bleicht ACES sie zu Pastell aus.
+        let e = 1 + 1.25 * sat
+        let pm = C.power(hue, e), pd = C.power(hue, e * 1.55), pg = C.power(hue, e * 0.62)
+        let white = V3(1, 1, 1)
+        // Helligkeit: Ziel-Luma UND Spitzenwert folgen der Helligkeit der Wunschfarbe (dunkle Beere bleibt dunkel, statt über
+        // den kleinen Luma-Anteil von Blau/Violett hochskaliert zu werden).
+        let target = 0.035 + 0.58 * pow(value, 1.6)
+        let reach = max(0.04, value * value)
+        let mid = C.scaled(pm, luma: target, cap: 3.4 * reach)
+        let deep = C.scaled(pd, luma: C.luma(mid) * 0.45, cap: 3.0 * reach)
+        let glow = C.scaled(pg, luma: C.luma(mid) * 2.0 + 0.10 * value, cap: 3.6 * max(0.08, pow(value, 1.5)))
+        let shadow = deep * 0.5
+        // Helle Töne (Grün, Gelb, Weiß) flacht ACES ab: abgewandte Seite tiefer und kühler ziehen.
+        let tint = C.mix(white, V3(0.48, 0.48, 0.60), C.clamp01((C.luma(pm) - 0.15) / 0.6))
+        // Glanz und Rand: bei dunklen Wünschen zurückgenommen (Schwarz = dunkles Gel mit feinem Nassglanz, kein Chrom).
+        let sheen = 0.30 + 0.70 * value
+        let satin = C.mix(pm, white, 0.35) * 1.1 * sheen
+        let coat = C.mix(pm, white, 0.55) * 1.3 * sheen
+        let fresnel = C.mix(pm, pg, 0.5) * 1.15 * sheen
+        let rim = C.mix(pg, white, 0.18) * 3.5 * sheen
+        let symSatin = C.mix(pm, white, 0.5) * 2.0, symCoat = C.mix(pm, white, 0.65) * 2.4
+        let redness = C.clamp01((pm.x - max(pm.y, pm.z)) * 1.5) * sat
+        let blueness = C.clamp01((pm.z - max(pm.x, pm.y)) * 1.5) * sat
+        // Lichtbrechung: Beer-Lambert aus dem Pigment (geklemmt: Weiß klar-milchig, Schwarz rauchig, nie 0 oder ∞).
+        let floorT = exp(-6.4)
+        var absorption = V3(-log(max(pm.x, floorT)), -log(max(pm.y, floorT)), -log(max(pm.z, floorT)))
+        absorption += V3(repeating: 0.24 + 0.36 * (1 - sat) + 3.0 * pow(1 - value, 1.5))
+        absorption = V3(min(7, max(0.05, absorption.x)), min(7, max(0.05, absorption.y)), min(7, max(0.05, absorption.z)))
+        let share = pm / max(pm.x + pm.y + pm.z, 1e-6)
+        // Fluoreszenz (normiertes Spektrum!) nur so stark wie die Farbe hell ist: Schwarz leuchtet nicht weiß.
+        let gain = (share.x * 2.25 + share.y * 3.4 + share.z * 1.5) * max(0.03, pow(value, 1.5))
+        var u: [Float] = []
+        u.reserveCapacity(C.shaderVec4Count * 4)
+        func put(_ v: V3, _ w: Double = 0) { u += [Float(v.x), Float(v.y), Float(v.z), Float(w)] }
+        put(deep, 1); put(mid, redness); put(glow, blueness); put(shadow); put(tint)
+        put(satin); put(coat); put(fresnel); put(rim); put(symSatin); put(symCoat); put(absorption, gain)
+        put(V3(0, 0, 0))   // frei
+        return u.map { $0.isFinite ? $0 : 0 }
+    }
+
+    /// (Körperschatten, Mittelton, heller Rand/Glanz) in sRGB 0...1 für Menüleisten-Icon, Farbfeld-Ersatz und Umzieh-Marke.
+    /// Dunkle Wünsche werden auf mindestens 45 % Helligkeit angehoben (wie die 3D-Figur sie zeigt), damit Icon und Gesicht auch
+    /// auf einer dunklen Menüleiste lesbar bleiben.
+    var iconPalette: (shadow: (Double, Double, Double), mid: (Double, Double, Double), light: (Double, Double, Double)) {
+        let c = V3(red, green, blue)
+        let value = c.max()
+        let mid = value < 0.45 ? (value > 0 ? c * (0.45 / value) : V3(0.45, 0.45, 0.45)) : c
+        let shadow = mid * 0.72
+        let light = CustomBubbleColor.mix(mid, V3(1, 1, 1), 0.62)
+        return ((shadow.x, shadow.y, shadow.z), (mid.x, mid.y, mid.z), (light.x, light.y, light.z))
+    }
+}
+
 enum FigureSize: String, CaseIterable {
     case small = "klein", medium = "mittel", large = "gross"
 

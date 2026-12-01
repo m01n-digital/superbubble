@@ -47,6 +47,9 @@ final class BubbleRenderer {
         var jellyFrames = 0             // LAB Götterspeise: Frames im Götterspeise-Pfad
         var backdropFrames = 0          // davon mit echtem Hintergrund (Lichtbrechung)
         var optikFinalFrames = 0        // Abschluss über final_optik_fs (Götterspeise oder Hover-Durchblick)
+        var ownColorFrames = 0          // Frames in eigener Farbe (Farb-ID 6) über deren eigene Pipelines
+        var ownColorCompileMs = 0.0     // einmaliges Übersetzen der Shader für die eigene Farbe
+        var ownColorFallbackFrames = 0  // Farb-ID 6, während ihre Shader noch übersetzt werden (nächste feste Farbe)
     }
 
     private struct Targets {
@@ -106,9 +109,14 @@ final class BubbleRenderer {
     private let indexCount: Int
     private var shadowTexture: MTLTexture?
     private var targets: Targets?
-    /// BodyUniforms: Simulation (BubbleSim.uniformVec4Count) + LAB Optik (Licht 5 + Götterspeise 2 + Rahmen 1 float4).
+    /// BodyUniforms: Simulation (BubbleSim.uniformVec4Count) + LAB Optik (Licht 5 + Götterspeise 2 + Rahmen 1 float4)
+    /// + eigene Farbe (`BodyUniforms.own`, nur von den Einstiegen für Farb-ID 6 gelesen).
     static let opticsVec4Count = 8
-    static let uniformFloatCount = (BubbleSim.uniformVec4Count + opticsVec4Count) * 4
+    static let uniformFloatCount = (BubbleSim.uniformVec4Count + opticsVec4Count + CustomBubbleColor.shaderVec4Count) * 4
+    /// `BodyUniforms.bezel.w` (1 = Rahmenschatten verstellbar, 0 = Variante B/F3-Standardpipelines).
+    static let bezelAdjustableIndex = (BubbleSim.uniformVec4Count + opticsVec4Count) * 4 - 1
+    /// Erster Float von `BodyUniforms.own`.
+    static let ownColorOffset = (BubbleSim.uniformVec4Count + opticsVec4Count) * 4
     private var uniforms = [Float](repeating: 0, count: BubbleRenderer.uniformFloatCount)
     /// LAB Optik: Lichtquelle, Götterspeise, Hover-Durchblick (Standard = bisheriges Bild).
     var optics = RenderOptics()
@@ -195,8 +203,146 @@ final class BubbleRenderer {
         statsLock.lock(); body(&_stats); statsLock.unlock()
     }
 
+    // MARK: Eigene Farbe (Farb-ID 6)
+    //
+    // Eigene Metal-Kompilationseinheit (Makro SUPERBUBBLE_CUSTOM_PASS), erst bei Bedarf übersetzt (einmalig ~0,3–0,8 s kalt)
+    // auf einer eigenen seriellen Queue. Zustand und fertige Pipelines liegen getrennt davon unter einem kurzen Lock: Abfrage
+    // und Renderpfad warten NIE auf die Übersetzung. Bis sie fertig ist, zeichnet Farb-ID 6 die farblich nächste feste Farbe;
+    // danach hängen die Pipelines atomar ein und die Warteliste (Vorschau, Porträt, Overlay) läuft auf dem Hauptthread.
+    // Die Pipelines der 6 festen Farben bleiben unverändert (bitgleich), und ohne eigene Farbe kostet das nichts.
+
+    private struct OwnColorPipelines {
+        let body: MTLRenderPipelineState, bodyNotch: MTLRenderPipelineState
+        let jelly: MTLRenderPipelineState?, jellyNotch: MTLRenderPipelineState?
+        let symbol: MTLRenderPipelineState
+        /// Bauch-Ablage: Vertex-Name + Fragment-Name wie `bellyPipelines`.
+        let belly: [String: MTLRenderPipelineState]
+    }
+    private enum OwnColorState { case idle, compiling, ready(OwnColorPipelines), failed }
+    private let shaderSource: String
+    /// Nur Übersetzen (seriell, Hintergrund). Niemand wartet darauf außer `waitForOwnColor` (Prüfläufe, Grafiktest).
+    private let ownColorQueue = DispatchQueue(label: "com.m01n.superbubble.eigene-farbe", qos: .userInitiated)
+    /// Kurzer Lock nur für Zustand, fertige Pipelines und Warteliste (nie während des Übersetzens gehalten).
+    private let ownColorLock = NSLock()
+    private var ownColorState = OwnColorState.idle
+    private var ownColorWaiters: [() -> Void] = []
+    /// Zuletzt abgeleitete Palette (die Wunschfarbe ändert sich selten, Frames kommen mit 60 Hz).
+    private var ownColorCache: (color: CustomBubbleColor, uniforms: [Float])?
+
+    /// Pipelines der eigenen Farbe fertig (nicht blockierend: während des Übersetzens sofort false).
+    var ownColorReady: Bool { readyOwnColor() != nil }
+
+    private func readyOwnColor() -> OwnColorPipelines? {
+        ownColorLock.lock(); defer { ownColorLock.unlock() }
+        if case .ready(let p) = ownColorState { return p }
+        return nil
+    }
+
+    /// Übersetzt die Shader der eigenen Farbe im Hintergrund (einmalig). `then` läuft auf dem Hauptthread, sobald sie fertig
+    /// (oder endgültig nicht verfügbar) sind – sofort, falls das schon so ist.
+    func prepareOwnColor(then: (() -> Void)? = nil) {
+        ownColorLock.lock()
+        switch ownColorState {
+        case .ready, .failed:
+            ownColorLock.unlock()
+            if let then { DispatchQueue.main.async(execute: then) }
+            return
+        case .compiling:
+            if let then { ownColorWaiters.append(then) }
+            ownColorLock.unlock()
+            return
+        case .idle:
+            ownColorState = .compiling
+            if let then { ownColorWaiters.append(then) }
+            ownColorLock.unlock()
+        }
+        ownColorQueue.async { [weak self] in
+            guard let self else { return }
+            let built = self.buildOwnColorPipelines()
+            self.ownColorLock.lock()
+            self.ownColorState = built.map { .ready($0) } ?? .failed
+            let waiters = self.ownColorWaiters
+            self.ownColorWaiters = []
+            self.ownColorLock.unlock()
+            DispatchQueue.main.async { waiters.forEach { $0() } }
+        }
+    }
+
+    /// Nur Prüfläufe und `--grafiktest`: startet das Übersetzen und wartet, bis es fertig ist. true = Pipelines bereit.
+    @discardableResult
+    func waitForOwnColor() -> Bool {
+        prepareOwnColor()
+        ownColorQueue.sync {}
+        return ownColorReady
+    }
+
+    private static func vertexDescriptor() -> MTLVertexDescriptor {
+        let vd = MTLVertexDescriptor()
+        vd.attributes[0].format = .float2
+        vd.attributes[0].offset = 0
+        vd.attributes[0].bufferIndex = 0
+        vd.layouts[0].stride = MemoryLayout<Float>.stride * 2
+        vd.layouts[0].stepFunction = .perVertex
+        return vd
+    }
+
+    /// Einmaliger Versuch (nur auf `ownColorQueue`); schlägt er fehl (z. B. ältere Shader-Quelle in Prüfwerkzeugen), zeichnet
+    /// Farb-ID 6 dauerhaft in der farblich nächsten festen Farbe statt gar nicht.
+    private func buildOwnColorPipelines() -> OwnColorPipelines? {
+        dispatchPrecondition(condition: .onQueue(ownColorQueue))
+        let t0 = CFAbsoluteTimeGetCurrent()
+        do {
+            let options = MTLCompileOptions()
+            options.preprocessorMacros = ["SUPERBUBBLE_EMPTY_PASS": NSNumber(value: 1), "SUPERBUBBLE_CUSTOM_PASS": NSNumber(value: 1)]
+            let lib = try device.makeLibrary(source: shaderSource, options: options)
+            guard let bodyFS = lib.makeFunction(name: "body_custom_fs"), let symbolFS = lib.makeFunction(name: "symbol_custom_fs"),
+                  let bodyVS = lib.makeFunction(name: "body_vs"), let symbolVS = lib.makeFunction(name: "symbol_vs") else { return nil }
+            let bd = MTLRenderPipelineDescriptor()
+            bd.vertexDescriptor = BubbleRenderer.vertexDescriptor()
+            bd.rasterSampleCount = BubbleRenderer.sampleCount
+            bd.colorAttachments[0].pixelFormat = BubbleRenderer.colorFormat
+            bd.colorAttachments[1].pixelFormat = BubbleRenderer.phaseFormat
+            bd.depthAttachmentPixelFormat = BubbleRenderer.depthFormat
+            func pipeline(_ vs: MTLFunction?, _ fs: MTLFunction?, _ label: String) throws -> MTLRenderPipelineState? {
+                guard let vs, let fs else { return nil }
+                bd.label = label; bd.vertexFunction = vs; bd.fragmentFunction = fs
+                return try device.makeRenderPipelineState(descriptor: bd)
+            }
+            let notchVS = lib.makeFunction(name: "body_notch_vs") ?? bodyVS
+            guard let body = try pipeline(bodyVS, bodyFS, "Körper (eigene Farbe)"),
+                  let bodyNotch = try pipeline(notchVS, bodyFS, "Körper (eigene Farbe, Notch)") else { return nil }
+            let jellyFS = lib.makeFunction(name: "body_jelly_custom_fs")
+            let jellyVS = lib.makeFunction(name: "body_jelly_vs"), jellyNotchVS = lib.makeFunction(name: "body_jelly_notch_vs")
+            let jelly = try pipeline(jellyVS, jellyFS, "Götterspeise (eigene Farbe)")
+            let jellyNotch = try pipeline(jellyNotchVS, jellyFS, "Götterspeise (eigene Farbe, Notch)")
+            var belly: [String: MTLRenderPipelineState] = [:]
+            for (fs, vs, nvs) in [("body_custom_belly_fs", "body_vs", "body_notch_vs"),
+                                  ("body_jelly_custom_belly_fs", "body_jelly_vs", "body_jelly_notch_vs")] {
+                for v in [vs, nvs] {
+                    if let p = try pipeline(lib.makeFunction(name: v), lib.makeFunction(name: fs), fs) { belly[v + fs] = p }
+                }
+            }
+            let yd = MTLRenderPipelineDescriptor()
+            yd.label = "Symbole (eigene Farbe)"
+            yd.vertexFunction = symbolVS
+            yd.fragmentFunction = symbolFS
+            yd.rasterSampleCount = BubbleRenderer.sampleCount
+            yd.isAlphaToCoverageEnabled = true
+            yd.colorAttachments[0].pixelFormat = BubbleRenderer.colorFormat
+            yd.colorAttachments[1].pixelFormat = BubbleRenderer.phaseFormat
+            yd.depthAttachmentPixelFormat = BubbleRenderer.depthFormat
+            let symbol = try device.makeRenderPipelineState(descriptor: yd)
+            mutateStats { $0.ownColorCompileMs = (CFAbsoluteTimeGetCurrent() - t0) * 1000 }
+            return OwnColorPipelines(body: body, bodyNotch: bodyNotch, jelly: jelly, jellyNotch: jellyNotch, symbol: symbol, belly: belly)
+        } catch {
+            NSLog("Superbubble: Shader für die eigene Farbe nicht verfügbar: \(error)")
+            return nil
+        }
+    }
+
     init(device: MTLDevice, shaderSource: String) throws {
         self.device = device
+        self.shaderSource = shaderSource
         guard let q = device.makeCommandQueue() else { throw RendererError.noCommandQueue }
         queue = q
 
@@ -223,12 +369,7 @@ final class BubbleRenderer {
             return f
         }
 
-        let vd = MTLVertexDescriptor()
-        vd.attributes[0].format = .float2
-        vd.attributes[0].offset = 0
-        vd.attributes[0].bufferIndex = 0
-        vd.layouts[0].stride = MemoryLayout<Float>.stride * 2
-        vd.layouts[0].stepFunction = .perVertex
+        let vd = BubbleRenderer.vertexDescriptor()
 
         do {
             let sd = MTLRenderPipelineDescriptor()
@@ -375,6 +516,8 @@ final class BubbleRenderer {
     /// Zustand eines Frames: Uniforms (Simulation + Optik), Götterspeise-Pfad, Hintergrund, Abschluss-Variante.
     private struct FramePlan {
         var uniforms: [Float]
+        /// Farb-ID 6 mit verfügbaren Pipelines der eigenen Farbe.
+        var ownColor: OwnColorPipelines?
         var jelly: Bool
         var backdrop: RenderBackdrop?
         var optikFinal: Bool
@@ -388,8 +531,25 @@ final class BubbleRenderer {
     }
 
     /// Füllt die Uniforms für einen Frame: Simulation, dann Licht und Götterspeise, dann (nur Prüfwerkzeuge) der Patch.
-    private func planFrame(sim: BubbleSim, colorId: Int, width: Int, height: Int, optics o: RenderOptics) -> FramePlan {
-        sim.fillUniforms(&uniforms, colorId: colorId)
+    private func planFrame(sim: BubbleSim, colorId: Int, customColor: CustomBubbleColor, width: Int, height: Int, optics o: RenderOptics) -> FramePlan {
+        var own: OwnColorPipelines?
+        var drawnId = colorId
+        if colorId == CustomBubbleColor.colorId {
+            own = readyOwnColor()
+            if own == nil {
+                prepareOwnColor()                           // nicht blockierend; der nächste Frame nach dem Einhängen zeigt sie
+                drawnId = customColor.nearestPresetId       // bis dahin farblich nächste feste Farbe (kein Lava-Aufblitzen)
+                mutateStats { $0.ownColorFallbackFrames += 1 }
+            }
+        }
+        sim.fillUniforms(&uniforms, colorId: drawnId)
+        let oc = BubbleRenderer.ownColorOffset
+        if own != nil {
+            if ownColorCache?.color != customColor { ownColorCache = (customColor, customColor.shaderUniforms()) }
+            for (i, v) in ownColorCache!.uniforms.enumerated() { uniforms[oc + i] = v }
+        } else {
+            for i in oc..<BubbleRenderer.uniformFloatCount { uniforms[i] = 0 }   // feste Farben lesen `own` nie
+        }
         let base = BubbleSim.uniformVec4Count * 4
         let rig = LightRig.uniforms(direction: o.lightMode.direction(for: sim.position))
         for i in 0..<LightRig.floatCount { uniforms[base + i] = rig[i] }
@@ -418,7 +578,7 @@ final class BubbleRenderer {
             if u.count < uniforms.count { u += uniforms[u.count...] }
         }
         let peek = Float(min(1, max(0, o.hoverPeek.isFinite ? o.hoverPeek : 0)))
-        return FramePlan(uniforms: u, jelly: jelly, backdrop: bd, optikFinal: finalOptikPipeline != nil && (jelly || peek > 0.0005), peek: peek)
+        return FramePlan(uniforms: u, ownColor: own, jelly: jelly, backdrop: bd, optikFinal: finalOptikPipeline != nil && (jelly || peek > 0.0005), peek: peek)
     }
 
     // MARK: Ressourcen
@@ -527,7 +687,8 @@ final class BubbleRenderer {
     /// z. B. Ripples ausblenden, um deren Beitrag als Differenzbild zu zeigen.
     var debugUniformPatch: ((inout [Float]) -> Void)?
 
-    func render(in view: MTKView, sim: BubbleSim, colorId: Int, captureURL: URL? = nil) {
+    /// `customColor`: Wunschfarbe, gilt nur bei `colorId == CustomBubbleColor.colorId` (6).
+    func render(in view: MTKView, sim: BubbleSim, colorId: Int, customColor: CustomBubbleColor = .standard, captureURL: URL? = nil) {
         let t0 = CFAbsoluteTimeGetCurrent()
         let size = view.drawableSize
         let w = max(2, Int(size.width)), h = max(2, Int(size.height))
@@ -540,7 +701,7 @@ final class BubbleRenderer {
             mutateStats { $0.skippedNoDrawable += 1 }
             return
         }
-        let plan = planFrame(sim: sim, colorId: colorId, width: w, height: h, optics: optics)
+        let plan = planFrame(sim: sim, colorId: colorId, customColor: customColor, width: w, height: h, optics: optics)
         holdBackdrop(plan, until: cb)
         let drawSymbols = sim.symbolsActive
         encodeScene(cb, shadowTex: shadowTex, targets: tg, drawSymbols: drawSymbols, plan: plan)
@@ -579,6 +740,7 @@ final class BubbleRenderer {
             if plan.jelly { $0.jellyFrames += 1 }
             if plan.backdrop != nil { $0.backdropFrames += 1 }
             if plan.optikFinal { $0.optikFinalFrames += 1 }
+            if plan.ownColor != nil { $0.ownColorFrames += 1 }
             $0.lastFrameCPUms = cpu
         }
     }
@@ -626,8 +788,15 @@ final class BubbleRenderer {
         brp.depthAttachment.storeAction = .dontCare
         if let enc = cb.makeRenderCommandEncoder(descriptor: brp) {
             enc.label = "Körper"
-            if plan.jelly, let jp = bodyJellyPipeline {
-                let standard = uniforms[BubbleRenderer.uniformFloatCount - 1] <= 0
+            if let own = plan.ownColor, !plan.jelly || own.jelly != nil {
+                if plan.jelly, let jp = own.jelly {
+                    enc.setRenderPipelineState(notchMode ? (own.jellyNotch ?? jp) : jp)
+                    enc.setFragmentTexture(plan.backdrop?.texture ?? dummyBackdrop, index: 1)
+                } else {
+                    enc.setRenderPipelineState(notchMode ? own.bodyNotch : own.body)
+                }
+            } else if plan.jelly, let jp = bodyJellyPipeline {
+                let standard = uniforms[BubbleRenderer.bezelAdjustableIndex] <= 0
                 let regular = standard ? (standardJellyPipeline ?? jp) : jp
                 let notch = standard ? (standardJellyNotchPipeline ?? bodyJellyNotchPipeline) : bodyJellyNotchPipeline
                 enc.setRenderPipelineState(notchMode ? (notch ?? regular) : regular)
@@ -636,10 +805,12 @@ final class BubbleRenderer {
                 enc.setRenderPipelineState(notchMode ? (bodyNotchPipeline ?? bodyPipeline) : bodyPipeline)
             }
             if !bellyUniforms.isEmpty, let atlas = bellyAtlas {
-                let standard = uniforms[BubbleRenderer.uniformFloatCount - 1] <= 0
-                let fs = plan.jelly ? (standard ? "body_jelly_standard_belly_fs" : "body_jelly_belly_fs") : "body_belly_fs"
+                let standard = uniforms[BubbleRenderer.bezelAdjustableIndex] <= 0
+                let own = plan.ownColor
+                let fs = own != nil ? (plan.jelly ? "body_jelly_custom_belly_fs" : "body_custom_belly_fs")
+                    : plan.jelly ? (standard ? "body_jelly_standard_belly_fs" : "body_jelly_belly_fs") : "body_belly_fs"
                 let vs = plan.jelly ? (notchMode ? "body_jelly_notch_vs" : "body_jelly_vs") : (notchMode ? "body_notch_vs" : "body_vs")
-                if let pipeline = bellyPipelines[vs + fs] {
+                if let pipeline = own != nil ? own?.belly[vs + fs] : bellyPipelines[vs + fs] {
                     enc.setRenderPipelineState(pipeline)
                     enc.setFragmentBytes(bellyUniforms, length: bellyUniforms.count * MemoryLayout<SIMD4<Float>>.stride, index: 2)
                     enc.setFragmentTexture(atlas, index: 2)
@@ -653,7 +824,7 @@ final class BubbleRenderer {
             enc.setFragmentTexture(shadowTex, index: 0)
             enc.drawIndexedPrimitives(type: .triangle, indexCount: indexCount, indexType: .uint16, indexBuffer: indexBuffer, indexBufferOffset: 0)
             if drawSymbols {
-                enc.setRenderPipelineState(symbolPipeline)
+                enc.setRenderPipelineState(plan.ownColor?.symbol ?? symbolPipeline)
                 enc.setDepthStencilState(symbolDepthState)
                 enc.drawPrimitives(type: .triangleStrip, vertexStart: 0, vertexCount: 4)
             }
@@ -700,7 +871,8 @@ final class BubbleRenderer {
     /// (RGBA16F, Ebene 0, Zeilen von oben) für NaN/Inf-Prüfungen.
     var debugHDRReadback: ((_ rgba: [Float16], _ width: Int, _ height: Int) -> Void)?
 
-    func renderOffscreen(sim: BubbleSim, colorId: Int, width: Int, height: Int, optics: RenderOptics? = nil) -> CGImage? {
+    func renderOffscreen(sim: BubbleSim, colorId: Int, customColor: CustomBubbleColor = .standard, width: Int, height: Int,
+                         optics: RenderOptics? = nil) -> CGImage? {
         let w = max(2, width), h = max(2, height)
         guard let shadowTex = makeShadowTexture(), let tg = makeTargets(width: w, height: h),
               let cb = queue.makeCommandBuffer() else { return nil }
@@ -709,7 +881,7 @@ final class BubbleRenderer {
         d.storageMode = device.hasUnifiedMemory ? .shared : .managed
         guard let out = device.makeTexture(descriptor: d) else { return nil }
         out.label = "Offscreen"
-        let plan = planFrame(sim: sim, colorId: colorId, width: w, height: h, optics: optics ?? self.optics)
+        let plan = planFrame(sim: sim, colorId: colorId, customColor: customColor, width: w, height: h, optics: optics ?? self.optics)
         holdBackdrop(plan, until: cb)
         encodeScene(cb, shadowTex: shadowTex, targets: tg, drawSymbols: sim.symbolsActive, plan: plan)
         let rpd = MTLRenderPassDescriptor()

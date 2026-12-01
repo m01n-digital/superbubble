@@ -14,6 +14,8 @@ import MetalKit
 final class FigurePreviewEngine {
     let renderer: BubbleRenderer
     private var portraits: [Int: CGImage] = [:]
+    /// Eigene Farbe: nur das Porträt der zuletzt gewählten Wunschfarbe (beim Ziehen im Farbwähler wächst nichts an).
+    private var customPortrait: (color: CustomBubbleColor, image: CGImage)?
     private(set) var portraitRenders = 0
 
     init(renderer: BubbleRenderer) { self.renderer = renderer }
@@ -38,8 +40,17 @@ final class FigurePreviewEngine {
     static let portraitPixels = 112
 
     /// Scharfes 2x-Porträt der Figur in einer Gel-Farbe (freundlicher Kopf, schwarzes Gesicht, Glanz, transparenter Grund).
-    /// Einmalig gerendert und je Farbe gemerkt.
-    func portrait(colorId: Int) -> CGImage? {
+    /// Einmalig gerendert und je Farbe gemerkt; Farb-ID 6 je Wunschfarbe (nur die letzte bleibt gemerkt).
+    func portrait(colorId: Int, customColor: CustomBubbleColor = .standard) -> CGImage? {
+        if colorId == CustomBubbleColor.colorId {
+            if let c = customPortrait, c.color == customColor { return c.image }
+            // Nie den Rückfall (nächste feste Farbe) als Porträt der eigenen Farbe merken: erst nach dem Übersetzen.
+            guard renderer.ownColorReady else { renderer.prepareOwnColor(); return nil }
+            guard let p = FigurePreviewEngine.renderPortrait(renderer: renderer, colorId: colorId, customColor: customColor) else { return nil }
+            customPortrait = (customColor, p)
+            portraitRenders += 1
+            return p
+        }
         if let p = portraits[colorId] { return p }
         guard let p = FigurePreviewEngine.renderPortrait(renderer: renderer, colorId: colorId) else { return nil }
         portraits[colorId] = p
@@ -48,7 +59,7 @@ final class FigurePreviewEngine {
     }
 
     /// Kopf an der Kantenmitte unten (gerade, symmetrisch, Gesicht mittig), nah zugeschnitten.
-    static func renderPortrait(renderer: BubbleRenderer, colorId: Int) -> CGImage? {
+    static func renderPortrait(renderer: BubbleRenderer, colorId: Int, customColor: CustomBubbleColor = .standard) -> CGImage? {
         let sim = BubbleSim()
         sim.position = .untenMitte
         sim.edgeContactShadow = false
@@ -59,7 +70,8 @@ final class FigurePreviewEngine {
         let scale = 1.6
         let w = Int(panel.width * scale), h = Int(panel.height * scale)
         // Farbporträts immer im Standard-Look (unabhängig von Lichtquelle und Götterspeise der Vorschau).
-        guard let full = renderer.renderOffscreen(sim: sim, colorId: colorId, width: w, height: h, optics: .standard) else { return nil }
+        guard let full = renderer.renderOffscreen(sim: sim, colorId: colorId, customColor: customColor, width: w, height: h,
+                                                  optics: .standard) else { return nil }
         // Ausschnitt um den Kopf (Client-Koordinaten der Simulation: Ursprung oben links, Punkte).
         let c = sim.toClient(sim.head.x, sim.head.y)
         let rPts = sim.r / (2 * sim.halfHeight / panel.height)
@@ -121,6 +133,8 @@ final class FigurePreviewController: NSObject, MTKViewDelegate {
     let view: PreviewMetalView
     private(set) var sim = BubbleSim()
     var colorId: Int
+    /// Wunschfarbe für Farb-ID 6 (wirkt sofort auf den nächsten Frame).
+    var customColor = CustomBubbleColor.standard
     var figureSize: FigureSize = .medium {
         didSet {
             guard figureSize != oldValue else { return }
@@ -393,7 +407,7 @@ final class FigurePreviewController: NSObject, MTKViewDelegate {
         let lv = FigurePreviewController.levels(expression, t: now - levelStart)
         sim.applyInput(level: lv.0, syllable: lv.1, pitchTilt: lv.2, anger: lv.3, whisper: lv.4, mouse: nil, mouseDown: false, nowMs: now * 1000)
         _ = OverlayController.advance(sim, by: timing)
-        engine.renderer.render(in: view, sim: sim, colorId: colorId)
+        engine.renderer.render(in: view, sim: sim, colorId: colorId, customColor: customColor)
     }
 
     /// Nur Prüfungen: einen Frame sofort zeichnen (ohne Display-Link).
@@ -413,7 +427,7 @@ final class FigurePreviewController: NSObject, MTKViewDelegate {
         engine.renderer.optics = optics
         engine.renderer.backdrop = optics.jellyEnabled ? backdrop.flatMap { RenderBackdrop.fromImage($0, queue: engine.renderer.queue) } : nil
         defer { engine.renderer.backdrop = keep }
-        return engine.renderer.renderOffscreen(sim: s, colorId: colorId, width: Int((CGFloat(panel.width) * scale).rounded()),
+        return engine.renderer.renderOffscreen(sim: s, colorId: colorId, customColor: customColor, width: Int((CGFloat(panel.width) * scale).rounded()),
                                                height: Int((CGFloat(panel.height) * scale).rounded()))
     }
 }

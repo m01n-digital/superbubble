@@ -203,6 +203,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, Settin
     private let settingsDefaults: UserDefaults
     var settingsDefaultsForTest: UserDefaults { settingsDefaults }
     private var selectedColorId: Int
+    /// Wunschfarbe für Farb-ID 6 („Eigene Farbe“, Schlüssel `customColorHex`).
+    private var customColor: CustomBubbleColor
     /// Bildschirm-Position der Figur (Standard: unten rechts). Unbekannte gespeicherte Werte fallen auf den Standard zurück.
     /// „Schreien GROSSSCHREIBEN“: Standard an, wird gemerkt; Grafiktest-Instanzen speichern nie (siehe restrictedTestInstance).
     private lazy var shoutSetting = ShoutUppercaseSetting(defaults: settingsDefaults, restricted: launchOptions.grafikTest)
@@ -265,7 +267,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, Settin
         launchOptions = options
         let defaults = TestRunIsolation.defaults(testRun: options.isTestRun)
         settingsDefaults = defaults
-        selectedColorId = min(5, max(0, defaults.object(forKey: "colorId") as? Int ?? 3))
+        selectedColorId = CustomBubbleColor.validColorId(defaults.object(forKey: "colorId"))   // 0...6, sonst Lava
+        customColor = CustomBubbleColor.stored(in: defaults)
         let support = LabIdentity.supportDir
         let models = ModelStore(labSupportDir: support, devOverridePath: options.modelPath, defaults: defaults)
         self.models = models
@@ -302,6 +305,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, Settin
         if launchOptions.grafikTest, let raw = launchOptions.positionRaw, launchOptions.positionOverride == nil {
             let ids = OverlayPosition.allCases.map(\.rawValue).joined(separator: ", ")
             GrafikTest.writeFailure(options: launchOptions, message: "Unbekannte Position '\(raw)' (erlaubt: \(ids))")
+            exit(64)
+        }
+        if launchOptions.grafikTest, let raw = launchOptions.customColorRaw, launchOptions.customColorOverride == nil {
+            GrafikTest.writeFailure(options: launchOptions, message: "Ungültige eigene Farbe '\(raw)' (erwartet #RRGGBB)")
             exit(64)
         }
         if launchOptions.grafikTest, let bad = launchOptions.notchInvalid {
@@ -409,6 +416,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, Settin
         if launchOptions.grafikTest {
             if let overlay = overlay {
                 if let c = launchOptions.colorOverride { overlay.colorId = c }   // nur für diesen Lauf, wird nicht gespeichert
+                if let c = launchOptions.customColorOverride { overlay.customColor = c }
+                // Grafiktest mit eigener Farbe: gezielt auf deren Pipelines warten, damit jeder Test-Frame sie benutzt
+                // (die App selbst wartet nie, sie zeigt bis dahin die farblich nächste feste Farbe).
+                if overlay.colorId == CustomBubbleColor.colorId && !overlay.renderer.waitForOwnColor() {
+                    GrafikTest.writeFailure(options: launchOptions, message: "Shader der eigenen Farbe nicht verfügbar")
+                    if !launchOptions.stay { exit(2) }
+                }
                 let test = GrafikTest(app: self, overlay: overlay, options: launchOptions)
                 grafikTest = test
                 test.start()
@@ -489,6 +503,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, Settin
             let source = try String(contentsOf: url, encoding: .utf8)
             let renderer = try BubbleRenderer(device: device, shaderSource: source)
             let overlay = OverlayController(renderer: renderer, colorId: selectedColorId)
+            overlay.customColor = customColor
+            if selectedColorId == CustomBubbleColor.colorId || launchOptions.colorOverride == CustomBubbleColor.colorId {
+                renderer.prepareOwnColor()   // Shader der eigenen Farbe im Hintergrund übersetzen, nicht im ersten Frame
+            }
             // Grafiktest: immer die ausdrücklich genannte Position (`--position`), sonst unten rechts – nie die gespeicherte.
             overlay.figureSize = figureSizeSetting.stored
             overlay.position = launchOptions.grafikTest ? (launchOptions.positionOverride ?? .standard) : selectedPosition
@@ -915,7 +933,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, Settin
             if demoRecording || demoThinking { badge = .demo }
             else if dictation.lastError != nil || rendererError != nil { badge = .error }
         }
-        button.image = StatusIcon.image(colorId: selectedColorId, badge: badge)
+        button.image = StatusIcon.image(colorId: selectedColorId, badge: badge, customColor: customColor)
         button.imagePosition = title.isEmpty ? .imageOnly : .imageLeft
         button.title = title
         button.toolTip = "Superbubble"
@@ -1196,9 +1214,28 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, Settin
 
     private func selectColor(_ id: Int) {
         guard !settingsLocked else { return }
-        selectedColorId = min(5, max(0, id))
+        selectedColorId = CustomBubbleColor.validColorId(id)
         settingsDefaults.set(selectedColorId, forKey: "colorId")   // eigene Defaults-Domain com.m01n.superbubble
+        // Eigene Farbe zum ersten Mal: den Vorschlag (Violett) ausdrücklich merken, damit Anzeige und Speicher übereinstimmen.
+        if selectedColorId == CustomBubbleColor.colorId {
+            settingsDefaults.set(customColor.hex, forKey: CustomBubbleColor.defaultsKey)
+            overlay?.renderer.prepareOwnColor()
+        }
         overlay?.colorId = selectedColorId
+        updateStatusBarIcon()
+    }
+
+    /// Wunschfarbe aus dem Farbwähler (live beim Ziehen, vom Einstellungsfenster gedrosselt): wählt zugleich „Eigene Farbe“.
+    private func selectCustomColor(_ c: CustomBubbleColor) {
+        guard !settingsLocked else { return }
+        customColor = c
+        settingsDefaults.set(c.hex, forKey: CustomBubbleColor.defaultsKey)   // eigene Defaults-Domain com.m01n.superbubble
+        overlay?.customColor = c
+        if selectedColorId != CustomBubbleColor.colorId {
+            selectedColorId = CustomBubbleColor.colorId
+            settingsDefaults.set(selectedColorId, forKey: "colorId")
+            overlay?.colorId = selectedColorId
+        }
         updateStatusBarIcon()
     }
 
@@ -1310,6 +1347,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, Settin
         s.engineAvailable = whisper.enginePath != nil
         s.engineStateText = whisper.state.label
         s.colorId = selectedColorId
+        s.customColor = customColor
         s.position = overlay?.position ?? selectedPosition
         s.pinnedDisplayUUID = restrictedTestInstance ? nil : displaySetting.stored
         s.shoutUppercase = shoutSetting.isEnabled
@@ -1379,6 +1417,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, Settin
         case .previewSound: dictation.sounds.play(.start)
         case .removeFillers(let on): settingsDefaults.set(on, forKey: "removeFillerWords")
         case .color(let id): selectColor(id)
+        case .customColor(let c):
+            selectCustomColor(c)
+            return nil   // Farbwähler: live beim Ziehen, ohne Menü- und Fenster-Neuaufbau bei jedem Zwischenwert
         case .position(let p): selectPosition(p)
         case .display(let uuid): selectDisplay(uuid)
         case .shoutUppercase(let on): shoutSetting.set(on)   // eigene Defaults-Domain com.m01n.superbubble
@@ -1517,6 +1558,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, Settin
             "historyEntries": history.entries.count,
             "shoutUppercase": shoutSetting.isEnabled,
             "restoreClipboard": restoreClipboardSetting.isEnabled,
+            "colorId": selectedColorId,
+            "customColorHex": customColor.hex,
             "figureSize": figureSizeSetting.stored.rawValue,
             "bezelShadowStrength": bezelShadowSetting.value.strength,
             "bezelShadowSoftness": bezelShadowSetting.value.softness,
@@ -1680,7 +1723,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, Settin
                     renderOptikVariant(name: "einstellungen-optik-gesperrt-\(suffix).png", { s in
                         s.jellySupported = false; s.jellyGlass = false
                         s.macAssessment = MacCapability.evaluate(chipName: "Apple M2", gpuCores: 8, memoryBytes: 8 << 30, hasUnifiedMemory: true, lowPowerMode: false)
-                    }) { renderUpdates(then: done) }
+                    }) {
+                        // Eigene Farbe aktiv (7. Feld gewählt, Vorschau und Porträt in der Wunschfarbe; nur Abbildung).
+                        renderOptikVariant(name: "einstellungen-figur-eigene-\(suffix).png", { s in
+                            s.colorId = CustomBubbleColor.colorId; s.customColor = .standard
+                        }) {
+                            // Dasselbe bei der Mindestbreite 700 pt (Farbfelder brechen sauber auf 4 + 3 um).
+                            renderOptikVariant(name: "einstellungen-figur-eigene-700-\(suffix).png", width: 700, { s in
+                                s.colorId = CustomBubbleColor.colorId; s.customColor = .standard
+                            }) { renderUpdates(then: done) }
+                        }
+                    }
                 }
             }
             // Updates: „Allgemein“ mit eingespeisten Zuständen (verfügbar, Download läuft, schreibgeschützter Ort). Kein Netzwerk:
@@ -1704,9 +1757,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, Settin
                     }
                 }
             }
-            func renderOptikVariant(name: String, section: SettingsWindowController.Section = .appearance,
+            func renderOptikVariant(name: String, section: SettingsWindowController.Section = .appearance, width: CGFloat = 760,
                                     _ override: @escaping (inout SettingsSnapshot) -> Void, then done: @escaping () -> Void) {
                 settingsWindow.snapshotOverride = override
+                settingsWindow.offscreenWidth = width
                 settingsWindow.prepareOffscreen(section)
                 settingsWindow.windowForTest?.appearance = appearance
                 DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) { [weak self] in
@@ -1716,6 +1770,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, Settin
                         if WindowTest.writePNG(rep, to: dir.appendingPathComponent(name), root: dir) { written.append(name) } else { failures.append(name) }
                     } else { failures.append(name) }
                     self.settingsWindow.snapshotOverride = nil
+                    self.settingsWindow.offscreenWidth = 760
                     done()
                 }
             }

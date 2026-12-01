@@ -533,5 +533,20 @@ if let m = markerShot {
                                "bildschirm": [m.screen.minX, m.screen.minY, m.screen.width, m.screen.height], "zeiger": [m.pointer.x, m.pointer.y]]
     try? JSONSerialization.data(withJSONObject: info, options: [.prettyPrinted]).write(to: workDir.appendingPathComponent("marke.json"))
 }
+// Eigene Farbe (Farb-ID 6): Ziel-Marke in der Wunschfarbe, feste Farben unverändert, ungültige IDs wie Lava.
+do {
+    func rgb(_ c: CGColor) -> [Int] { (c.converted(to: CGColorSpace(name: CGColorSpace.sRGB)!, intent: .defaultIntent, options: nil)?.components ?? []).prefix(3).map { Int(($0 * 255).rounded()) } }
+    let teal = CustomBubbleColor(hex: "#38BDF8")!, dark = CustomBubbleColor(hex: "#1E1B4B")!
+    let own = MoveMarker.colors(colorId: 6, customColor: teal), ownDark = MoveMarker.colors(colorId: 6, customColor: dark)
+    let p = teal.iconPalette
+    check("Ziel-Marke eigene Farbe: Mittelton = Wunschfarbe, heller Rand aufgehellt; dunkle Wahl angehoben; Kobalt/Lava unverändert, ID 9 = Lava",
+          rgb(own.0) == [0x38, 0xBD, 0xF8] && rgb(own.1) == [p.light.0, p.light.1, p.light.2].map { Int(($0 * 255).rounded()) }
+          && (rgb(ownDark.0).max() ?? 0) >= 114
+          && rgb(MoveMarker.colors(colorId: 1, customColor: teal).0) == [60, 125, 250] && rgb(MoveMarker.colors(colorId: 3, customColor: teal).0) == [255, 125, 15]
+          && rgb(MoveMarker.colors(colorId: 9, customColor: teal).0) == [255, 125, 15],
+          "Marke \(rgb(own.0)) / \(rgb(own.1)), dunkel \(rgb(ownDark.0))")
+    c.customColor = teal
+    check("Controller reicht Wunschfarbe an Ziel-Marke und Renderer weiter (Diagnose)", (c.diagnostics["customColorHex"] as? String) == "#38BDF8")
+}
 print(fails == 0 ? "OK: umziehcheck \(total)/\(total)" : "FEHLER: \(fails) von \(total) Prüfungen fehlgeschlagen")
 exit(fails == 0 ? 0 : 1)

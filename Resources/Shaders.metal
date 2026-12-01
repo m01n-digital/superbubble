@@ -31,6 +31,11 @@ struct BodyUniforms {
     float4 jelly[2];   // LAB Götterspeise: [0] Gel-Dichte 0..1, Hintergrund vorhanden (1/0), Zielgröße in Pixeln;
                        // [1] Hintergrund-UV-Ausschnitt (Ursprung xy, Größe zw) relativ zum Panel
     float4 bezel;       // Stärke, Weichheit, Tiefe, verstellt (0 = Variante B/F3)
+    float4 own[13];     // Eigene Farbe (Farb-ID 6), Palette aus CustomBubbleColor.shaderUniforms (Swift). Nur die Einstiege im
+                        // Block SUPERBUBBLE_CUSTOM_PASS lesen sie: [0] Kern, [1].xyz Gel-Mitte + .w Rotanteil (Wut-Variante),
+                        // [2].xyz Glüh-Rand + .w Blauanteil (Wut-Mitte entsättigen), [3] Schattenseite, [4] Tönung der abgewandten
+                        // Seite, [5] Satin, [6] Klarlack, [7] Fresnel, [8] Rim, [9] Symbol-Satin, [10] Symbol-Klarlack,
+                        // [11].xyz Lichtbrechung: Absorption (Beer-Lambert) + .w Fluoreszenz-Verstärkung
 };
 
 struct FinalUniforms {
@@ -773,7 +778,9 @@ static float3 submerged(float3 gel, float4 layer) {
 
 /// MOVED = false: Standardlicht. Satin rechnet dann wie bisher direkt mit LD; ein eigener Richtungswert änderte die
 /// Codeerzeugung um ±1/255 in einzelnen Pixeln (gemessen). Der Template-Parameter faltet die Wahl schon beim Übersetzen.
-template <bool MOVED, bool FACE = true, bool VOLUME_ONLY = false, bool ADJUSTABLE = true, bool BELLY = false>
+/// OWNCOLOR = true: eigene Farbe aus U.own (nur Einstiege im Block SUPERBUBBLE_CUSTOM_PASS). false = die 6 festen Farben
+/// unverändert (der Zweig fällt beim Übersetzen weg).
+template <bool MOVED, bool FACE = true, bool VOLUME_ONLY = false, bool ADJUSTABLE = true, bool BELLY = false, bool OWNCOLOR = false>
 static BodyFragmentOut bodyShade(BodyVaryings in, constant BodyUniforms &U, depth2d<float> shadowMap,
                                  float3 LD, float3 L_COAT, float3 L_SAT, float2 rimDir, float2 lightUp, float domeK, float2 slopeXY, float4 layer = 0.) {
     float2 uFaceOff = U.faceTB.xy;
@@ -823,7 +830,19 @@ static BodyFragmentOut bodyShade(BodyVaryings in, constant BodyUniforms &U, dept
     float diffuseFill = 1.f;
     if (bezelActive) diffuseFill = mix(ambient, 1.f, .55f * nl * bezel.direct);
     float3 c = float3(0.);
-    if (uId == 0) {
+    if (OWNCOLOR) {
+        // Eigene Farbe: gleicher Aufbau wie die festen Farben (Kern -> Gel-Mitte -> Glüh-Rand, Satin, Klarlack, Fresnel),
+        // Palette in Swift aus der Wunschfarbe abgeleitet; [4] zieht die abgewandte Seite tiefer (helle Töne bleiben plastisch).
+        float3 litCol = mix(U.own[0].xyz, U.own[1].xyz, clamp(.60 * wrap + .24 * dome, 0., 1.));
+        litCol = mix(litCol, U.own[2].xyz, clamp(.34 * fres + .30 * wrap * wrap + caustic, 0., 1.));
+        float3 shdCol = U.own[3].xyz * (.76 + .24 * dome);
+        c = mix(shdCol * ambient, litCol * diffuseFill * (.80 + .24 * wrap), .24 + .76 * shSoft);
+        c = mix(c * U.own[4].xyz, c, smoothstep(.10, .80, wrap));
+        if (BELLY) c = submerged(c, layer);
+        c += U.own[5].xyz * satin * (1.08 + waveGlint * .40);
+        c += U.own[6].xyz * coat * (.66 + waveGlint * .45);
+        c += U.own[7].xyz * ambient * fres * .42;
+    } else if (uId == 0) {
         // LAB (23.11.2026, Vorgabe): Farbe 0 ist nicht mehr Obsidian, sondern leuchtendes Mint/Türkis-Smaragd –
         // gleicher Aufbau wie Kobalt (Kern, Gel-Mitte, Glüh-Rand, Satin, Klarlack, Fresnel), immer mit dunkler Tinte.
         // Echter Farbton-Shift über die Wölbung (wie bei Kobalt/Lava): Petrol-Kern -> Smaragd-Türkis -> Mint-Limetten-Glow.
@@ -913,7 +932,7 @@ static BodyFragmentOut bodyShade(BodyVaryings in, constant BodyUniforms &U, dept
     float rimSoft = pow(thin, 2.35), rimHot = pow(thin, 5.0);
     float rimUp = .64 + .36 * clamp(dot(normalize(n.xy + float2(1e-4)), rimDir), -1., 1.);
     {
-        float3 rimCol = uId == 3 ? float3(3.45, 1.52, .32) : uId == 2 ? float3(3.05, 2.60, 1.30)
+        float3 rimCol = OWNCOLOR ? U.own[8].xyz : uId == 3 ? float3(3.45, 1.52, .32) : uId == 2 ? float3(3.05, 2.60, 1.30)
                       : uId == 0 ? float3(.65, 3.20, 2.10) : uId == 4 ? float3(2.10, 3.40, .30)
                       : uId == 5 ? float3(3.60, .95, 2.10) : float3(.58, 2.38, 3.68);
         c += rimCol * (rimSoft * .15 + rimHot * .58) * rimUp * mix(.52 * ambient, 1., shSoft) * diffuseFill;
@@ -937,8 +956,10 @@ static BodyFragmentOut bodyShade(BodyVaryings in, constant BodyUniforms &U, dept
         float pulse = .88 + .12 * sin(uTime * 8.7) * sin(uTime * 3.1 + 1.);
         // Gesättigtes Wut-Rot (eher dunkel gehalten, damit es nach ACES rot bleibt und nicht ins Rosa kippt).
         // Lava ist schon rot: dort ein tieferes Karmin mit gelb-weißer Glut.
-        float3 hotCore = uId == 3 ? float3(.62, .0030, .0110) : float3(.95, .0060, .0030);
-        float3 hotLit  = uId == 3 ? float3(1.30, .0110, .0250) : float3(1.85, .0300, .0080);
+        float3 hotCore = OWNCOLOR ? mix(float3(.95, .0060, .0030), float3(.62, .0030, .0110), U.own[1].w)
+                       : uId == 3 ? float3(.62, .0030, .0110) : float3(.95, .0060, .0030);
+        float3 hotLit  = OWNCOLOR ? mix(float3(1.85, .0300, .0080), float3(1.30, .0110, .0250), U.own[1].w)
+                       : uId == 3 ? float3(1.30, .0110, .0250) : float3(1.85, .0300, .0080);
         float3 angerCol = mix(hotCore * (.40 + .60 * shSoft), hotLit, clamp(.62 * wrap + .22 * dome + .16 * fres, 0., 1.));
         if (BELLY) angerCol = submerged(angerCol, layer);
         angerCol += float3(.80, .10, .03) * satin + float3(.95, .26, .09) * coat;
@@ -951,9 +972,14 @@ static BodyFragmentOut bodyShade(BodyVaryings in, constant BodyUniforms &U, dept
             float mid = 4. * heat * (1. - heat);
             float l = dot(mixed, float3(.2126, .7152, .0722));
             mixed = mix(mixed, float3(l) * float3(1.02, .94, 1.04), .45 * mid);
+        } else if (OWNCOLOR) {
+            float mid = 4. * heat * (1. - heat);
+            float l = dot(mixed, float3(.2126, .7152, .0722));
+            mixed = mix(mixed, float3(l) * float3(1.02, .94, 1.04), .45 * mid * U.own[2].w);
         }
         c = mixed;
-        float3 rimHotCol = uId == 3 ? float3(3.9, 1.9, .45) : float3(3.4, .55, .08);
+        float3 rimHotCol = OWNCOLOR ? mix(float3(3.4, .55, .08), float3(3.9, 1.9, .45), U.own[1].w)
+                         : uId == 3 ? float3(3.9, 1.9, .45) : float3(3.4, .55, .08);
         c += rimHotCol * (rimSoft * .22 + rimHot * .95) * heat * pulse;
     }
     // LAB (23.11.2026): beim "Aha!" wird die Figur NICHT mehr aufgehellt – nur Nicken und Funke bleiben.
@@ -993,16 +1019,16 @@ constexpr sampler bgSampler(coord::normalized, address::clamp_to_edge, filter::l
 struct JellyOut { float3 hdr; float alpha; };
 
 /// Volumenfarbe des klassischen Gels ohne Satin, Klarlack und Gesicht.
-template <bool ADJUSTABLE>
+template <bool ADJUSTABLE, bool OWNCOLOR = false>
 static float3 classicGelHDR(BodyVaryings in, constant BodyUniforms &U, depth2d<float> shadowMap) {
     BodyFragmentOut o;
     if (U.light[3].w > 0.f) {
-        o = bodyShade<true, false, true, ADJUSTABLE>(in, U, shadowMap, U.light[0].xyz, U.light[1].xyz, U.light[4].xyz, U.light[2].xy, U.light[2].zw,
+        o = bodyShade<true, false, true, ADJUSTABLE, false, OWNCOLOR>(in, U, shadowMap, U.light[0].xyz, U.light[1].xyz, U.light[4].xyz, U.light[2].xy, U.light[2].zw,
                             U.light[3].x, U.light[3].yz);
     } else {
         const float3 LD = float3(-0.3197922, 0.5796234, 0.7495130);
         const float3 L_COAT = float3(-0.2182179, 0.7201190, 0.6581805);
-        o = bodyShade<false, false, true, ADJUSTABLE>(in, U, shadowMap, LD, L_COAT, LD, float2(-.35, .94), float2(0., 1.), 0.f, LD.xy / LD.z);
+        o = bodyShade<false, false, true, ADJUSTABLE, false, OWNCOLOR>(in, U, shadowMap, LD, L_COAT, LD, float2(-.35, .94), float2(0., 1.), 0.f, LD.xy / LD.z);
     }
     return o.color.rgb / max(U.misc.y, 1e-6);
 }
@@ -1021,7 +1047,7 @@ static float windowLobe(float3 reflected, float3 targetNormal, float2 flank, flo
     return smoothstep(0., .42, facing) * (1. - smoothstep(.40, 1.0 + softness, d)) * (.72 + .28 * exp(-dot(q, q)));
 }
 
-template <bool ADJUSTABLE, bool BELLY>
+template <bool ADJUSTABLE, bool BELLY, bool OWNCOLOR = false>
 static JellyOut jellyShade(JellyVaryings in, constant BodyUniforms &U, depth2d<float> shadowMap, texture2d<float> bgTex, float4 layer) {
     constexpr float3 Y(.2126, .7152, .0722);
     const float3 V(0., 0., 1.);
@@ -1041,9 +1067,10 @@ static JellyOut jellyShade(JellyVaryings in, constant BodyUniforms &U, depth2d<f
                        bgTex.sample(bgSampler, uv + shift * (1. - dispersion), level(lod)).b);
     BodyVaryings body = {in.position, in.world, n, in.paint, in.front, in.axial, in.wave, in.strain};
     BezelLight bezel = sceneBezel<ADJUSTABLE>(in.world, n, U, U.light[3].yz);
-    float3 gel = max(classicGelHDR<ADJUSTABLE>(body, U, shadowMap), 0.);
+    float3 gel = max(classicGelHDR<ADJUSTABLE, OWNCOLOR>(body, U, shadowMap), 0.);
     int pigment = int(U.ids.x + .5);
-    float3 absorption = pigment == 0 ? float3(3.7, .60, .80) :
+    float3 absorption = OWNCOLOR ? U.own[11].xyz :
+                        pigment == 0 ? float3(3.7, .60, .80) :
                         pigment == 1 ? float3(4.3, 2.4, .24) :
                         pigment == 2 ? float3(.18, .85, 4.0) :
                         pigment == 4 ? float3(1.70, .42, 4.2) :
@@ -1079,7 +1106,7 @@ static JellyOut jellyShade(JellyVaryings in, constant BodyUniforms &U, depth2d<f
     float excitation = smoothstep(.46, .89, dot(n, keyLight));
     float peak = max(pigmentHDR.r, max(pigmentHDR.g, pigmentHDR.b));
     float3 spectrum = pigmentHDR / max(.01, peak);
-    float fluorescentGain = (pigment == 0 || pigment == 4 || pigment == 5) ? 3.40 : (pigment == 1 ? 1.50 : 2.25);
+    float fluorescentGain = OWNCOLOR ? U.own[11].w : (pigment == 0 || pigment == 4 || pigment == 5) ? 3.40 : (pigment == 1 ? 1.50 : 2.25);
     emission += spectrum * spectrum * excitation * inside * fluorescentGain * (.55 + .45 * 1.17);
     if (pigment == 3) {
         emission.g *= 1. - .43 * field;
@@ -1103,6 +1130,11 @@ static JellyOut jellyShade(JellyVaryings in, constant BodyUniforms &U, depth2d<f
     if (pigment == 1) {
         float excess = max(volume.b - 1.75, 0.);
         volume.b = min(volume.b, 1.75) + excess / (1. + 1.45 * excess);
+    }
+    // Eigene Farbe (auch Weiß und Pastell): jeden Kanal oberhalb der Bloom-Schwelle weich rollen, Farbton bleibt.
+    if (OWNCOLOR) {
+        float3 excess = max(volume - 1.75, 0.);
+        volume = min(volume, 1.75) + excess / (1. + 1.45 * excess);
     }
 
     if (BELLY) volume = submerged(volume, layer * float4(.80 + .20 * transmission, 1.));
@@ -1134,9 +1166,9 @@ static JellyOut jellyShade(JellyVaryings in, constant BodyUniforms &U, depth2d<f
     float3 radiance = volume + faceSafe * (rim * bezel.ambient + coating * bezel.direct);
     return {mix(max(radiance, 0.), float3(.00012, .00015, .00030), faceMask(body, U)), 1.};
 }
-template <bool ADJUSTABLE, bool BELLY = false>
+template <bool ADJUSTABLE, bool BELLY = false, bool OWNCOLOR = false>
 static BodyFragmentOut jellyFragment(JellyVaryings in, constant BodyUniforms &U, depth2d<float> shadowMap, texture2d<float> bgTex, float4 layer = 0.) {
-    JellyOut j = jellyShade<ADJUSTABLE, BELLY>(in, U, shadowMap, bgTex, layer);
+    JellyOut j = jellyShade<ADJUSTABLE, BELLY, OWNCOLOR>(in, U, shadowMap, bgTex, layer);
     BodyFragmentOut o;
     o.color = float4(max(j.hdr, float3(0.)) * U.misc.y * j.alpha, j.alpha);
     o.phase = float4(1., 0., 0., 0.);
@@ -1226,6 +1258,8 @@ static void paletteLight(thread GelPalette &P, constant BodyUniforms &U) {
     P.lDome = U.light[3].x;
 }
 
+static void heatPalette(thread GelPalette &P, float hot);
+
 static GelPalette gelPalette(int uId, float hot) {
     GelPalette P;
     if (uId == 0) {
@@ -1247,6 +1281,12 @@ static GelPalette gelPalette(int uId, float hot) {
         P.deep = float3(2.20, .040, .0035); P.mid = float3(3.38, .156, .0090); P.glow = float3(3.58, .295, .024);
         P.spec = float3(2.00, .70, .25); P.coat = float3(2.40, 1.20, .55); P.rim = float3(3.45, 1.52, .32);
     }
+    heatPalette(P, hot);
+    return P;
+}
+
+/// Wut-Glut der Symbole: mischt die Palette mit `hot` (0..1) ins glühende Rot.
+static void heatPalette(thread GelPalette &P, float hot) {
     if (hot > 0.) {
         GelPalette H;
         H.deep = float3(.70, .004, .002); H.mid = float3(1.60, .022, .006); H.glow = float3(2.60, .200, .030);
@@ -1254,6 +1294,14 @@ static GelPalette gelPalette(int uId, float hot) {
         P.deep = mix(P.deep, H.deep, hot); P.mid = mix(P.mid, H.mid, hot); P.glow = mix(P.glow, H.glow, hot);
         P.spec = mix(P.spec, H.spec, hot); P.coat = mix(P.coat, H.coat, hot); P.rim = mix(P.rim, H.rim, hot);
     }
+}
+
+/// Eigene Farbe (nur SUPERBUBBLE_CUSTOM_PASS): Symbol-Palette aus U.own.
+static GelPalette ownPalette(constant BodyUniforms &U, float hot) {
+    GelPalette P;
+    P.deep = U.own[0].xyz; P.mid = U.own[1].xyz; P.glow = U.own[2].xyz;
+    P.spec = U.own[9].xyz; P.coat = U.own[10].xyz; P.rim = U.own[8].xyz;
+    heatPalette(P, hot);
     return P;
 }
 
@@ -1361,7 +1409,8 @@ struct SymbolFragmentOut {
     float4 phase [[color(1)]];
 };
 
-fragment SymbolFragmentOut symbol_fs(SymbolVaryings in [[stage_in]], constant BodyUniforms &U [[buffer(1)]]) {
+template <bool OWNCOLOR>
+static SymbolFragmentOut symbolShade(SymbolVaryings in, constant BodyUniforms &U) {
     float2 p = in.world;
     float R = max(U.sym.z, .05);
     float2 a = U.sym.xy;
@@ -1374,7 +1423,7 @@ fragment SymbolFragmentOut symbol_fs(SymbolVaryings in [[stage_in]], constant Bo
     float px = max(fwidth(p.x), 1e-4);
     float3 colP = float3(0.);
     float alpha = 0.;
-    GelPalette P = gelPalette(uId, 0.);
+    GelPalette P = OWNCOLOR ? ownPalette(U, 0.) : gelPalette(uId, 0.);
     paletteLight(P, U);
     // LAB Positionen: Lage der Symbole zur freien, zur Bildmitte gerichteten Seite gespiegelt (m = ±1 je Achse);
     // die Formen selbst bleiben aufrecht und lesbar (Fragezeichen nie gespiegelt).
@@ -1399,7 +1448,7 @@ fragment SymbolFragmentOut symbol_fs(SymbolVaryings in [[stage_in]], constant Bo
     // Wut: heiße Dampf-Bläschen steigen vom Kopf auf, dazu eine pulsierende Comic-Ader schräg rechts über dem Kopf.
     float angerSym = smoothstep(.30, .55, anger);
     if (angerSym > .001) {
-        GelPalette H = gelPalette(uId, 1.);
+        GelPalette H = OWNCOLOR ? ownPalette(U, 1.) : gelPalette(uId, 1.);
         paletteLight(H, U);
         // LAB Positionen: eigene waagrechte Seite (an den Seitenmitten zur Bildmitte), Dampf dort zusätzlich zur Mitte versetzt.
         float2 mA = float2(U.pose.z, m.y);
@@ -1473,6 +1522,10 @@ fragment SymbolFragmentOut symbol_fs(SymbolVaryings in [[stage_in]], constant Bo
     o.color = float4(colP / alpha * uEncode, alpha);
     o.phase = float4(1., 0., 0., 0.);
     return o;
+}
+
+fragment SymbolFragmentOut symbol_fs(SymbolVaryings in [[stage_in]], constant BodyUniforms &U [[buffer(1)]]) {
+    return symbolShade<false>(in, U);
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -1557,3 +1610,55 @@ fragment float4 final_optik_fs(QuadOut in [[stage_in]],
     float a = blobMask * opacity * (1.0 - 0.40 * peek);
     return float4(col * a, a);
 }
+
+// ---------------------------------------------------------------------------------------------
+// Eigene Farbe (Farb-ID 6): eigene Metal-Kompilationseinheit (der Renderer übersetzt sie nur bei Bedarf mit
+// SUPERBUBBLE_CUSTOM_PASS). So teilen die Pipelines der 6 festen Farben keine Arithmetik mit diesen Einstiegen und
+// bleiben bitgleich. Rahmenschatten: ADJUSTABLE = true deckt Standard und Variante B zur Laufzeit ab (U.bezel.w).
+// ---------------------------------------------------------------------------------------------
+#ifdef SUPERBUBBLE_CUSTOM_PASS
+fragment BodyFragmentOut body_custom_fs(BodyVaryings in [[stage_in]],
+                                        constant BodyUniforms &U [[buffer(1)]],
+                                        depth2d<float> shadowMap [[texture(0)]]) {
+    if (U.light[3].w > 0.f) {
+        return bodyShade<true, true, false, true, false, true>(in, U, shadowMap, U.light[0].xyz, U.light[1].xyz, U.light[4].xyz,
+                                                               U.light[2].xy, U.light[2].zw, U.light[3].x, U.light[3].yz);
+    }
+    const float3 LD = float3(-0.3197922, 0.5796234, 0.7495130);
+    const float3 L_COAT = float3(-0.2182179, 0.7201190, 0.6581805);
+    return bodyShade<false, true, false, true, false, true>(in, U, shadowMap, LD, L_COAT, LD, float2(-.35, .94), float2(0., 1.), 0.f, LD.xy / LD.z);
+}
+
+fragment BodyFragmentOut body_custom_belly_fs(BodyVaryings in [[stage_in]],
+                                              constant BodyUniforms &U [[buffer(1)]],
+                                              depth2d<float> shadowMap [[texture(0)]],
+                                              constant BellyUniforms &B [[buffer(2)]], texture2d<float> bellyTex [[texture(2)]]) {
+    float4 layer = bellyLayer(in.world, in.normal, B, bellyTex);
+    if (U.light[3].w > 0.f) {
+        return bodyShade<true, true, false, true, true, true>(in, U, shadowMap, U.light[0].xyz, U.light[1].xyz, U.light[4].xyz,
+                                                              U.light[2].xy, U.light[2].zw, U.light[3].x, U.light[3].yz, layer);
+    }
+    const float3 LD = float3(-0.3197922, 0.5796234, 0.7495130);
+    const float3 L_COAT = float3(-0.2182179, 0.7201190, 0.6581805);
+    return bodyShade<false, true, false, true, true, true>(in, U, shadowMap, LD, L_COAT, LD, float2(-.35, .94), float2(0., 1.), 0.f, LD.xy / LD.z, layer);
+}
+
+fragment BodyFragmentOut body_jelly_custom_fs(JellyVaryings in [[stage_in]],
+                                              constant BodyUniforms &U [[buffer(1)]],
+                                              depth2d<float> shadowMap [[texture(0)]],
+                                              texture2d<float> bgTex [[texture(1)]]) {
+    return jellyFragment<true, false, true>(in, U, shadowMap, bgTex);
+}
+
+fragment BodyFragmentOut body_jelly_custom_belly_fs(JellyVaryings in [[stage_in]],
+                                                    constant BodyUniforms &U [[buffer(1)]],
+                                                    depth2d<float> shadowMap [[texture(0)]],
+                                                    texture2d<float> bgTex [[texture(1)]],
+                                                    constant BellyUniforms &B [[buffer(2)]], texture2d<float> bellyTex [[texture(2)]]) {
+    return jellyFragment<true, true, true>(in, U, shadowMap, bgTex, bellyLayer(in.world, in.skinNormal, B, bellyTex));
+}
+
+fragment SymbolFragmentOut symbol_custom_fs(SymbolVaryings in [[stage_in]], constant BodyUniforms &U [[buffer(1)]]) {
+    return symbolShade<true>(in, U);
+}
+#endif
