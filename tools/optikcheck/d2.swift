@@ -64,14 +64,14 @@ func checkD2(referenceURL: URL) {
     }
     let probe = makeSim(.obenMitte, notch: 186)
     let manual = RenderOptics(jellyStrength: 0.79, bezelShadow: .init(strength: 0.75, softness: 0.46, depth: 1.25))
-    let standard = render(rNew, probe, color: 3)
-    let sliders = render(rNew, probe, color: 3, optics: manual)
+    let factory = bitEqualPair("D2 Werkseinstellung = Regler", { render(rNew, probe, color: 3) }, { render(rNew, probe, color: 3, optics: manual) })
+    let standard = factory.a
     let legacy = render(rNew, probe, color: 3, optics: RenderOptics(bezelShadow: .legacyVariantB))
     let different = stride(from: 0, to: standard.raw.count, by: 4).filter {
         standard.raw[$0..<($0 + 4)] != legacy.raw[$0..<($0 + 4)]
     }.count
     check("Werkseinstellung bitgleich zu manuellen Reglern, Schatten sichtbar geändert",
-          standard.raw == sliders.raw && different > 0 && standard.hdrBad == 0 && edgeStats(standard, ref: legacy).outside == 0,
+          factory.equal && different > 0 && standard.hdrBad == 0 && edgeStats(standard, ref: legacy).outside == 0,
           "\(different) abweichende Pixel gegenüber Variante B")
     for (config, flag) in [(BezelShadowConfig.standard, Float(1)), (.legacyVariantB, Float(0))] {
         var observed: Float?
@@ -92,10 +92,10 @@ func checkD2(referenceURL: URL) {
             let active = RenderOptics(jellyEnabled: jelly)
             var manualActive = manual
             manualActive.jellyEnabled = jelly
-            let standardFrame = render(rNew, sim, color: 2, optics: active, backdrop: bg)
-            let manualFrame = render(rNew, sim, color: 2, optics: manualActive, backdrop: bg)
+            let standardPair = bitEqualPair("D2 \(p.rawValue) Standard = Regler", { render(rNew, sim, color: 2, optics: active, backdrop: bg) },
+                                            { render(rNew, sim, color: 2, optics: manualActive, backdrop: bg) })
+            let standardFrame = standardPair.a
             let baseline = render(base, sim, color: 2, optics: optics, backdrop: bg)
-            let flat = render(unshadowed, sim, color: 2, optics: optics, backdrop: bg)
             let frames = options.map { config -> Frame in
                 var o = optics
                 o.bezelShadow = config
@@ -103,9 +103,14 @@ func checkD2(referenceURL: URL) {
             }
             let name = "\(p.rawValue) \(jelly ? "F3" : "Gel")"
             check("D2 \(name): neuer Standard bitgleich zu Reglern, 0 NaN/Inf und 0 Außenpixel",
-                  standardFrame.raw == manualFrame.raw && standardFrame.hdrBad == 0 && edgeStats(standardFrame, ref: baseline).outside == 0)
-            check("D2 \(name): Variante B bitgleich zu D1", render(rNew, sim, color: 2, optics: optics, backdrop: bg).raw == baseline.raw)
-            check("D2 \(name): Aus bitgleich zur schattenfreien D1-Referenz", frames[0].raw == flat.raw)
+                  standardPair.equal && standardFrame.hdrBad == 0 && edgeStats(standardFrame, ref: baseline).outside == 0)
+            check("D2 \(name): Variante B bitgleich zu D1", bitEqualPair("D2 \(name) Variante B", { render(rNew, sim, color: 2, optics: optics, backdrop: bg) },
+                                                                      { render(base, sim, color: 2, optics: optics, backdrop: bg) }).equal)
+            var offOptics = optics
+            offOptics.bezelShadow = options[0]
+            check("D2 \(name): Aus bitgleich zur schattenfreien D1-Referenz",
+                  bitEqualPair("D2 \(name) Aus", { render(rNew, sim, color: 2, optics: offOptics, backdrop: bg) },
+                               { render(unshadowed, sim, color: 2, optics: optics, backdrop: bg) }).equal)
             check("D2 \(name): 0 NaN/Inf, 0 Außenpixel", frames.allSatisfy { $0.hdrBad == 0 && edgeStats($0, ref: baseline).outside == 0 })
             let lum = frames.map { bandLuma($0, position: p, band: 50) }
             check("D2 \(name): Stärke 0/0,75/1,5 zunehmend dunkler", lum[0] > lum[1] && lum[1] > lum[2], lum.prefix(3).map(f3).joined(separator: " / "))

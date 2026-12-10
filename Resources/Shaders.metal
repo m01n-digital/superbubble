@@ -1662,3 +1662,583 @@ fragment SymbolFragmentOut symbol_custom_fs(SymbolVaryings in [[stage_in]], cons
     return symbolShade<true>(in, U);
 }
 #endif
+
+// ---------------------------------------------------------------------------------------------
+// Freie 3D-Stile (Etappe 1): eigene Metal-Kompilationseinheit (der Renderer übersetzt sie nur bei Bedarf mit
+// SUPERBUBBLE_EMPTY_PASS + SUPERBUBBLE_FREE_PASS). Kein Einstieg oberhalb dieses Blocks wird verändert oder mitbenutzt;
+// alle Namen tragen das Präfix fb/Free/free_. Port der WebGL2-Prototypen (nur gelesen):
+//   Prototyp 1 (metaball-vorschlag.html): 0 Neon-Gel, 1 Lichtbrechung (Raymarching, OKLCh-Mischung, HDR-Bloom, ACES)
+//   Prototyp 2 (metaball-referenzen.html): 2 Samt-Stern, 3 Beeren-Cluster, 4 Samt-Blume mit Gesicht (Anzeigewerte)
+// Pässe: free_scene_fs (RGBA16F, vormultipliziert) -> free_bloom_down_fs/free_bloom_up_fs (nur 0/1) -> free_final_fs.
+// Außerhalb der Silhouette ist RGBA streng 0.
+// ---------------------------------------------------------------------------------------------
+#ifdef SUPERBUBBLE_FREE_PASS
+#define FB_MAX_BALLS 20
+
+struct FreeBubbleUniforms {
+    float4 balls[FB_MAX_BALLS];    // xyz Kugelmitte (Welt), w größte Halbachse (0 = aus)
+    float4 radii[FB_MAX_BALLS];    // xyz Halbachsen, w stabiler Material-Index
+    float4 colors[FB_MAX_BALLS];   // xyz OKLab, w Leuchtkraft
+    float4 palette[5];             // lineares sRGB (Rolle je Stil)
+    float4 view;                   // xy Figurmitte (Zielpixel, Ursprung oben links), z Pixel je Welteinheit, w Zeit
+    float4 shape;                  // x smin-k, y Farbschärfe, z Kräusel-Amplitude, w Grenzradius
+    float4 mood;                   // x Hitze, y Pegel, z Höhen, w Präsenz
+    float4 mode;                   // x Variante, y Kugelanzahl, z Gesichts-Kugel (-1), w Vorderlippe (-1)
+    float4 face;                   // x Mund, y Lidschlag, z Flüstern, w Nachdenken
+    float4 gaze;                   // xy Blick, z Stille, w Flüster-Schimmer (kühler, gedämpfter Glanz)
+    float4 backdrop;               // xy UV-Ursprung, zw UV-Größe
+    float4 target;                 // xy Zielgröße (Pixel), z Hintergrund vorhanden, w frei
+    // 0.4.2: Klangfarbe (identisch zu FreeBubbleUniforms in FreeBubbleSim.swift)
+    float4 timbre;                 // x Zischen, y Schwerpunkt −1 dunkel … +1 hell, z Plosiv-Blitz, w Flachheit
+    float4 vowel;                  // x Offenheit (A), y Helligkeit (I/E), z Stimmhöhe −1..+1, w Dunkel (U/O)
+    float4 ripple;                 // x Zisch-Phase, y Stoßwellen-Radius (Welt), z Stoßwellen-Amplitude, w Raymarch-Schrittfaktor
+    float4 axes[FB_MAX_BALLS];     // xyz Streckachse, w Streckfaktor ≥ 1 (1 = Ellipsoid)
+};
+
+struct FreeBloomUniforms {
+    float4 sizes;                  // xy Quell-Texel (1/Größe), zw Zielgröße
+    float4 params;                 // x Schwelle, y 1 = erster Schritt (mit Schwelle), zw frei
+};
+
+struct FreeFinalUniforms {
+    float4 size;                   // xy Zielgröße, zw frei
+    float4 params;                 // x Bloom-Stärke, y Belichtung, z 1 = HDR (ACES + Gamma), 0 = Anzeigewerte
+};
+
+struct FreeQuadOut {
+    float4 position [[position]];
+};
+
+constant float FB_CAM_Z = 7.0;
+constant float FB_RIP_F = 10.0;      // Grund-Kräuseln (ruhig); Zischen steigert auf 12
+constant float FB_SHOCK_W = 0.16;    // Breite der Stoßwellen-Front (Welt)
+constexpr sampler fbSampler(coord::normalized, address::clamp_to_edge, filter::linear, mip_filter::linear);
+
+vertex FreeQuadOut free_quad_vs(uint vid [[vertex_id]]) {
+    FreeQuadOut o;
+    float2 p = float2(float((vid << 1) & 2), float(vid & 2));
+    o.position = float4(p * 2. - 1., 0., 1.);
+    return o;
+}
+
+static float fbSat(float v) { return clamp(v, 0.0, 1.0); }
+static float fbLuma(float3 c) { return dot(c, float3(0.2126, 0.7152, 0.0722)); }
+static float3 fbHueOf(float3 c) { return c / max(max(c.r, max(c.g, c.b)), 1e-4); }
+static float3 fbToDisplay(float3 lin) {
+    float3 c = clamp(lin, 0.0, 1.0);
+    return select(1.055 * pow(c, float3(1.0 / 2.4)) - 0.055, c * 12.92, c <= 0.0031308);
+}
+
+// ---- Signed Distance: Ellipsoide (0.4.2: optional entlang einer Achse gestreckt), polynomiales smin, Kräuseln ----
+/// Streckung um den Faktor s entlang der Einheitsachse a: Koordinate entlang a wird um 1/s gestaucht (Form wird länger).
+/// Rückgabe: Anteil (1 − 1/s), 0 = keine Streckung (dann exakt das bisherige Ellipsoid).
+static float fbStretch(float4 ax) { return ax.w > 1.0001 ? 1.0 - 1.0 / ax.w : 0.0; }
+
+static float fbBall(float3 p, float4 b, float4 r, float4 ax) {
+    float3 v = p - b.xyz;
+    float sa = fbStretch(ax);
+    v -= ax.xyz * (dot(v, ax.xyz) * sa);
+    float3 q = v / r.xyz;
+    return (length(q) - 1.0) * min(r.x, min(r.y, r.z));
+}
+
+/// Oberflächen-Auslenkung: Kräuseln mit Ortsfrequenz 10 bis 12 und fortlaufender Zisch-Phase,
+/// dazu eine von innen nach außen laufende radiale Druckwelle (Plosive).
+/// Negativ = Haut wölbt sich nach außen. Beim Zischen wird das Kräuseln einseitig (nur Buckel nach außen, a·(½s − ½) statt a·s):
+/// es kann Flächen dann nur erweitern, nie Lücken oder Löcher aufreißen. fbRippleG ist der exakte Gradient von fbRippleV.
+static float fbRippleV(float3 p, constant FreeBubbleUniforms &U) {
+    float v = 0.0;
+    float a = U.shape.z;
+    if (a > 0.0) {
+        float t = U.view.w, F = mix(FB_RIP_F, 12.0, clamp(U.timbre.x, 0.0, 1.0)), hp = U.ripple.x;
+        float3 ph = p * F + float3(t * 3.1 + hp, -t * 2.3 - hp * 0.75, t * 1.7 + hp * 0.5);
+        float hs = clamp(U.timbre.x, 0.0, 1.0);
+        float sv = sin(ph.x) * sin(ph.y) * sin(ph.z);
+        v += a * (mix(1.0, 0.5, hs) * sv - 0.5 * hs);
+    }
+    float A = U.ripple.z;
+    if (A > 0.0) {
+        float x = (length(p) - U.ripple.y) / FB_SHOCK_W;
+        v -= A * exp(-x * x);
+    }
+    return v;
+}
+
+static float3 fbRippleG(float3 p, constant FreeBubbleUniforms &U) {
+    float3 g = float3(0.0);
+    float a = U.shape.z;
+    if (a > 0.0) {
+        float t = U.view.w, F = mix(FB_RIP_F, 12.0, clamp(U.timbre.x, 0.0, 1.0)), hp = U.ripple.x;
+        float3 ph = p * F + float3(t * 3.1 + hp, -t * 2.3 - hp * 0.75, t * 1.7 + hp * 0.5);
+        float3 s = sin(ph), c = cos(ph);
+        g += a * mix(1.0, 0.5, clamp(U.timbre.x, 0.0, 1.0)) * F * float3(c.x * s.y * s.z, s.x * c.y * s.z, s.x * s.y * c.z);
+    }
+    float A = U.ripple.z;
+    if (A > 0.0) {
+        float r = max(length(p), 1e-5);
+        float x = (r - U.ripple.y) / FB_SHOCK_W;
+        g += A * exp(-x * x) * (2.0 * x / FB_SHOCK_W) * (p / r);
+    }
+    return g;
+}
+
+static float fbField(float3 p, constant FreeBubbleUniforms &U) {
+    float k = max(U.shape.x, 1e-4);
+    float d = 1e5;
+    int n = int(U.mode.y);
+    for (int i = 0; i < FB_MAX_BALLS; i++) {
+        if (i >= n) break;
+        float4 b = U.balls[i];
+        if (b.w <= 0.0) continue;
+        float di = fbBall(p, b, U.radii[i], U.axes[i]);
+        float h = clamp(0.5 + 0.5 * (di - d) / k, 0.0, 1.0);
+        d = mix(di, d, h) - k * h * (1.0 - h);
+    }
+    return d;
+}
+
+/// Feld samt Auslenkung (überall exakt; die Steilheit des Kräuselns fängt der Schrittfaktor U.ripple.w ab).
+static float fbMap(float3 p, constant FreeBubbleUniforms &U) {
+    return fbField(p, U) + fbRippleV(p, U);
+}
+
+struct FbSurface { float3 n; int id; float gap; };
+
+/// Normale (analytischer smin-Gradient), nächste Kugel und Abstand zur zweitnächsten (Kontakt-Kehlen).
+static FbSurface fbSurface(float3 p, constant FreeBubbleUniforms &U) {
+    float k = max(U.shape.x, 1e-4);
+    float d = 1e5, first = 1e5, second = 1e5;
+    float3 g = float3(0.0, 1.0, 0.0);
+    int id = 0;
+    int n = int(U.mode.y);
+    for (int i = 0; i < FB_MAX_BALLS; i++) {
+        if (i >= n) break;
+        float4 b = U.balls[i];
+        if (b.w <= 0.0) continue;
+        float4 r = U.radii[i], ax = U.axes[i];
+        float sa = fbStretch(ax);
+        float3 w0 = p - b.xyz;
+        float3 v = (w0 - ax.xyz * (dot(w0, ax.xyz) * sa)) / r.xyz;
+        float lv = max(length(v), 1e-5);
+        float mr = min(r.x, min(r.y, r.z));
+        float di = (lv - 1.0) * mr;
+        if (di < first) { second = first; first = di; id = i; } else { second = min(second, di); }
+        float h = clamp(0.5 + 0.5 * (di - d) / k, 0.0, 1.0);
+        d = mix(di, d, h) - k * h * (1.0 - h);
+        float3 gw = v / lv / r.xyz * mr;
+        gw -= ax.xyz * (dot(ax.xyz, gw) * sa);   // Gradient der gestreckten Form (symmetrische Streck-Matrix)
+        g = mix(gw, g, h);
+    }
+    g += fbRippleG(p, U);
+    FbSurface s;
+    s.n = g / max(length(g), 1e-6);
+    s.id = id;
+    s.gap = min(second - first, 8.0);
+    return s;
+}
+
+// ---- Farbe (Prototyp 1): Gewichte unabhängig von der Reihenfolge, Mischung in OKLCh -------------------
+static float3 fbOklabToLinear(float3 c) {
+    float l_ = c.x + 0.3963377774 * c.y + 0.2158037573 * c.z;
+    float m_ = c.x - 0.1055613458 * c.y - 0.0638541728 * c.z;
+    float s_ = c.x - 0.0894841775 * c.y - 1.2914855480 * c.z;
+    float l = l_ * l_ * l_, m = m_ * m_ * m_, s = s_ * s_ * s_;
+    return max(float3( 4.0767416621 * l - 3.3077115913 * m + 0.2309699292 * s,
+                      -1.2684380046 * l + 2.6097574011 * m - 0.3413193965 * s,
+                      -0.0041960863 * l - 0.7034186147 * m + 1.7076147010 * s), 0.0);
+}
+
+static float4 fbColorAt(float3 p, constant FreeBubbleUniforms &U) {
+    float sharp = U.shape.y;
+    float L = 0.0, C = 0.0, glow = 0.0, ws = 0.0;
+    float2 ab = float2(0.0);
+    int n = int(U.mode.y);
+    for (int i = 0; i < FB_MAX_BALLS; i++) {
+        if (i >= n) break;
+        float4 b = U.balls[i];
+        if (b.w <= 0.0) continue;
+        float4 r = U.radii[i];
+        float di = fbBall(p, b, r, U.axes[i]) / max(min(r.x, min(r.y, r.z)), 0.08);
+        float w = exp2(-clamp(di * sharp, -24.0, 40.0));
+        float4 c = U.colors[i];
+        L += w * c.x;
+        ab += w * c.yz;
+        C += w * length(c.yz);
+        glow += w * c.w;
+        ws += w;
+    }
+    ws = max(ws, 1e-6);
+    L /= ws; C *= 1.12 / ws; glow /= ws;
+    float la = length(ab);
+    ab = la > 1e-6 ? ab / la * C : float2(0.0);
+    return float4(fbOklabToLinear(float3(L, ab)), glow);
+}
+
+// ---- Studio-Umgebung: Softbox oben links, Streiflicht rechts, warmer Boden ----------------------------
+static float3 fbEnvStudio(float3 r) {
+    float3 c = mix(float3(0.012, 0.013, 0.018), float3(0.15, 0.16, 0.19), smoothstep(-0.5, 0.85, r.y));
+    float3 L1 = normalize(float3(-0.55, 0.62, 0.56));
+    float3 T1 = normalize(cross(L1, float3(0.0, 0.0, 1.0)));
+    float3 B1 = cross(T1, L1);
+    float f1 = dot(r, L1);
+    if (f1 > 0.0) {
+        float2 q = float2(dot(r, T1), dot(r, B1)) / f1;
+        c += float3(1.0, 0.97, 0.93) * 6.5 * smoothstep(0.46, 0.38, abs(q.x)) * smoothstep(0.30, 0.22, abs(q.y));
+    }
+    float3 L2 = normalize(float3(0.92, 0.10, 0.30));
+    float3 T2 = normalize(cross(L2, float3(0.0, 1.0, 0.0)));
+    float f2 = dot(r, L2);
+    if (f2 > 0.0) {
+        float2 q = float2(dot(r, T2), dot(r, cross(T2, L2))) / f2;
+        c += float3(0.80, 0.88, 1.0) * 2.4 * smoothstep(0.10, 0.06, abs(q.x)) * smoothstep(0.70, 0.55, abs(q.y));
+    }
+    c += float3(0.09, 0.06, 0.04) * smoothstep(-0.15, -0.9, r.y);
+    return c;
+}
+
+static float3 fbInvAces(float3 y) {
+    float3 a = 2.43 * y - 2.51;
+    float3 b = 0.59 * y - 0.03;
+    float3 c = 0.14 * y;
+    return (-b - sqrt(max(b * b - 4.0 * a * c, 0.0))) / (2.0 * a);
+}
+static float3 fbToHDR(float3 lin) { return fbInvAces(clamp(lin, 0.0, 0.90)); }
+
+/// Hintergrund hinter dem Pixel (linear). Ohne Live-Pixel: ruhiges dunkles Studio-Motiv, damit das Glas als dunkler
+/// Kristall deckend bleibt (nie eine blasse Transparenzscheibe über unverzerrtem Grund).
+static float3 fbBackdrop(float2 px, constant FreeBubbleUniforms &U, texture2d<float> bg) {
+    float2 tsz = max(U.target.xy, float2(1.0));
+    if (U.target.z > 0.5) {
+        float2 uv = (px / tsz - U.backdrop.xy) / max(U.backdrop.zw, float2(1e-4));
+        // Der gebrochene Strahl kann mehrere Hintergrundtexel je Bildpixel überstreichen.
+        return bg.sample(fbSampler, clamp(uv, float2(0.0005), float2(0.9995)), min_lod_clamp(1.0)).rgb;
+    }
+    float2 uv = px / tsz;
+    float3 c = mix(float3(0.16, 0.17, 0.20), float3(0.025, 0.028, 0.038), smoothstep(-0.1, 1.1, uv.y));
+    float2 s = (uv - float2(0.30, 0.24)) / float2(0.22, 0.12);
+    c += float3(0.55, 0.52, 0.48) * exp(-dot(s, s));
+    c += float3(0.05, 0.06, 0.08) * smoothstep(0.42, 0.5, fract(uv.x * 7.0 + uv.y * 3.0));
+    return c;
+}
+
+// ---- 0 · Neon-Gel: Pigment-Kern -> Gel-Mitte -> Glüh-Rand, Klarlack, Schlick-Fresnel ------------------
+static float3 fbShadeNeonGel(float3 p, float3 n, float3 rd, float4 col, constant FreeBubbleUniforms &U) {
+    float3 v = -rd;
+    float ndv = clamp(dot(n, v), 0.0, 1.0);
+    float3 L = normalize(float3(-0.45, 0.70, 0.55));
+    float wrap = clamp(dot(n, L) * 0.5 + 0.5, 0.0, 1.0);
+    float inner = clamp(-fbMap(p - n * 0.34, U) / 0.34, 0.0, 1.0);
+    float ao = clamp(0.35 + 0.65 * fbMap(p + n * 0.14, U) / 0.14, 0.0, 1.0);
+    float heat = U.mood.x;
+    float3 hue = fbHueOf(col.rgb);
+    hue = mix(hue, fbHueOf(hue * float3(1.0, 0.50, 0.30) + float3(0.35, 0.02, 0.0)), heat * 0.70);
+    float3 deep = pow(hue, float3(2.6)) * 0.12;
+    float3 mid  = pow(hue, float3(1.6)) * 1.0;
+    float3 glow = pow(hue, float3(1.0)) * 2.6;
+    float lit = clamp(0.62 * wrap + 0.30 * inner, 0.0, 1.0);
+    float3 body = mix(deep, mid, lit);
+    float fr = pow(1.0 - ndv, 3.0);
+    body = mix(body, glow, clamp(0.30 * fr + 0.20 * inner * inner * (0.5 + col.a) + 0.35 * heat * inner, 0.0, 1.0));
+    body += mid * pow(clamp(dot(-n, L) * 0.5 + 0.5, 0.0, 1.0), 3.0) * 0.45 * inner;
+    float bright = clamp((fbLuma(mid) - 0.15) / 0.6, 0.0, 1.0);
+    body *= mix(mix(1.0, 0.55, bright), 1.0, smoothstep(0.15, 0.75, wrap));
+    body *= mix(0.40, 1.0, ao);
+    body += glow * fr * fr * 0.9;
+    // 0.4.2 Klangfarbe: dunkel -> tiefer, satter Glut-Kern bei dunklerer Haut; hell -> Fresnel-Saum leuchtet;
+    // Zischen -> kühler Fresnel-Rand; Plosiv -> Lichtblitz aus dem Inneren
+    float dk = clamp(U.vowel.w, 0.0, 1.0), br = clamp(U.vowel.y, 0.0, 1.0), hs = clamp(U.timbre.x, 0.0, 1.0), fx = clamp(U.timbre.z, 0.0, 1.0);
+    body = mix(body, body * 0.70 + pow(hue, float3(2.0)) * 1.6 * inner * inner, 0.65 * dk);
+    body += glow * fr * 0.85 * br;
+    body += float3(0.55, 0.82, 1.15) * fr * 0.9 * hs;
+    body += glow * fx * (0.25 + 0.75 * inner) * 0.85;
+    float3 R = reflect(rd, n);
+    float F = 0.04 + 0.96 * pow(1.0 - ndv, 5.0);
+    float3 coat = fbEnvStudio(R) * (0.10 + 0.90 * F) * (1.0 + 0.6 * br);
+    float3 H = normalize(L + v);
+    coat += float3(1.0, 0.98, 0.95) * pow(max(dot(n, H), 0.0), mix(260.0, 520.0, br)) * 10.0 * (1.0 + 0.8 * br);
+    return body + coat * mix(0.8, 1.0, ao);
+}
+
+// ---- 1 · Lichtbrechung: Eintritt/Austritt brechen, Beer-Lambert über die echte Dicke, Dispersion je Kanal ----
+static float3 fbShadeGlass(float3 p, float3 n, float3 rd, float2 fc, constant FreeBubbleUniforms &U, texture2d<float> bg) {
+    float3 v = -rd;
+    float ndv = clamp(dot(n, v), 0.0, 1.0);
+    float F = 0.03 + 0.97 * pow(1.0 - ndv, 5.0);
+    float3 rdi = refract(rd, n, 1.0 / 1.335);
+    float ti = 0.03, lastT = 0.0, lastD = 0.0;
+    for (int i = 0; i < 28; i++) {
+        float dd = -fbMap(p + rdi * ti, U);
+        if (dd < 0.003) {
+            // Zwischen den letzten beiden Proben bis zur Nullstelle interpolieren.
+            if (lastD > dd) ti = clamp(ti + dd * (ti - lastT) / (lastD - dd), lastT, ti + 0.02);
+            break;
+        }
+        lastT = ti;
+        lastD = dd;
+        ti += max(dd * min(0.9, U.ripple.w), 0.02);
+    }
+    float3 pe = p + rdi * ti;
+    float3 ne = fbSurface(pe, U).n;
+    float3 midP = p + rdi * (ti * 0.5);
+    float4 cm = fbColorAt(midP, U);
+    float depthMid = clamp(-fbMap(midP, U), 0.0, 1.0);
+    float ppu = U.view.z;
+    float bgLight = U.target.z > 0.5 ? smoothstep(0.12, 0.30, fbLuma(bg.sample(fbSampler, float2(0.5), level(14.0)).rgb)) : 0.0;
+    float3 bd;
+    float opticalDepth = 1.0 - exp(-ti);
+    float dk = clamp(U.vowel.w, 0.0, 1.0), br = clamp(U.vowel.y, 0.0, 1.0), fx = clamp(U.timbre.z, 0.0, 1.0);
+    float3 etas = float3(1.335) + float3(-0.035, 0.0, 0.045) * (1.0 + 1.6 * clamp(br + fx, 0.0, 1.0));   // hell/Plosiv: stärkere Dispersion
+    for (int c = 0; c < 3; c++) {
+        float3 ro2 = refract(rdi, -ne, etas[c]);
+        // Am Grenzwinkel geht die Transmission stetig in Totalreflexion über.
+        float cosExit = max(0.0, dot(ro2, ne));
+        ro2 = mix(reflect(rdi, -ne), ro2, smoothstep(0.0, 0.12, cosExit * cosExit));
+        // Der Bildschirm liegt direkt hinter dem Gel: Der Versatz entsteht vor allem
+        // auf dem Weg im Material. Der Austrittsstrahl legt nur einen kurzen Luftweg zurück.
+        float3 entry = refract(rd, n, 1.0 / etas[c]);
+        float2 off = ppu * ((entry.xy - rd.xy) * opticalDepth + 0.018 * (ro2.xy - rd.xy));
+        bd[c] = fbBackdrop(fc + float2(off.x, -off.y), U, bg)[c];   // Welt-y nach oben, Pixel-y nach unten
+    }
+    float3 hue = fbHueOf(cm.rgb);
+    float3 absorb = (-log(clamp(hue, float3(0.06), float3(1.0))) * 0.07 + 0.005) * mix(1.0, 2.6, bgLight) * (1.0 + 1.6 * dk);   // dunkel: tiefere Absorption
+    float3 T = exp(-absorb * ti);
+    float3 col = fbToHDR((bd * 1.04 + 0.006) * T * (1.0 - 0.6 * F));
+    col += pow(hue, float3(1.4)) * smoothstep(0.25, 0.75, depthMid) * (0.015 + 0.03 * cm.a + 0.07 * U.mood.y + 0.30 * U.mood.x);
+    float caus = pow(clamp(dot(n, normalize(float3(0.45, -0.70, 0.55))), 0.0, 1.0), 5.0);
+    col += mix(hue, float3(1.0), 0.75) * caus * (0.20 + 0.22 * U.mood.y + 0.55 * br + 1.1 * fx);
+    col += pow(hue, float3(1.2)) * fx * 0.35 * smoothstep(0.1, 0.6, depthMid);   // Plosiv: Lichtblitz im Glas
+    float3 R = reflect(rd, n);
+    col += fbEnvStudio(R) * (0.05 + F * 1.6);
+    float3 L = normalize(float3(-0.45, 0.70, 0.55));
+    col += float3(1.0) * pow(max(dot(n, normalize(L + v)), 0.0), 380.0) * 12.0;
+    float edge = pow(1.0 - ndv, 4.0);
+    float edgeL = pow(1.0 - ndv, 2.2);
+    col = mix(col, col * mix(float3(0.42), pow(hue, float3(1.5)) * 0.55, 0.5), edgeL * bgLight * 0.75);
+    col += mix(pow(hue, float3(0.9)), float3(0.9), 0.35) * edge * mix(0.55, 0.22, bgLight);
+    return col;
+}
+
+// ---- Prototyp 2: Verlauf, Gesicht, Samt-Körnung -------------------------------------------------------
+static float3 fbTint(float x, float3 a, float3 b, float3 c) {
+    return mix(mix(a, b, smoothstep(0.0, 0.56, x)), c, smoothstep(0.48, 1.0, x));
+}
+static float fbDotMask(float2 p, float2 r, float aa) { return 1.0 - smoothstep(1.0 - aa, 1.0 + aa, length(p / r)); }
+static float fbHash3(float3 p) {
+    p = fract(p * 0.1031);
+    p += dot(p, p.yzx + 33.33);
+    return fract((p.x + p.y) * p.z);
+}
+
+/// Süßes 3D-Oberflächen-Gesicht der Samt-Blume (Prototyp 2), Ausdrücke als stetige Gewichte.
+static float3 fbFace(float3 base, float2 q, float texel, constant FreeBubbleUniforms &U) {
+    float heat = U.mood.x, voice = U.face.x, blink = U.face.y, whisper = U.face.z;
+    float side = q.x < 0.0 ? -1.0 : 1.0;
+    float2 a = float2(abs(q.x), q.y);
+    float2 bq = (a - float2(0.55, -0.075)) / float2(0.26, 0.22);
+    float blush = exp(-dot(bq, bq) * 1.45);
+    base = mix(base, float3(0.98, 0.255, 0.20), blush * (0.72 + 0.24 * heat));
+    float2 eye = q - float2(side * 0.365, 0.195) - U.gaze.xy;
+    float vo = clamp(U.vowel.x, 0.0, 1.0), vb = clamp(U.vowel.y, 0.0, 1.0), vd = clamp(U.vowel.w, 0.0, 1.0), vs = clamp(U.timbre.x, 0.0, 1.0);
+    float pitchUp = clamp(U.vowel.z, -1.0, 1.0);
+    float2 er = float2(0.081, 0.109 * mix(1.0, 0.50, whisper) * (1.0 - 0.91 * blink) * (1.0 + 0.22 * max(pitchUp, 0.0) - 0.12 * max(-pitchUp, 0.0)));   // Flüstern: halb geschlossen; Stimme hoch: Augen weiter
+    float aa = clamp(texel / er.x, 0.035, 0.42);
+    float disk = fbDotMask(eye, er, aa);
+    float3 iris = mix(float3(0.085, 0.056, 0.105), float3(0.24, 0.15, 0.25), fbSat(-eye.y / er.y));
+    base = mix(base, iris, disk);
+    base = mix(base, float3(1.0, 0.99, 0.92), disk * fbDotMask(eye - float2(-0.022, 0.032) * (1.0 - blink),
+                                                               float2(0.021, 0.025) * (1.0 - 0.80 * blink), aa * 1.7));
+    float2 m = q - float2(0.0, -0.17);
+    float mw = mix(0.114, 0.058, whisper) + 0.017 * heat;                  // Flüstern: kleiner, runder O-Mund
+    float mh = 0.014 + voice * 0.115 * (1.0 - 0.6 * whisper) + whisper * 0.042 + heat * 0.042;
+    // 0.4.2 Mundform je Laut: O/U rund und schmal, A breit und hoch offen, I/E breit gespannt (flach), S schmal gespannt
+    mw *= 1.0 + 0.30 * vo + 0.50 * vb - 0.42 * vd - 0.30 * vs;
+    mh = mh * (1.0 - 0.55 * vb - 0.55 * vs) + 0.070 * vo + 0.040 * vd;
+    mh = max(mh, mix(0.010, 0.62 * mw, vd));                              // O: annähernd kreisrund
+    m.y -= (0.03 + 0.035 * vb) * pow(min(abs(m.x) / mw, 1.0), 2.0);
+    float mouth = fbDotMask(m, float2(mw, mh), clamp(texel / mh, 0.035, 0.5));
+    base = mix(base, mix(float3(0.235, 0.085, 0.12), float3(0.86, 0.34, 0.36), smoothstep(0.2, 0.82, -m.y / mh) * smoothstep(0.035, 0.085, mh)), mouth);
+    float2 brow = a - float2(0.365, 0.41);
+    float line = abs(brow.y - 0.32 * brow.x);
+    base = mix(base, float3(0.45, 0.23, 0.17), heat * (1.0 - smoothstep(0.013, 0.029 + texel, line)) * (1.0 - smoothstep(0.065, 0.10, abs(brow.x))));
+    return base;
+}
+
+static float3 fbShadeReference(int variant, float3 p, float3 n, float3 rd, float px, constant FreeBubbleUniforms &U) {
+    FbSurface s = fbSurface(p, U);
+    float nz = fbSat(dot(n, -rd)), rim = 1.0 - nz;
+    float4 ball = U.balls[s.id], rad = U.radii[s.id];
+    float3 q = (p - ball.xyz) / rad.xyz;
+    float idx = rad.w;
+    float heat = U.mood.x;
+    float3 P0 = fbToDisplay(U.palette[0].rgb), P1 = fbToDisplay(U.palette[1].rgb), P2 = fbToDisplay(U.palette[2].rgb);
+    float3 P3 = fbToDisplay(U.palette[3].rgb), P4 = fbToDisplay(U.palette[4].rgb);
+    float3 light = normalize(float3(-0.43, 0.76, 0.58));
+    float diffuse = dot(n, light);
+    float contact = exp(-s.gap * (variant == 3 ? 7.0 : 10.0));
+    float spec = pow(max(0.0, dot(n, normalize(light - rd))), 12.0);
+    float3 col;
+    if (variant == 2) {   // Samt-Stern
+        float tone = fbSat(0.41 + 0.35 * p.x + 0.25 * p.y + 0.27 * nz + 0.095 * sin(p.x * 3.0 - p.y * 4.0));
+        col = fbTint(tone, P0, P1, P2);
+        col *= 0.88 + 0.135 * diffuse + 0.035 * nz;
+        float softbox = pow(max(0.0, dot(n, normalize(float3(0.48, 0.38, 0.80)))), 24.0);
+        col = mix(col, P3, 0.57 * softbox + 0.16 * spec);
+        float frontLip = 0.0;
+        int fi = int(U.mode.w);
+        if (fi >= 0 && fi < int(U.mode.y)) {
+            float3 fq = (p - U.balls[fi].xyz) / U.radii[fi].xyz;
+            frontLip = exp(-abs(length(fq.xy) - 0.975) * 26.0) * smoothstep(-0.04, 0.22, fq.z);
+        }
+        col = mix(col, P4, fbSat(0.60 * pow(rim, 2.0) + 0.54 * frontLip + 0.06 * heat));
+        col += P4 * heat * 0.16 * pow(rim, 1.5);   // Schreien: wärmeres Glühen am Rand
+    } else if (variant == 3) {   // Beeren-Cluster
+        float tone = fbSat(0.51 + 0.075 * sin(idx * 2.1) + 0.105 * p.x - 0.27 * p.y);
+        col = fbTint(tone, P0, P1, P2);
+        col *= 0.82 + 0.24 * diffuse + 0.105 * n.y;
+        col = mix(col, P3, 0.22 * spec + 0.055 * rim);
+        float cushion = fbSat(1.0 - fbMap(p + light * 0.23, U) / 0.23);
+        col *= mix(float3(1.0), P4, fbSat(0.42 * contact + 0.39 * cushion));
+        col += P3 * heat * 0.10 * pow(rim, 1.5);
+    } else {   // Samt-Blume
+        int faceId = int(U.mode.z);
+        bool isFace = faceId >= 0 && s.id == faceId;
+        float tone = fbSat(0.39 + 0.13 * sin(idx * 1.5) + 0.19 * p.x - 0.12 * p.y - 0.18 * n.y);
+        col = fbTint(tone, P0, P1, P2);
+        if (isFace) col = P3;
+        col *= 0.87 + 0.16 * diffuse + 0.035 * nz;
+        float plushAO = fbSat(1.0 - fbMap(p + light * 0.23, U) / 0.23);
+        float3 mc = mix(P1, P2, 0.5);
+        float3 contactTint = mix(float3(fbLuma(mc)), mc, 0.8) * 0.82;
+        col *= mix(float3(1.0), contactTint, 0.43 * contact + 0.18 * plushAO);
+        float fuzz = pow(rim, 1.9);
+        col = mix(col, P4, 0.30 * fuzz);
+        float grit = fbHash3(floor((p - ball.xyz) * 160.0));
+        col += (grit - 0.5) * (0.060 + 0.065 * rim) * (isFace ? 0.28 : 1.0);
+        col += P4 * heat * 0.08 * fuzz;
+        if (isFace) col = fbFace(col, q.xy, px / max(rad.x, 1e-3), U);
+    }
+    // 0.4.2 Klangfarbe: dunkel -> sattere, tiefere Samtfarbe; hell/Zischen -> betonter Samt-Rand; Plosiv -> heller Akzent am Rand
+    float dk = clamp(U.vowel.w, 0.0, 1.0), br = clamp(U.vowel.y, 0.0, 1.0), hs = clamp(U.timbre.x, 0.0, 1.0), fx = clamp(U.timbre.z, 0.0, 1.0);
+    bool faceHit = variant == 4 && int(U.mode.z) >= 0 && s.id == int(U.mode.z);
+    if (!faceHit) {
+        float l0 = fbLuma(col);
+        col = mix(float3(l0), col, 1.0 + 0.45 * dk) * (1.0 - 0.14 * dk);
+        col = mix(col, P4, fbSat((0.35 * br + 0.25 * hs) * pow(rim, 1.4)));
+        col += mix(P3, float3(1.0), 0.4) * fx * 0.30 * (0.25 + pow(rim, 1.2));
+    }
+    return clamp(col, 0.0, 1.0);
+}
+
+// ---- Szene: Raymarching des Metaball-Feldes ------------------------------------------------------------
+fragment float4 free_scene_fs(FreeQuadOut in [[stage_in]],
+                              constant FreeBubbleUniforms &U [[buffer(0)]],
+                              texture2d<float> bgTex [[texture(0)]]) {
+    float2 fc = in.position.xy;
+    float ppu = max(U.view.z, 1e-3);
+    float2 q = float2(fc.x - U.view.x, U.view.y - fc.y) / ppu;
+    float3 ro = float3(0.0, 0.0, FB_CAM_Z);
+    float3 rd = normalize(float3(q, -FB_CAM_Z));
+    float R = U.shape.w;
+    if (R <= 0.0 || U.mode.y < 0.5) return float4(0.0);
+    float bq = dot(ro, rd);
+    float disc = bq * bq - (dot(ro, ro) - R * R);
+    if (disc <= 0.0) return float4(0.0);       // Grenzkugel: alles außerhalb sofort RGBA = 0
+    float sq = sqrt(disc);
+    float t = max(-bq - sq, 0.0);
+    float tEnd = -bq + sq;
+    float pxW = 1.0 / ppu;
+    float dMin = 1e5, tMin = t;
+    bool hit = false;
+    // 0.4.2: Schrittfaktor aus der Steilheit von Kräuseln/Stoßwelle (≥ 0,55, ruhig 0,82); mehr Schritte beim Zischen
+    float stepK = U.ripple.w > 0.0 ? clamp(U.ripple.w, 0.55, 0.82) : 0.82;
+    int steps = stepK < 0.819 ? 96 + int(72.0 * (0.82 - stepK) / 0.27) : 96;
+    for (int i = 0; i < 168; i++) {
+        if (i >= steps) break;
+        float d = fbMap(ro + rd * t, U);
+        float pw = pxW * t / FB_CAM_Z;           // Weltgröße eines Pixels in dieser Tiefe
+        if (d < pw * 0.3) { hit = true; break; }
+        float ratio = d / pw;
+        if (ratio < dMin) { dMin = ratio; tMin = t; }
+        t += d * stepK;
+        if (t > tEnd) break;
+    }
+    float cov = hit ? 1.0 : 1.0 - smoothstep(0.3, 1.5, dMin);   // weicher Silhouetten-Auslauf (Kantenglättung)
+    if (cov <= 0.0) return float4(0.0);
+    float3 p = ro + rd * (hit ? t : tMin);
+    float3 n = fbSurface(p, U).n;
+    int variant = int(U.mode.x + 0.5);
+    float3 c;
+    if (variant == 0)      c = fbShadeNeonGel(p, n, rd, fbColorAt(p, U), U);
+    else if (variant == 1) c = fbShadeGlass(p, n, rd, fc, U, bgTex);
+    else                   c = fbShadeReference(variant, p, n, rd, pxW * (FB_CAM_Z - p.z) / FB_CAM_Z, U);
+    c = max(c, 0.0);
+    float wsp = clamp(U.gaze.w, 0.0, 1.0);                       // Flüstern: kühler, gedämpfter Schimmer
+    if (wsp > 0.001) {
+        float l = fbLuma(c);
+        c = mix(c, mix(float3(l), c, 0.70) * float3(0.88, 0.96, 1.08), 0.55 * wsp);
+    }
+    if (any(isnan(c)) || any(isinf(c))) c = float3(0.0);
+    return float4(c * cov, cov);   // vormultipliziert (HDR bzw. Anzeigewerte)
+}
+
+// ---- Bloom-Kette (nur Neon-Gel und Lichtbrechung) ------------------------------------------------------
+fragment float4 free_bloom_down_fs(FreeQuadOut in [[stage_in]],
+                                   constant FreeBloomUniforms &B [[buffer(0)]],
+                                   texture2d<float> src [[texture(0)]]) {
+    float2 uv = in.position.xy / max(B.sizes.zw, float2(1.0));
+    float2 t = B.sizes.xy;
+    #define FB_TAP(o) src.sample(fbSampler, uv + t * (o), level(0.0)).rgb
+    float3 a = FB_TAP(float2(-2.0, 2.0)), b = FB_TAP(float2(0.0, 2.0)), c = FB_TAP(float2(2.0, 2.0));
+    float3 d = FB_TAP(float2(-2.0, 0.0)), e = FB_TAP(float2(0.0)), f = FB_TAP(float2(2.0, 0.0));
+    float3 g = FB_TAP(float2(-2.0, -2.0)), h = FB_TAP(float2(0.0, -2.0)), i = FB_TAP(float2(2.0, -2.0));
+    float3 j = FB_TAP(float2(-1.0, 1.0)), k = FB_TAP(float2(1.0, 1.0)), l = FB_TAP(float2(-1.0, -1.0)), m = FB_TAP(float2(1.0, -1.0));
+    #undef FB_TAP
+    float3 r = e * 0.125 + (a + c + g + i) * 0.03125 + (b + d + f + h) * 0.0625 + (j + k + l + m) * 0.125;
+    if (B.params.y > 0.5) {
+        float br = max(r.r, max(r.g, r.b));
+        float knee = B.params.x * 0.5;
+        float s = clamp(br - B.params.x + knee, 0.0, 2.0 * knee);
+        s = s * s / (4.0 * knee + 1e-4);
+        r *= max(s, br - B.params.x) / max(br, 1e-4);
+    }
+    return float4(max(r, 0.0), 1.0);
+}
+
+fragment float4 free_bloom_up_fs(FreeQuadOut in [[stage_in]],
+                                 constant FreeBloomUniforms &B [[buffer(0)]],
+                                 texture2d<float> low [[texture(0)]],
+                                 texture2d<float> cur [[texture(1)]]) {
+    float2 uv = in.position.xy / max(B.sizes.zw, float2(1.0));
+    float2 t = B.sizes.xy;
+    float3 s = low.sample(fbSampler, uv, level(0.0)).rgb * 4.0;
+    s += (low.sample(fbSampler, uv + float2(t.x, 0.0), level(0.0)).rgb + low.sample(fbSampler, uv - float2(t.x, 0.0), level(0.0)).rgb +
+          low.sample(fbSampler, uv + float2(0.0, t.y), level(0.0)).rgb + low.sample(fbSampler, uv - float2(0.0, t.y), level(0.0)).rgb) * 2.0;
+    s += low.sample(fbSampler, uv + t, level(0.0)).rgb + low.sample(fbSampler, uv - t, level(0.0)).rgb +
+         low.sample(fbSampler, uv + float2(t.x, -t.y), level(0.0)).rgb + low.sample(fbSampler, uv + float2(-t.x, t.y), level(0.0)).rgb;
+    return float4(cur.sample(fbSampler, uv, level(0.0)).rgb + s / 16.0, 1.0);
+}
+
+// ---- Abschluss: ACES + Gamma (HDR-Stile) bzw. Anzeigewerte, streng vormultipliziert, 0 Außenpixel -------
+static float3 fbAces(float3 x) { return clamp((x * (2.51 * x + 0.03)) / (x * (2.43 * x + 0.59) + 0.14), 0.0, 1.0); }
+
+fragment float4 free_final_fs(FreeQuadOut in [[stage_in]],
+                              constant FreeFinalUniforms &F [[buffer(0)]],
+                              texture2d<float> scene [[texture(0)]],
+                              texture2d<float> bloom [[texture(1)]]) {
+    float2 uv = in.position.xy / max(F.size.xy, float2(1.0));
+    float4 s = scene.sample(fbSampler, uv, level(0.0));
+    float a = clamp(s.a, 0.0, 1.0);
+    if (!(a > 0.002)) return float4(0.0);      // außerhalb der Silhouette nichts (auch NaN)
+    float3 c = max(s.rgb / a, 0.0);
+    float3 col;
+    if (F.params.z > 0.5) {
+        float3 bl = max(bloom.sample(fbSampler, uv, level(0.0)).rgb, 0.0);
+        col = pow(fbAces((c + bl * F.params.x) * F.params.y), float3(1.0 / 2.2));
+    } else {
+        col = c;
+    }
+    col = clamp(col, 0.0, 1.0);
+    if (any(isnan(col)) || any(isinf(col))) return float4(0.0);
+    return float4(col * a, a);
+}
+#endif

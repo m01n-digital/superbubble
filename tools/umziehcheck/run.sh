@@ -12,7 +12,7 @@ ROOT="$(cd "$HERE/../.." && pwd)"
 WORK="${1:-/tmp/superbubble-work/umziehcheck}"
 mkdir -p "$WORK/src"
 cp "$HERE/main.swift" "$WORK/src/main.swift"   # Anweisungen auf oberster Ebene nur in main.swift erlaubt
-swiftc -O -swift-version 5 -target arm64-apple-macos14.0 "$ROOT/Sources/BubbleSim.swift" "$ROOT/Sources/L10n.swift" "$ROOT/Sources/OverlayController.swift" \
+swiftc -O -swift-version 5 -target arm64-apple-macos14.0 "$ROOT/Sources/BubbleSim.swift" "$ROOT/Sources/L10n.swift" "$ROOT/Sources/OverlayController.swift" "$ROOT/Sources/FreeBubbleStyle.swift" "$ROOT/Sources/FreeBubbleSim.swift" "$ROOT/Sources/FreeBubbleRenderer.swift" \
   "$ROOT/Sources/BubbleRenderer.swift" "$ROOT/Sources/HotkeyMonitor.swift" "$ROOT/Sources/MemoryDefaults.swift" "$WORK/src/main.swift" -o "$WORK/umziehcheck" \
   -framework Cocoa -framework Metal -framework MetalKit -framework QuartzCore
 "$WORK/umziehcheck" "$ROOT/Resources/Shaders.metal" "$WORK"

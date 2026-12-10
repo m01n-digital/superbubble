@@ -88,6 +88,7 @@
 "Die Antwort der Sprach-Engine ist nicht lesbar" = "Die Antwort der Sprach-Engine ist nicht lesbar";
 "Die Aufnahme konnte nicht gespeichert werden" = "Die Aufnahme konnte nicht gespeichert werden";
 "Die Aufnahme-Datei ist nicht lesbar" = "Die Aufnahme-Datei ist nicht lesbar";
+"Die Erkennung lief in eine Wiederholungsschleife, der Text wurde verworfen" = "Die Erkennung lief in eine Wiederholungsschleife, der Text wurde verworfen";
 "Die Figur ist in dieser Sitzung nicht verfügbar (Grafik-Fehler)." = "Die Figur ist in dieser Sitzung nicht verfügbar (Grafik-Fehler).";
 "Die geladene Datei ist unvollständig (%@ statt %@ Bytes)" = "Die geladene Datei ist unvollständig (%@ statt %@ Bytes)";
 "Die geladene Datei kann nicht gespeichert werden: %@" = "Die geladene Datei kann nicht gespeichert werden: %@";
@@ -533,3 +534,37 @@
 /* Eigene Farbe (Farbwähler) */
 "Eigene Farbe" = "Eigene Farbe";
 "Eigene Farbe frei wählen (öffnet den Farbwähler)" = "Eigene Farbe frei wählen (öffnet den Farbwähler)";
+
+/* Freie 3D-Stile (Etappe 2) */
+"Stil" = "Stil";
+"Stil, Farbe, Platz auf dem Bildschirm und Ausdruck der Figur." = "Stil, Farbe, Platz auf dem Bildschirm und Ausdruck der Figur.";
+"Klassisch" = "Klassisch";
+"Neon-Gel" = "Neon-Gel";
+"Lichtbrechung" = "Lichtbrechung";
+"Samt-Stern" = "Samt-Stern";
+"Beeren-Cluster" = "Beeren-Cluster";
+"Samt-Blume" = "Samt-Blume";
+"Frei schwebend" = "Frei schwebend";
+"Am Bildschirmrand" = "Am Bildschirmrand";
+"Freie Position der Bubble" = "Freie Position der Bubble";
+"Position zurücksetzen" = "Position zurücksetzen";
+"Klick oder Ziehen im Bild setzt die Bubble frei an ihren Platz. Auf dem Bildschirm lässt sie sich direkt mit der Maus verschieben (im Durchklick-Modus mit ⌥ Option)." = "Klick oder Ziehen im Bild setzt die Bubble frei an ihren Platz. Auf dem Bildschirm lässt sie sich direkt mit der Maus verschieben (im Durchklick-Modus mit ⌥ Option).";
+"Am echten Bildschirm testen" = "Am echten Bildschirm testen";
+"Die echte Bubble schwebt stumm an ihrer freien Position: Stil, Farbe, Größe und Ausdrücke wirken sofort, mit der Maus lässt sie sich direkt verschieben. Taucht beim Ausschalten, beim Schließen dieses Fensters oder bei einem echten Diktat wieder ab." = "Die echte Bubble schwebt stumm an ihrer freien Position: Stil, Farbe, Größe und Ausdrücke wirken sofort, mit der Maus lässt sie sich direkt verschieben. Taucht beim Ausschalten, beim Schließen dieses Fensters oder bei einem echten Diktat wieder ab.";
+"Zeigt die echte Bubble stumm an ihrer freien Position auf dem Bildschirm, damit du Stil, Farbe und Größe sofort siehst. Ohne Mikrofon, ohne Text." = "Zeigt die echte Bubble stumm an ihrer freien Position auf dem Bildschirm, damit du Stil, Farbe und Größe sofort siehst. Ohne Mikrofon, ohne Text.";
+"Frei schwebende Bubble" = "Frei schwebende Bubble";
+"Bauch-Ablage und Rahmen-Schatten sind nur bei der klassischen Rand-Bubble verfügbar." = "Bauch-Ablage und Rahmen-Schatten sind nur bei der klassischen Rand-Bubble verfügbar.";
+"1 Datei wartet sicher in der Bauch-Ablage und erscheint wieder, sobald du zu „Klassisch“ zurückwechselst." = "1 Datei wartet sicher in der Bauch-Ablage und erscheint wieder, sobald du zu „Klassisch“ zurückwechselst.";
+"%d Dateien warten sicher in der Bauch-Ablage und erscheinen wieder, sobald du zu „Klassisch“ zurückwechselst." = "%d Dateien warten sicher in der Bauch-Ablage und erscheinen wieder, sobald du zu „Klassisch“ zurückwechselst.";
+"Bauch-Ablage: 1 Datei, sichtbar im Stil „Klassisch“" = "Bauch-Ablage: 1 Datei, sichtbar im Stil „Klassisch“";
+"Bauch-Ablage: %d Dateien, sichtbar im Stil „Klassisch“" = "Bauch-Ablage: %d Dateien, sichtbar im Stil „Klassisch“";
+"Lichtbrechung auf diesem Mac" = "Lichtbrechung auf diesem Mac";
+"Mit Live-Hintergrund scheint durch die Bubble gebrochen durch, was dahinter liegt. Ohne passenden Mac oder ohne Freigabe der Bildschirmaufnahme zeigt sie den deckenden Kristall-Look." = "Mit Live-Hintergrund scheint durch die Bubble gebrochen durch, was dahinter liegt. Ohne passenden Mac oder ohne Freigabe der Bildschirmaufnahme zeigt sie den deckenden Kristall-Look.";
+"Für die echte Lichtbrechung liest Superbubble nur den Bereich direkt hinter der Bubble in Retina-Auflösung mit, solange sie zu sehen ist. Nichts wird gespeichert oder gesendet. Ohne Freigabe zeigt die Bubble den deckenden Kristall-Look. Nach dem Aktivieren in den Systemeinstellungen muss Superbubble ggf. einmal neu gestartet werden, damit macOS die Freigabe übernimmt." = "Für die echte Lichtbrechung liest Superbubble nur den Bereich direkt hinter der Bubble in Retina-Auflösung mit, solange sie zu sehen ist. Nichts wird gespeichert oder gesendet. Ohne Freigabe zeigt die Bubble den deckenden Kristall-Look. Nach dem Aktivieren in den Systemeinstellungen muss Superbubble ggf. einmal neu gestartet werden, damit macOS die Freigabe übernimmt.";
+"Live-Lichtbrechung möglich" = "Live-Lichtbrechung möglich";
+"Die Bubble bricht live, was hinter ihr liegt." = "Die Bubble bricht live, was hinter ihr liegt.";
+"Ohne Freigabe der Bildschirmaufnahme zeigt sie den deckenden Kristall-Look." = "Ohne Freigabe der Bildschirmaufnahme zeigt sie den deckenden Kristall-Look.";
+"Kristall-Look ohne Live-Hintergrund" = "Kristall-Look ohne Live-Hintergrund";
+"Live-Lichtbrechung braucht Apple Silicon mit 16 GB Arbeitsspeicher. Die Bubble zeigt hier den deckenden Kristall-Look." = "Live-Lichtbrechung braucht Apple Silicon mit 16 GB Arbeitsspeicher. Die Bubble zeigt hier den deckenden Kristall-Look.";
+"Nicht genutzt · Dieser Mac zeigt den deckenden Kristall-Look" = "Nicht genutzt · Dieser Mac zeigt den deckenden Kristall-Look";
+"Erforderlich · Ohne Freigabe zeigt die Bubble den deckenden Kristall-Look" = "Erforderlich · Ohne Freigabe zeigt die Bubble den deckenden Kristall-Look";

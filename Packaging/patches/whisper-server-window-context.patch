@@ -1,0 +1,60 @@
+diff --git a/examples/server/server.cpp b/examples/server/server.cpp
+index b745f4d..9d3f1cc 100644
+--- a/examples/server/server.cpp
++++ b/examples/server/server.cpp
+@@ -109,6 +109,7 @@ struct whisper_params {
+     bool no_context                = true;
+     bool no_language_probabilities = false;
+     bool carry_initial_prompt      = false;
++    bool window_context            = true; // false: no decoded text is carried into the next 30 s window
+ 
+     std::string language               = "en";
+     std::string prompt                 = "";
+@@ -571,6 +572,10 @@ void get_req_parameters(const Request & req, whisper_params & params)
+     {
+         params.carry_initial_prompt = parse_str_to_bool(req.get_file_value("carry_initial_prompt").content);
+     }
++    if (req.has_file("window_context"))
++    {
++        params.window_context = parse_str_to_bool(req.get_file_value("window_context").content);
++    }
+     if (req.has_file("response_format"))
+     {
+         params.response_format = req.get_file_value("response_format").content;
+@@ -950,6 +955,36 @@ int main(int argc, char ** argv) {
+             wparams.initial_prompt   = params.prompt.c_str();
+             wparams.carry_initial_prompt = params.carry_initial_prompt;
+ 
++            // window_context=false: keep the complete initial prompt in every 30 s window, but carry
++            // no decoded text from one window into the next. The library keeps
++            // min(n_prompt, n_max_text_ctx - 1) prompt tokens and fills the remaining
++            // n_max_text_ctx - 1 - n_prompt slots with text from the previous window, so
++            // n_max_text_ctx = n_prompt + 1 leaves exactly zero slots for carried text.
++            // An explicit max_context=0 (no context at all) takes precedence.
++            if (!params.window_context && params.max_context != 0) {
++                int n_prompt = 0;
++                if (!params.prompt.empty()) {
++                    std::vector<whisper_token> prompt_tokens(1024);
++                    int n = whisper_tokenize(ctx, params.prompt.c_str(), prompt_tokens.data(), (int) prompt_tokens.size());
++                    if (n < 0) {
++                        prompt_tokens.resize(-n);
++                        n = whisper_tokenize(ctx, params.prompt.c_str(), prompt_tokens.data(), (int) prompt_tokens.size());
++                    }
++                    n_prompt = n > 0 ? n : 0;
++                }
++                const int max_prompt_tokens = std::max(0, whisper_n_text_ctx(ctx)/2 - 1);
++                n_prompt = std::min(n_prompt, max_prompt_tokens);
++                if (n_prompt > 0) {
++                    wparams.n_max_text_ctx       = n_prompt + 1;
++                    wparams.carry_initial_prompt = true;
++                } else {
++                    wparams.n_max_text_ctx       = 0;
++                    wparams.carry_initial_prompt = false;
++                }
++                fprintf(stderr, "inference: window_context = false, prompt tokens = %d, n_max_text_ctx = %d\n",
++                        n_prompt, wparams.n_max_text_ctx);
++            }
++
+             wparams.greedy.best_of        = params.best_of;
+             wparams.beam_search.beam_size = params.beam_size;
+ 

@@ -489,6 +489,129 @@ final class SwatchGridView: NSView {
     }
 }
 
+// MARK: Stil-Kacheln (Etappe 2)
+
+/// Kachel eines Darstellungsstils: echte Metal-Miniatur (oder ruhiger Platzhalter, solange sie entsteht), Name und Lage.
+/// Aktiv: Akzentrahmen und leicht getönte Fläche im Apple-Stil (hell und dunkel lesbar).
+final class StyleTileView: NSView {
+    let style: FigureStyle
+    var isSelected = false { didSet { if isSelected != oldValue { needsDisplay = true; setAccessibilityValue(isSelected) } } }
+    var isEnabled = true
+    var onClick: ((FigureStyle) -> Void)?
+    var thumbnail: CGImage? { didSet { needsDisplay = true } }
+    /// Platzhalter-Farbe (Gel-Farbe), solange die Miniatur noch nicht gerendert ist.
+    var placeholderColor: NSColor = .systemOrange { didSet { if thumbnail == nil { needsDisplay = true } } }
+    static let height: CGFloat = 112
+    static let thumbSide: CGFloat = 60
+
+    init(style: FigureStyle) {
+        self.style = style
+        super.init(frame: NSRect(x: 0, y: 0, width: 140, height: StyleTileView.height))
+        setAccessibilityElement(true)
+        setAccessibilityRole(.radioButton)
+        relabel()
+    }
+    required init?(coder: NSCoder) { fatalError() }
+
+    func relabel() {
+        setAccessibilityLabel(style.label + ", " + style.placementLabel)
+        toolTip = style.label + " · " + style.placementLabel
+        needsDisplay = true
+    }
+
+    override var isFlipped: Bool { true }
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+    override func mouseDown(with event: NSEvent) { if isEnabled { onClick?(style) } }
+    override func accessibilityPerformPress() -> Bool { if isEnabled { onClick?(style) }; return true }
+
+    var thumbRect: NSRect {
+        let d = StyleTileView.thumbSide
+        return NSRect(x: (bounds.width - d) / 2, y: 9, width: d, height: d)
+    }
+
+    /// Schrift, die in die Kachelbreite passt (11,5 pt, höchstens bis 9,5 pt verkleinert).
+    func fittingFont(_ text: String, size: CGFloat, weight: NSFont.Weight) -> NSFont {
+        let avail = max(10, bounds.width - 10)
+        let w = NSAttributedString(string: text, attributes: [.font: NSFont.systemFont(ofSize: size, weight: weight)]).size().width
+        guard w > avail else { return NSFont.systemFont(ofSize: size, weight: weight) }
+        return NSFont.systemFont(ofSize: max(size - 2, (size * avail / w * 10).rounded(.down) / 10), weight: weight)
+    }
+
+    override func draw(_ dirtyRect: NSRect) {
+        let dark = SettingsStyle.isDark(effectiveAppearance)
+        let box = bounds.insetBy(dx: 1, dy: 1)
+        let path = NSBezierPath(roundedRect: box, xRadius: 10, yRadius: 10)
+        if isSelected {
+            NSColor.controlAccentColor.withAlphaComponent(dark ? 0.22 : 0.12).setFill()
+            path.fill()
+            NSColor.controlAccentColor.setStroke()
+            path.lineWidth = 2
+            path.stroke()
+        } else {
+            (dark ? NSColor.white.withAlphaComponent(0.05) : NSColor.black.withAlphaComponent(0.03)).setFill()
+            path.fill()
+            NSColor.separatorColor.setStroke()
+            path.lineWidth = 0.75
+            path.stroke()
+        }
+        let t = thumbRect
+        // dezente runde Bühne hinter der Figur (helle und dunkle Farben stehen gleich gut)
+        (dark ? NSColor.black.withAlphaComponent(0.28) : NSColor.black.withAlphaComponent(0.06)).setFill()
+        NSBezierPath(ovalIn: t.insetBy(dx: 1, dy: 1)).fill()
+        if let img = thumbnail {
+            NSGraphicsContext.current?.cgContext.interpolationQuality = .high
+            NSImage(cgImage: img, size: t.size).draw(in: t, from: .zero, operation: .sourceOver, fraction: 1, respectFlipped: true, hints: nil)
+        } else {
+            let c = placeholderColor
+            NSGradient(colors: [c.blended(withFraction: 0.45, of: .white) ?? c, c, c.blended(withFraction: 0.35, of: .black) ?? c],
+                       atLocations: [0, 0.5, 1], colorSpace: .sRGB)?
+                .draw(in: NSBezierPath(ovalIn: t.insetBy(dx: 14, dy: 14)), relativeCenterPosition: NSPoint(x: -0.3, y: 0.35))
+        }
+        let titleFont = fittingFont(style.label, size: 12, weight: isSelected ? .semibold : .medium)
+        let title = NSAttributedString(string: style.label, attributes: [.font: titleFont, .foregroundColor: NSColor.labelColor])
+        let ts = title.size()
+        title.draw(at: NSPoint(x: (bounds.width - ts.width) / 2, y: t.maxY + 8))
+        let subFont = fittingFont(style.placementLabel, size: 10.5, weight: .regular)
+        let sub = NSAttributedString(string: style.placementLabel, attributes: [.font: subFont, .foregroundColor: NSColor.secondaryLabelColor])
+        let ss = sub.size()
+        sub.draw(at: NSPoint(x: (bounds.width - ss.width) / 2, y: t.maxY + 8 + ts.height + 1))
+    }
+}
+
+/// 3 × 2 Stil-Kacheln über die volle Kartenbreite (gleich breite Spalten, keine Eigenbreite: passt bei 700 pt in DE und EN).
+final class StyleGridView: NSView {
+    let tiles: [StyleTileView]
+    static let columns = 3, gap: CGFloat = 8
+
+    init(_ tiles: [StyleTileView]) {
+        self.tiles = tiles
+        super.init(frame: .zero)
+        translatesAutoresizingMaskIntoConstraints = false
+        for t in tiles { t.translatesAutoresizingMaskIntoConstraints = true; addSubview(t) }
+        setAccessibilityElement(true)
+        setAccessibilityRole(.radioGroup)
+    }
+    required init?(coder: NSCoder) { fatalError() }
+
+    override var isFlipped: Bool { true }
+    var rows: Int { Int(ceil(Double(tiles.count) / Double(StyleGridView.columns))) }
+
+    override var intrinsicContentSize: NSSize {
+        NSSize(width: NSView.noIntrinsicMetric, height: CGFloat(rows) * StyleTileView.height + CGFloat(rows - 1) * StyleGridView.gap)
+    }
+
+    override func layout() {
+        super.layout()
+        guard bounds.width > 0 else { return }
+        let cols = StyleGridView.columns, g = StyleGridView.gap
+        let w = ((bounds.width - CGFloat(cols - 1) * g) / CGFloat(cols)).rounded(.down)
+        for (i, t) in tiles.enumerated() {
+            let r = i / cols, c = i % cols
+            t.frame = NSRect(x: CGFloat(c) * (w + g), y: CGFloat(r) * (StyleTileView.height + g), width: w, height: StyleTileView.height)
+        }
+    }
+}
+
 // MARK: Seitenleiste
 
 /// Eintrag der Seitenleiste: farbige Symbolkachel + Titel, Auswahl als Akzentfläche.

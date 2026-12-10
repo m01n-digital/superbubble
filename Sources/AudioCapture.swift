@@ -135,6 +135,9 @@ final class AudioCapture {
     private var firstBufferLatencyMs: Double?
     // Schrei-Zeitachse (unter `lock`, Sekunden auf der 16-kHz-Achse).
     private var shoutTracker = ShoutTracker()
+    // Freie 3D-Stile: eigener, additiver Stimm-Kanal (unter `lock`, siehe `FreeVoiceChannel`). Berührt keine bestehende Kennlinie.
+    // Eine Instanz je Aufnahme-Objekt: FFT-Setups und Arbeitspuffer entstehen einmal, `reset()` leert sie bei start()/stop().
+    private let freeVoice = FreeVoiceChannel()
 
     /// Ab diesem Wert der Wut-Hüllkurve beginnt ein Schrei-Fenster (die Figur zeigt dort schon Schrei-Mund und Wut-Symbol);
     /// wie lange es offen bleibt, entscheidet `ShoutTracker`.
@@ -155,6 +158,16 @@ final class AudioCapture {
         lock.lock(); defer { lock.unlock() }
         let syl = min(1.0, max(0.0, (fastEnv - slowEnv * 0.5) * 2.0 + fastEnv * 0.65))
         return (Double(fastEnv), Double(syl), Double(pitchTilt), Double(angerEnv), Double(whisperEnv))
+    }
+
+    /// Freie 3D-Stile: ungeklemmte Lautheit, Klangfarbe (6 Sprachbänder, Schwerpunkt, Flachheit, Flux, Stimmhöhe, Vokal-Form),
+    /// flinkes Flüstern, Silbe/Phrase (additiver Kanal, `levels()` bleibt unverändert).
+    /// `anger` ist die bestehende Wut-Hüllkurve (nur gelesen). Allokationsfrei, unter `lock`.
+    func freeVoiceSignals() -> FreeVoiceSignals {
+        lock.lock(); defer { lock.unlock() }
+        var s = freeVoice.signals
+        s.anger = angerEnv.isFinite ? Double(min(1, max(0, angerEnv))) : 0
+        return s
     }
 
     // MARK: Ausdrucks-Kennwerte (Wut / Flüstern)
@@ -214,6 +227,7 @@ final class AudioCapture {
         fastEnv = 0; slowEnv = 0; pitchTilt = 0; maxRMS = 0
         loudEnv = 0; loudHold = 0; angerEnv = 0; softHold = 0; whisperEnv = 0
         shoutTracker = ShoutTracker()
+        freeVoice.reset()
         resampleAccum = 0
         lastBufferTime = 0
         firstBufferLatencyMs = nil
@@ -242,6 +256,7 @@ final class AudioCapture {
         shoutTracker = ShoutTracker()
         fastEnv = 0; slowEnv = 0; pitchTilt = 0
         loudEnv = 0; loudHold = 0; angerEnv = 0; softHold = 0; whisperEnv = 0
+        freeVoice.reset()
         lock.unlock()
         return result
     }
@@ -274,7 +289,7 @@ final class AudioCapture {
         resampler = Resampler(inputSampleRate: inSampleRate)
         lock.unlock()
 
-        inputNode.installTap(onBus: 0, bufferSize: 1024, format: format) { [weak self] buffer, _ in
+        inputNode.installTap(onBus: 0, bufferSize: AudioCapture.tapBufferSize(for: inSampleRate), format: format) { [weak self] buffer, _ in
             self?.process(buffer: buffer, inSampleRate: inSampleRate)
         }
         configObserver = NotificationCenter.default.addObserver(forName: .AVAudioEngineConfigurationChange, object: engine, queue: .main) { [weak self] _ in
@@ -407,6 +422,8 @@ final class AudioCapture {
         samples.append(contentsOf: outChunk)
         // Schrei-Zeitachse: Zustand nach diesem Puffer gilt für sein Ende auf der 16-kHz-Achse.
         shoutTracker.feed(rms: rms, anger: angerEnv, end: Double(samples.count) / 16000.0, duration: Double(frameLength) / inSampleRate)
+        // Freie 3D-Stile (additiv, nach allen bestehenden Hüllkurven; liest nur rms und die Samples).
+        freeVoice.process(channelData, frameLength: frameLength, sampleRate: inSampleRate, rms: rms)
         lock.unlock()
         if isFirst {
             DispatchQueue.main.async { [weak self] in
@@ -424,6 +441,14 @@ final class AudioCapture {
     /// Pufferlänge des Datei-Wegs: gleiche Dauer wie ein Mikrofon-Tap-Puffer (1024 Frames bei 48 kHz ≈ 21 ms), damit
     /// Ein- und Ausstieg der Schrei-Fenster live und aus der Datei auf dieselbe Zeitauflösung fallen.
     static let fileChunk16k = 341
+
+    /// Angeforderte Tap-Puffergröße: bei jeder Abtastrate dieselbe Dauer wie 1024 Frames bei 48 kHz (≈ 21,3 ms), statt fest
+    /// 1024 Frames (bei 16 kHz wären das 64 ms Wartezeit bis zum nächsten Snapshot). 48 kHz -> 1024, 44,1 kHz -> 941,
+    /// 16 kHz -> 341 (= `fileChunk16k`); begrenzt auf 256…2048. Ungültige Raten -> 1024.
+    static func tapBufferSize(for sampleRate: Double) -> AVAudioFrameCount {
+        guard sampleRate.isFinite, sampleRate > 0 else { return 1024 }
+        return AVAudioFrameCount(max(256, min(2048, Int((sampleRate * (1024.0 / 48000.0)).rounded()))))
+    }
 
     /// Schrei-Fenster einer vorhandenen 16-kHz-Aufnahme: läuft in Puffern von Mikrofon-Tap-Dauer (`fileChunk16k`) durch
     /// dieselbe Verarbeitung wie das Mikrofon (ohne Engine, ohne Gerät). Für `--transkribiere` und Prüfwerkzeuge.
@@ -665,5 +690,594 @@ struct ShoutTracker {
         guard let since = openSince else { return closed }
         let end = endAfterVoice()
         return closed + [since...max(since, now.isFinite ? min(end, now) : end)]
+    }
+}
+
+// MARK: - Freie 3D-Stile: additiver Stimm-Kanal
+
+/// Stimm-Signale für die frei schwebenden 3D-Stile. Unabhängig von `AudioCapture.levels()` (dessen Pegel schon bei ruhigem
+/// Zimmer-Sprechen bei 1 deckelt): hier liegt zwischen Flüstern, normalem, lautem Sprechen und Schreien noch Spielraum.
+/// Seit 0.4.2 zusätzlich echte Klangfarbe aus einer Echtzeit-FFT (`FreeVoiceChannel`): alle Klangfarben-Kanäle sind relativ
+/// zur gerade aktiven Stimmenergie (lautstärkeunabhängig) und über ein weiches Stimm-Tor gewichtet (Stille = 0).
+struct FreeVoiceSignals: Equatable {
+    /// Ungeklemmte logarithmische Lautheit 0…1 (dB-Kennlinie über die volle Stimm-Bandbreite, siehe `loudness(rms:)`).
+    var loudness = 0.0
+    /// Abwärtskompatible 3 Bänder 0…1 (Bass < 280 Hz, Mitte 280–2400 Hz, Höhen > 2400 Hz), je Band dB-normiert und geglättet
+    /// (Band-Pegel = Rohpegel × Energie-Anteil des Bandes im FFT-Spektrum).
+    var bass = 0.0, mid = 0.0, high = 0.0
+    /// Flinke Flüster-Erkennung 0…1 (leise, wenig Stimmton, viel Rauschen; bricht bei normaler Stimme sofort ab).
+    var whisper = 0.0
+    /// Silben-Akzent 0…1 (Anstieg über dem Phrasen-Mittel) und Phrase 0…1 (trägt ~170 ms durch Wortfugen).
+    var syllable = 0.0, phrase = 0.0
+    /// Geglätteter Rohpegel (RMS).
+    var rms = 0.0
+    /// Bestehende Wut-Hüllkurve (`angerEnv`, nur gelesen): Schreien.
+    var anger = 0.0
+
+    // Klangfarbe (0.4.2), alle 0…1 außer `pitch` (−1…+1) und `pitchHz`.
+    /// 6 Sprachbänder als Anteil an der aktiven Stimmenergie (Klangfarbe, nicht Lautstärke): Brustton 80–300 Hz (M, N, tiefes U/O),
+    /// F1 dunkler Vokale 300–750 Hz (U, O), offener Vokal-Kern 750–1500 Hz (A, Ä, Ö), F2 heller Vokale 1500–3000 Hz (I, E, Ü),
+    /// Präsenz 3000–5200 Hz (Sch, Ch, K/T-Kante), Zischen 5200–10500 Hz (bei 16 kHz 5200–7800 Hz: S, Z, F, ß).
+    var chest = 0.0, lowMid = 0.0, openMid = 0.0, upperMid = 0.0, presence = 0.0, sibilance = 0.0
+    /// Log-skalierter spektraler Schwerpunkt nach +6-dB/Oktave-Vorverzerrung (350 Hz -> 0 dunkel/dumpf, 5000 Hz -> 1 hell/zischend;
+    /// gleicher Pegel: U ≈ 0,1 · A ≈ 0,35 · I ≈ 0,45–0,6 · Sch ≈ 0,95 · S = 1).
+    var centroid = 0.0
+    /// Spektrale Flachheit / Rauschigkeit (0 = tonaler Vokal, 1 = stimmloses Rauschen S/Sch/F/Flüstern).
+    var flatness = 0.0
+    /// Positiver Spektral-Flux (Plosiv- und Silben-Anschlag, Anstieg < 15 ms) und der Anteil des linearen Energiezuwachses
+    /// oberhalb 1,5 kHz (0 = dumpfer Anschlag B/D/P, 1 = scharfer Anschlag T/K).
+    var flux = 0.0, fluxHigh = 0.0
+    /// Relative Stimmhöhe gegen den laufenden eigenen Mittelwert (+1 = steigende Frage-Melodie, −1 = fallendes Satzende),
+    /// zuletzt erkannte Grundfrequenz (Hz, nur Diagnose) und Stimmhaftigkeit (Klarheit der Periodizität).
+    var pitch = 0.0, pitchHz = 0.0, voiced = 0.0
+    /// Vokal-Form aus der stärksten Formant-Spitze: Offenheit (F1 250–1000 Hz: 300 Hz U/I -> 0, 700 Hz A -> 1) und Helligkeit
+    /// (F2 900–2800 Hz: 1000 Hz U/O -> 0, 2100 Hz I/E -> 1); stimmlose Laute -> 0.
+    var vowelOpen = 0.0, vowelBright = 0.0
+    /// Echte Klangfarbe verfügbar (FFT-Setup für die aktuelle Abtastrate vorhanden). false = sicherer Rückfall auf den reinen
+    /// Pegel-Pfad (Lautheit, Flüstern, Silbe, Phrase, grobe Bänder aus Zeitbereichs-Filtern; alle Klangfarben-Werte 0).
+    var hasTimbre = true
+
+    static let silent = FreeVoiceSignals()
+
+    /// Alle Werte endlich (Prüfungen).
+    var allFinite: Bool {
+        [loudness, bass, mid, high, whisper, syllable, phrase, rms, anger, chest, lowMid, openMid, upperMid, presence, sibilance,
+         centroid, flatness, flux, fluxHigh, pitch, pitchHz, voiced, vowelOpen, vowelBright].allSatisfy { $0.isFinite }
+    }
+
+    /// dB-Kennlinie (stückweise linear in dB, monoton, allokationsfrei):
+    /// Stille RMS ≤ 0,003 -> 0 · Flüstern 0,005–0,018 -> 0,08–0,25 · normal 0,025–0,070 -> 0,35–0,62 ·
+    /// laut 0,080–0,160 -> 0,66–0,86 · Schreien 0,180 -> 0,88 bis 0,30 -> 1.
+    static func loudness(rms raw: Double) -> Double {
+        guard raw.isFinite, raw > 0.003 else { return 0 }
+        let db = 20 * log10(raw)
+        @inline(__always) func seg(_ r0: Double, _ v0: Double, _ r1: Double, _ v1: Double) -> Double {
+            let d0 = 20 * log10(r0), d1 = 20 * log10(r1)
+            return v0 + (v1 - v0) * min(1, max(0, (db - d0) / (d1 - d0)))
+        }
+        if raw < 0.005 { return seg(0.003, 0.00, 0.005, 0.08) }
+        if raw < 0.018 { return seg(0.005, 0.08, 0.018, 0.25) }
+        if raw < 0.025 { return seg(0.018, 0.25, 0.025, 0.35) }
+        if raw < 0.070 { return seg(0.025, 0.35, 0.070, 0.62) }
+        if raw < 0.080 { return seg(0.070, 0.62, 0.080, 0.66) }
+        if raw < 0.160 { return seg(0.080, 0.66, 0.160, 0.86) }
+        if raw < 0.180 { return seg(0.160, 0.86, 0.180, 0.88) }
+        return seg(0.180, 0.88, 0.300, 1.00)
+    }
+}
+
+/// Freier Stimm-Kanal im Audio-Thread (unter dem `lock` von `AudioCapture`): Echtzeit-Klangfarbe über eine reelle FFT
+/// (`vDSP_DFT_zrop`, Accelerate) plus die bisherigen Hüllkurven für Lautheit, Flüstern, Silbe und Phrase.
+///
+/// - Fenster ≈ 21 ms (2er-Potenz: 512 bei 16/22 kHz, 1024 bei 44,1/48 kHz, 2048 ab 88,2 kHz), Hann, Sprung = ¼ Fenster
+///   (48 kHz: 256 Samples = 5,3 ms; 16 kHz: 128 = 8 ms). Breitband-Spektrum: Formanten statt einzelner Obertöne, kein
+///   Flackern im Takt der Stimmlippen-Pulse.
+/// - Stimmhöhe: eigener Zweig, 1-kHz-Tiefpass, Dezimierung auf ~8 kHz, normierte Autokorrelation (NSDF, McLeod) über 64 ms,
+///   75–420 Hz, gegen den laufenden eigenen Mittelwert (2 s).
+/// - Alle FFT-Setups und Arbeitspuffer entstehen in `init` und werden in `deinit` freigegeben; `process` legt nichts auf dem
+///   Heap an. `reset()` leert den Zustand für die nächste Aufnahme (statt Neuanlage). Nicht endliche Werte setzen zurück.
+/// - Die drei Setups sind unabhängig (kein geteiltes `Previous`) und optional: liefert `vDSP_DFT_zrop_CreateSetup` `nil`
+///   (Speichermangel), läuft der Kanal für die betroffene Rate ohne Klangfarbe weiter (`hasTimbre = false`, Lautheit, Flüstern,
+///   Silbe, Phrase und grobe Bänder aus Zeitbereichs-Filtern) – kein Absturz, das Diktat bleibt unberührt. Die vier
+///   FFT-Ein-/Ausgabepuffer sind explizit 64-Byte-ausgerichtet (Apples Vorgabe für `vDSP_DFT_Execute`).
+final class FreeVoiceChannel {
+    /// Abwärtskompatible Bandgrenzen der 3 groben Bänder.
+    static let bassCut = 280.0, highCut = 2400.0
+    /// Grenzen der 6 Sprachbänder (Hz); die obere Zisch-Grenze wird bei kleinen Abtastraten auf 0,4875 × Rate gesenkt (16 kHz: 7800 Hz).
+    static let bandEdges: [Double] = [80, 300, 750, 1500, 3000, 5200, 10500]
+    /// Spektrale Gewichte je Band (gleichen das natürliche Gefälle der Sprache von ~−6 dB/Oktave aus, damit jedes Band bei
+    /// seinem eigenen Laut den Hauptanteil trägt).
+    static let bandWeights: (Float, Float, Float, Float, Float, Float) = (1.0, 1.0, 1.5, 4.0, 12.0, 22.0)
+    /// Flux über 20 logarithmisch verteilte Teilbänder (200 Hz … Zisch-Obergrenze, je ~⅓ Oktave): robust gegen wandernde
+    /// Obertöne (Vibrato, Tonhöhe), empfindlich für echte Anschläge. Unter 200 Hz liegen bei 48 kHz nur ~3 Perioden im Fenster,
+    /// dort würde die Spiegelfrequenz die Energie im Sprung-Takt schwanken lassen (Schein-Flux bei gehaltenen tiefen Tönen).
+    static let fluxBands = 20, fluxLow = 200.0
+    static let maxFFT = 2048
+    static let pitchLen = 512
+    /// Stimm-Tor (Rohpegel): darunter gilt alles als Stille (wie das bestehende Noise-Gate 0,003), voll offen ab 0,007.
+    static let gateLow: Float = 0.0032, gateHigh: Float = 0.007
+
+    // FFT
+    private let setup512: vDSP_DFT_Setup?, setup1024: vDSP_DFT_Setup?, setup2048: vDSP_DFT_Setup?
+    private let ring, frame, window, power: UnsafeMutablePointer<Float>
+    private let inRe, inIm, outRe, outIm: UnsafeMutablePointer<Float>   // 64-Byte-ausgerichtet (roh angelegt)
+    /// FFT-Setup für die aktuelle Fenstergröße vorhanden -> echte Klangfarbe; sonst reiner Pegel-Pfad.
+    private var timbreOK = true
+    // Rückfall ohne FFT: grobe Bänder aus zwei einpoligen Filtern (Bass < 280 Hz, Höhen > 2,4 kHz)
+    private var fbLow: Float = 0, fbHighLP: Float = 0, fbAB: Float = 0.1, fbAH: Float = 0.5
+    private let bandLo, bandHi: UnsafeMutablePointer<Int>       // 6 Sprachbänder + [6] = bass-Grenze, [7] = high-Grenze (nur bandLo)
+    private let fbEdge: UnsafeMutablePointer<Int>               // Flux-Teilbänder: Bin-Grenzen (fluxBands + 1)
+    private let fbPrev: UnsafeMutablePointer<Float>             // Flux-Teilbänder: log-Energie der letzten 3 Sprünge (3 × fluxBands)
+    private var fbSplit = 12                                    // erstes Flux-Teilband ab 1,5 kHz
+    private var n = 1024, hop = 256, ringPos = 0, filled = 0, sinceHop = 0
+    private var binHz: Float = 46.875, powNorm: Float = 1, floorPow: Float = 1e-9
+    private var rate = 0.0
+    private var havePrev = false
+
+    // Stimmhöhe
+    private let pRing, pLin, nsdf: UnsafeMutablePointer<Float>
+    private var pPos = 0, pFilled = 0, decim = 6, decimCount = 0
+    private var lp1: Float = 0, lp2: Float = 0, lpA: Float = 0.1
+    private var pitchMean: Float = 0, pitchMeanSet = false
+
+    // Spektral-Kennwerte des letzten Sprungs (roh)
+    private var rawBand = (Float(0), Float(0), Float(0), Float(0), Float(0), Float(0))
+    private var rawCentroid: Float = 0, rawFlat: Float = 0, rawOpen: Float = 0, rawBright: Float = 0
+    private var shareBass: Float = 0, shareMid: Float = 0, shareHigh: Float = 0
+
+    // Hüllkurven (Klangfarbe)
+    private var gate: Float = 0
+    private var eChest: Float = 0, eLow: Float = 0, eOpenMid: Float = 0, eUpper: Float = 0, ePres: Float = 0, eSib: Float = 0
+    private var eCentroid: Float = 0, eFlat: Float = 0, eFlux: Float = 0, eFluxHigh: Float = 0, eOpen: Float = 0, eBright: Float = 0
+    /// Anschlag-Halten: Flux-Spitze des laufenden Puffers (der Snapshot am Pufferende zeigt sie, auch wenn der Anschlag schon
+    /// im ersten Sprung eines Mehr-Sprung-Puffers lag) und Roh-Flux des Anschlags, dessen Höhenanteil gerade gilt (klingt mit
+    /// 40 ms ab; nur ein mindestens so starker Anschlag darf `fluxHigh` vorher überschreiben). `fluxHold`: Restzeit (s), in der
+    /// ein heller Plosiv-Anschlag (Höhenanteil ≥ 0,5) seinen Höhenanteil gegen den direkt folgenden dumpferen Vokal-Wiedereinsatz hält.
+    private var fluxPeakBuf: Float = 0, fluxLatch: Float = 0, fluxHold: Float = 0
+    /// Spektrale Grenzen (Bins) über alle nicht leeren Sprachbänder (Schwerpunkt).
+    private var specLo = 1, specHi = 0
+    private var ePitch: Float = 0, eVoiced: Float = 0, lastF0: Float = 0
+    // Hüllkurven (Lautheit, Bänder, Flüstern, Silbe, Phrase; unverändert seit 0.4.1)
+    private var loud: Float = 0, fast: Float = 0, slow: Float = 0
+    private var bass: Float = 0, mid: Float = 0, high: Float = 0
+    private var whisper: Float = 0, phrase: Float = 0, phraseHold: Float = 0, rmsS: Float = 0
+    private(set) var signals = FreeVoiceSignals.silent
+
+    /// `unavailableFFTSizes` nur für Prüfläufe: simuliert ein fehlgeschlagenes Setup (`nil`) für diese Fenstergrößen.
+    init(unavailableFFTSizes: Set<Int> = []) {
+        // Drei unabhängige Setups (kein geteiltes `Previous`): jedes ist für sich gültig oder `nil`, nichts hängt vom anderen ab.
+        func make(_ n: Int) -> vDSP_DFT_Setup? {
+            unavailableFFTSizes.contains(n) ? nil : vDSP_DFT_zrop_CreateSetup(nil, vDSP_Length(n), .FORWARD)
+        }
+        setup512 = make(512); setup1024 = make(1024); setup2048 = make(2048)
+        timbreOK = setup512 != nil && setup1024 != nil && setup2048 != nil
+        func buf(_ c: Int) -> UnsafeMutablePointer<Float> {
+            let p = UnsafeMutablePointer<Float>.allocate(capacity: c)
+            p.initialize(repeating: 0, count: c)
+            return p
+        }
+        func aligned(_ c: Int) -> UnsafeMutablePointer<Float> {
+            let raw = UnsafeMutableRawPointer.allocate(byteCount: c * MemoryLayout<Float>.stride, alignment: FreeVoiceChannel.fftAlignment)
+            let p = raw.bindMemory(to: Float.self, capacity: c)
+            p.initialize(repeating: 0, count: c)
+            return p
+        }
+        let m = FreeVoiceChannel.maxFFT, h = m / 2
+        ring = buf(m); frame = buf(m); window = buf(m)
+        inRe = aligned(h); inIm = aligned(h); outRe = aligned(h); outIm = aligned(h); power = buf(h)
+        pRing = buf(FreeVoiceChannel.pitchLen); pLin = buf(FreeVoiceChannel.pitchLen); nsdf = buf(FreeVoiceChannel.pitchLen)
+        bandLo = UnsafeMutablePointer<Int>.allocate(capacity: 8); bandLo.initialize(repeating: 1, count: 8)
+        bandHi = UnsafeMutablePointer<Int>.allocate(capacity: 8); bandHi.initialize(repeating: 0, count: 8)
+        fbEdge = UnsafeMutablePointer<Int>.allocate(capacity: FreeVoiceChannel.fluxBands + 1)
+        fbEdge.initialize(repeating: 1, count: FreeVoiceChannel.fluxBands + 1)
+        fbPrev = buf(3 * FreeVoiceChannel.fluxBands)
+        signals.hasTimbre = timbreOK
+    }
+
+    deinit {
+        // Nur tatsächlich erzeugte Setups freigeben (auch nach einem Teilerfolg).
+        if let s = setup2048 { vDSP_DFT_DestroySetup(s) }
+        if let s = setup1024 { vDSP_DFT_DestroySetup(s) }
+        if let s = setup512 { vDSP_DFT_DestroySetup(s) }
+        for p in [inRe, inIm, outRe, outIm] { p.deinitialize(count: FreeVoiceChannel.maxFFT / 2); UnsafeMutableRawPointer(p).deallocate() }
+        for p in [ring, frame, window, power, pRing, pLin, nsdf, fbPrev] { p.deallocate() }
+        bandLo.deallocate(); bandHi.deallocate(); fbEdge.deallocate()
+    }
+
+    /// Ausrichtung der vier FFT-Ein-/Ausgabepuffer (Byte).
+    static let fftAlignment = 64
+    /// Nur für Prüfläufe: Adressen der vier FFT-Ein-/Ausgabepuffer (`inRe`, `inIm`, `outRe`, `outIm`).
+    var fftBufferAddresses: [Int] { [inRe, inIm, outRe, outIm].map { Int(bitPattern: $0) } }
+    /// Welche Setups vorhanden sind (512, 1024, 2048) – Prüfläufe.
+    var availableFFTSizes: [Int] { [(512, setup512 != nil), (1024, setup1024 != nil), (2048, setup2048 != nil)].filter(\.1).map(\.0) }
+    /// Nur für Prüfläufe: aktuelle Grenzen (Bins) eines der 6 Sprachbänder (leer: `lo > hi`) und die Bin-Breite in Hz.
+    func bandBins(_ b: Int) -> (lo: Int, hi: Int, binHz: Double) { (bandLo[b], bandHi[b], Double(binHz)) }
+
+    /// Leert den gesamten Zustand (nächste Aufnahme, Fehlerpfad). Keine Speicheranforderung; Puffer und Setups bleiben.
+    func reset() {
+        rate = 0
+        ring.update(repeating: 0, count: FreeVoiceChannel.maxFFT)
+        fbPrev.update(repeating: 0, count: 3 * FreeVoiceChannel.fluxBands)
+        pRing.update(repeating: 0, count: FreeVoiceChannel.pitchLen)
+        ringPos = 0; filled = 0; sinceHop = 0; havePrev = false
+        pPos = 0; pFilled = 0; decimCount = 0; lp1 = 0; lp2 = 0; pitchMean = 0; pitchMeanSet = false
+        rawBand = (0, 0, 0, 0, 0, 0); rawCentroid = 0; rawFlat = 0; rawOpen = 0; rawBright = 0
+        shareBass = 0; shareMid = 0; shareHigh = 0
+        gate = 0
+        eChest = 0; eLow = 0; eOpenMid = 0; eUpper = 0; ePres = 0; eSib = 0
+        eCentroid = 0; eFlat = 0; eFlux = 0; eFluxHigh = 0; eOpen = 0; eBright = 0
+        fluxPeakBuf = 0; fluxLatch = 0; fluxHold = 0
+        ePitch = 0; eVoiced = 0; lastF0 = 0
+        loud = 0; fast = 0; slow = 0; bass = 0; mid = 0; high = 0
+        whisper = 0; phrase = 0; phraseHold = 0; rmsS = 0
+        fbLow = 0; fbHighLP = 0
+        signals = .silent
+        signals.hasTimbre = timbreOK
+    }
+
+    @inline(__always) private static func ease(_ v: inout Float, _ x: Float, _ dt: Float, _ atk: Float, _ rel: Float) {
+        v += (x - v) * (1 - expf(-dt / (x > v ? atk : rel)))
+        if abs(v) < 1e-12 { v = 0 }   // keine Subnormalen im Audio-Thread (abklingende Hüllkurven)
+    }
+    @inline(__always) private static func smooth(_ a: Float, _ b: Float, _ x: Float) -> Float {
+        let t = min(1, max(0, (x - a) / (b - a)))
+        return t * t * (3 - 2 * t)
+    }
+
+    /// Fenstergröße, Sprung, Hann-Fenster, Bin-Grenzen und Dezimierung für eine Abtastrate (ohne Speicheranforderung).
+    private func configure(_ sampleRate: Double) {
+        reset()
+        rate = sampleRate
+        let target = sampleRate * 0.0213
+        n = target < 700 ? 512 : target < 1400 ? 1024 : 2048
+        hop = n / 4
+        timbreOK = setup(for: n) != nil
+        signals.hasTimbre = timbreOK
+        // Rückfall-Bänder (nur ohne FFT genutzt): einpolige Tiefpässe bei 280 Hz und 2,4 kHz
+        fbAB = 1 - expf(-2 * .pi * Float(FreeVoiceChannel.bassCut) / Float(sampleRate))
+        fbAH = 1 - expf(-2 * .pi * Float(FreeVoiceChannel.highCut) / Float(sampleRate))
+        var wsq: Float = 0
+        for i in 0..<n {
+            let w = 0.5 - 0.5 * cosf(2 * .pi * Float(i) / Float(n))
+            window[i] = w; wsq += w * w
+        }
+        // zrop liefert das doppelte DFT-Spektrum: Leistung eines Bins bei weißem Rauschen σ² = 4 · Σw² · σ².
+        powNorm = 4 * wsq
+        floorPow = powNorm * 0.0016 * 0.0016
+        binHz = Float(sampleRate) / Float(n)
+        let half = n / 2
+        let top = min(FreeVoiceChannel.bandEdges[6], sampleRate * 0.4875)
+        // Bänder nur über ihren real messbaren Teil (< Nyquist, Bins 1…half−1). Liegt ein Band ganz darüber oder ergibt sein
+        // Schnitt mit dem Spektrum keinen Bin, bleibt es leer (lo > hi, Summe exakt 0) – nie beide Grenzen auf den letzten Bin
+        // klemmen (8 kHz: Zischband 5200 Hz liegt über 4000 Hz -> sibilance 0 statt Geister-Zischen).
+        specLo = Int.max; specHi = 0
+        for b in 0..<6 {
+            let lo = FreeVoiceChannel.bandEdges[b], hi = b == 5 ? top : FreeVoiceChannel.bandEdges[b + 1]
+            let kLo = max(1, Int((lo / Double(binHz)).rounded(.up)))
+            let kHi = min(half - 1, Int((hi / Double(binHz)).rounded(.up)) - 1)
+            if lo >= sampleRate * 0.5 || hi <= lo || kLo > half - 1 || kLo > kHi {
+                bandLo[b] = 1; bandHi[b] = 0
+            } else {
+                bandLo[b] = kLo; bandHi[b] = kHi
+                specLo = min(specLo, kLo); specHi = max(specHi, kHi)
+            }
+        }
+        if specLo > specHi { specLo = 1; specHi = 0 }
+        bandLo[6] = max(1, Int((FreeVoiceChannel.bassCut / Double(binHz)).rounded(.up)))
+        bandLo[7] = max(bandLo[6], Int((FreeVoiceChannel.highCut / Double(binHz)).rounded(.up)))
+        let nb = FreeVoiceChannel.fluxBands, f0 = FreeVoiceChannel.fluxLow
+        fbSplit = nb / 2
+        for j in 0...nb {
+            let f = f0 * pow(top / f0, Double(j) / Double(nb))
+            fbEdge[j] = max(1, min(half, Int((f / Double(binHz)).rounded())))
+            if j > 0 { fbEdge[j] = max(fbEdge[j], fbEdge[j - 1] + 1) }
+            if j < nb && f0 * pow(top / f0, Double(j) / Double(nb)) < 1500 { fbSplit = j + 1 }
+        }
+        fbEdge[nb] = min(fbEdge[nb], half)
+        decim = max(1, Int((sampleRate / 8000).rounded()))
+        lpA = 1 - expf(-2 * .pi * 1000 / Float(sampleRate))
+    }
+
+    /// Ein Puffer (gleiche Samples wie die bestehende Analyse, `rms` von dort übernommen).
+    func process(_ x: UnsafePointer<Float>, frameLength cnt: Int, sampleRate: Double, rms rawRMS: Float) {
+        guard cnt > 0, sampleRate.isFinite, sampleRate > 4000 else { return }
+        if sampleRate != rate { configure(sampleRate) }
+        let rms = rawRMS.isFinite ? max(0, rawRMS) : 0
+        let gateT = FreeVoiceChannel.smooth(FreeVoiceChannel.gateLow, FreeVoiceChannel.gateHigh, rms)
+        fluxPeakBuf = eFlux
+        var fbEB: Float = 0, fbEH: Float = 0, fbET: Float = 0
+        for i in 0..<cnt {
+            let s = x[i].isFinite ? max(-4, min(4, x[i])) : 0
+            if !timbreOK {   // Rückfall ohne FFT: grobe Bänder im Zeitbereich (keine Speicheranforderung)
+                fbLow += (s - fbLow) * fbAB; fbHighLP += (s - fbHighLP) * fbAH
+                let hp = s - fbHighLP
+                fbEB += fbLow * fbLow; fbEH += hp * hp; fbET += s * s
+                continue
+            }
+            ring[ringPos] = s
+            ringPos += 1; if ringPos == n { ringPos = 0 }
+            if filled < n { filled += 1 }
+            // Stimmhöhen-Zweig: 2 × einpoliger Tiefpass (1 kHz), Dezimierung auf ~8 kHz
+            lp1 += (s - lp1) * lpA; lp2 += (lp1 - lp2) * lpA
+            decimCount += 1
+            if decimCount >= decim {
+                decimCount = 0
+                pRing[pPos] = lp2
+                pPos += 1; if pPos == FreeVoiceChannel.pitchLen { pPos = 0 }
+                if pFilled < FreeVoiceChannel.pitchLen { pFilled += 1 }
+            }
+            sinceHop += 1
+            if sinceHop >= hop && filled == n {
+                sinceHop = 0
+                analyzeHop(gateT: gateT)
+                fluxPeakBuf = max(fluxPeakBuf, eFlux)
+            }
+        }
+        if !timbreOK {
+            let ok = fbET > 1e-12 && fbEB.isFinite && fbEH.isFinite && fbET.isFinite
+            shareBass = ok ? min(1, (fbEB / fbET).squareRoot()) : 0
+            shareHigh = ok ? min(1, (fbEH / fbET).squareRoot()) : 0
+            shareMid = ok ? (max(0, 1 - shareBass * shareBass - shareHigh * shareHigh)).squareRoot() : 0
+            if abs(fbLow) < 1e-12 { fbLow = 0 }
+            if abs(fbHighLP) < 1e-12 { fbHighLP = 0 }
+        }
+        let dt = Float(Double(cnt) / sampleRate)
+
+        // Lautheit: dB-Kennlinie, schneller Anstieg (25 ms), kurzes Abklingen (110 ms) – Dynamik bleibt lebendig.
+        let li = Float(FreeVoiceSignals.loudness(rms: Double(rms)))
+        FreeVoiceChannel.ease(&loud, li, dt, 0.025, 0.11)
+        // Grobe Bänder (abwärtskompatibel): Rohpegel × Energie-Anteil, gleiche Kennlinie, Höhen ~12 dB angehoben.
+        let bassRMS = rms * shareBass, midRMS = rms * shareMid, highRMS = rms * shareHigh
+        FreeVoiceChannel.ease(&bass, Float(FreeVoiceSignals.loudness(rms: Double(bassRMS) * 1.25)), dt, 0.02, 0.09)
+        FreeVoiceChannel.ease(&mid, Float(FreeVoiceSignals.loudness(rms: Double(midRMS) * 1.5)), dt, 0.02, 0.09)
+        FreeVoiceChannel.ease(&high, Float(FreeVoiceSignals.loudness(rms: Double(highRMS) * 4.0)), dt, 0.015, 0.07)
+        // Silbe: schnelle über langsamer Lautheit (Anstieg 12 ms, Abklingen 60 ms).
+        FreeVoiceChannel.ease(&fast, li, dt, 0.012, 0.06)
+        FreeVoiceChannel.ease(&slow, li, dt, 0.30, 0.30)
+        let syl = min(1, max(0, (fast - slow) * 2.6 + fast * 0.35))
+        // Phrase: Stimme hält 1, Wortfugen bis ~170 ms tragen durch, danach weiches Abklingen.
+        if rms >= 0.006 {
+            phraseHold = 0.17
+            phrase += (1 - phrase) * (1 - expf(-dt / 0.04))
+        } else if phraseHold > 0 {
+            phraseHold -= dt
+        } else {
+            phrase *= expf(-dt / 0.30)
+            if phrase < 1e-12 { phrase = 0 }
+        }
+        FreeVoiceChannel.ease(&rmsS, rms, dt, 0.02, 0.08)
+        // Flüstern (flink): leise über dem Noise-Gate, wenig Stimmton (Bass-Anteil), eher Rauschen in den Höhen.
+        if rms >= 0.030 {
+            whisper += (0 - whisper) * (1 - expf(-dt / 0.04))          // normale/laute Stimme: sofort aus
+        } else if rms >= 0.0042 && rms <= 0.024 {
+            let score = (1 - FreeVoiceChannel.smooth(0.30, 0.58, shareBass)) * (0.6 + 0.4 * FreeVoiceChannel.smooth(0.12, 0.40, shareHigh))
+            FreeVoiceChannel.ease(&whisper, score, dt, 0.12, 0.20)
+        } else if rms < 0.0042 {
+            whisper *= expf(-dt / 0.80)                                 // Pausen halten den Wert
+            if whisper < 1e-12 { whisper = 0 }
+        } else {
+            whisper += (0 - whisper) * (1 - expf(-dt / 0.12))
+        }
+        let ok = loud.isFinite && bass.isFinite && mid.isFinite && high.isFinite && fast.isFinite && slow.isFinite && whisper.isFinite
+            && phrase.isFinite && phraseHold.isFinite && rmsS.isFinite && lp1.isFinite && lp2.isFinite && gate.isFinite
+            && eChest.isFinite && eLow.isFinite && eOpenMid.isFinite && eUpper.isFinite && ePres.isFinite && eSib.isFinite
+            && eCentroid.isFinite && eFlat.isFinite && eFlux.isFinite && eFluxHigh.isFinite && eOpen.isFinite && eBright.isFinite
+            && ePitch.isFinite && eVoiced.isFinite && lastF0.isFinite && pitchMean.isFinite
+            && fluxPeakBuf.isFinite && fluxLatch.isFinite && fluxHold.isFinite && fbLow.isFinite && fbHighLP.isFinite
+        if !ok {
+            configure(sampleRate)   // setzt alles zurück (ohne Speicheranforderung)
+            return
+        }
+        // Snapshot am Pufferende: die Flux-Spitze dieses Puffers (Anschlag im 1. Sprung bleibt bis zum Snapshot sichtbar)
+        signals = FreeVoiceSignals(loudness: Double(loud), bass: Double(bass), mid: Double(mid), high: Double(high), whisper: Double(whisper),
+                                   syllable: Double(syl), phrase: Double(phrase), rms: Double(rmsS), anger: 0,
+                                   chest: Double(eChest), lowMid: Double(eLow), openMid: Double(eOpenMid), upperMid: Double(eUpper),
+                                   presence: Double(ePres), sibilance: Double(eSib), centroid: Double(eCentroid), flatness: Double(eFlat),
+                                   flux: Double(max(eFlux, fluxPeakBuf)), fluxHigh: Double(eFluxHigh), pitch: Double(ePitch), pitchHz: Double(lastF0),
+                                   voiced: Double(eVoiced), vowelOpen: Double(eOpen), vowelBright: Double(eBright), hasTimbre: timbreOK)
+    }
+
+    @inline(__always) private func setup(for size: Int) -> vDSP_DFT_Setup? {
+        size == 512 ? setup512 : size == 1024 ? setup1024 : size == 2048 ? setup2048 : nil
+    }
+
+    /// Ein FFT-Sprung: Spektrum, Klangfarben-Kennwerte, Flux, Stimmhöhe, Hüllkurven (dt = Sprungdauer).
+    private func analyzeHop(gateT: Float) {
+        let half = n / 2
+        // Fenster ab dem ältesten Sample (Ring), Hann, gerade/ungerade Samples für die reelle DFT
+        for i in 0..<n {
+            var j = ringPos + i; if j >= n { j -= n }
+            frame[i] = ring[j] * window[i]
+        }
+        for i in 0..<half { inRe[i] = frame[2 * i]; inIm[i] = frame[2 * i + 1] }
+        guard let setup = setup(for: n) else { return }   // (process ruft nur mit vorhandenem Setup auf)
+        vDSP_DFT_Execute(setup, inRe, inIm, outRe, outIm)
+        outRe[0] = 0; outIm[0] = 0   // Gleichanteil und Nyquist (zrop packt beide in Bin 0) bleiben außen vor
+        var split = DSPSplitComplex(realp: outRe, imagp: outIm)
+        vDSP_zvmags(&split, 1, power, 1, vDSP_Length(half))
+
+        // Bänder
+        var e: (Float, Float, Float, Float, Float, Float) = (0, 0, 0, 0, 0, 0)
+        func bandSum(_ b: Int) -> Float {
+            var s: Float = 0
+            let lo = bandLo[b], hi = bandHi[b]
+            if hi >= lo { vDSP_sve(power + lo, 1, &s, vDSP_Length(hi - lo + 1)) }
+            return s
+        }
+        e.0 = bandSum(0); e.1 = bandSum(1); e.2 = bandSum(2); e.3 = bandSum(3); e.4 = bandSum(4); e.5 = bandSum(5)
+        let w = FreeVoiceChannel.bandWeights
+        let wb = (e.0 * w.0, e.1 * w.1, e.2 * w.2, e.3 * w.3, e.4 * w.4, e.5 * w.5)
+        let wSum = wb.0 + wb.1 + wb.2 + wb.3 + wb.4 + wb.5
+        var full: Float = 0
+        vDSP_sve(power + 1, 1, &full, vDSP_Length(half - 1))
+        var eb: Float = 0, eh: Float = 0
+        let bl = bandLo[6], hl = bandLo[7]
+        if bl > 1 { vDSP_sve(power + 1, 1, &eb, vDSP_Length(bl - 1)) }
+        if hl < half { vDSP_sve(power + hl, 1, &eh, vDSP_Length(half - hl)) }
+        let fullOK = full > floorPow * 4
+        shareBass = fullOK ? (eb / full).squareRoot() : 0
+        shareHigh = fullOK ? (eh / full).squareRoot() : 0
+        shareMid = fullOK ? (max(0, full - eb - eh) / full).squareRoot() : 0
+
+        let active = wSum > floorPow * 8
+        if active {
+            let inv = 1 / wSum
+            rawBand = (wb.0 * inv, wb.1 * inv, wb.2 * inv, wb.3 * inv, wb.4 * inv, wb.5 * inv)
+        } else {
+            rawBand = (0, 0, 0, 0, 0, 0)
+        }
+        // Schwerpunkt mit Vorverzerrung +6 dB/Oktave (Leistung × f², gleicht das natürliche Sprach-Gefälle aus; log-skaliert
+        // 350 Hz -> 0 … 5000 Hz -> 1)
+        let k0 = specLo, k1 = specHi
+        var num: Float = 0, den: Float = 0
+        if k1 >= k0 {
+            for k in k0...k1 {
+                let f = Float(k) * binHz
+                let q = min(3, max(0.25, f / 1000)), pw = power[k] * q * q
+                num += f * pw; den += pw
+            }
+        }
+        // Vokal-Form: stärkste Formant-Spitze (3 Bins geglättet) im F1-Bereich 250–1000 Hz (300 Hz U/I -> 0, 700 Hz A -> 1) und im
+        // F2-Bereich 900–2800 Hz (1000 Hz U/O -> 0, 2100 Hz I/E -> 1)
+        @inline(__always) func peakHz(_ lo: Float, _ hi: Float) -> Float {
+            let a = max(k0 + 1, Int(lo / binHz)), b = min(half - 2, Int(hi / binHz))
+            guard b > a else { return lo }
+            var best: Float = -1, bk = a
+            for k in a...b {
+                let v = power[k - 1] + 2 * power[k] + power[k + 1]
+                if v > best { best = v; bk = k }
+            }
+            return Float(bk) * binHz
+        }
+        if active && den > 0 {
+            rawCentroid = FreeVoiceChannel.smooth(0, 1, logf(max(num / den, 1) / 350) / logf(5000 / 350))
+            rawOpen = FreeVoiceChannel.smooth(0, 1, (peakHz(250, 1000) - 300) / (700 - 300))
+            rawBright = FreeVoiceChannel.smooth(0, 1, (peakHz(900, 2800) - 1000) / (2100 - 1000))
+        }
+
+        // Flux: halbwellen-gleichgerichteter Anstieg der log-komprimierten Teilband-Energie (ln(1 + E/Boden)) gegen das Maximum der
+        // letzten 3 Sprünge (SuperFlux-Prinzip: Schwankungen im Sprung-Takt zählen nicht, echte Anschläge sofort), getrennt unter/über 1,5 kHz
+        var fLow: Float = 0, fHigh: Float = 0, linLow: Float = 0, linHigh: Float = 0
+        let nb = FreeVoiceChannel.fluxBands
+        for j in 0..<nb {
+            let lo = fbEdge[j], hi = fbEdge[j + 1]
+            var e: Float = 0
+            if hi > lo { vDSP_sve(power + lo, 1, &e, vDSP_Length(hi - lo)) }
+            let l = logf(1 + e / (floorPow * Float(max(1, hi - lo))))
+            let h0 = fbPrev[j], h1 = fbPrev[nb + j], h2 = fbPrev[2 * nb + j]
+            let hm = max(h0, max(h1, h2))
+            let d = havePrev ? l - hm : 0
+            if d > 0 {
+                // Höhenanteil aus dem linearen Energiezuwachs: wo die Energie des Anschlags wirklich landet (T/K hell, P/B dumpf) –
+                // die log-Kompression allein würde nach einer Verschlusspause jeden Vokal-Wiedereinsatz in allen Bändern gleich zählen
+                let lin = max(0, e - (expf(hm) - 1) * floorPow * Float(max(1, hi - lo)))
+                if j < fbSplit { fLow += d; linLow += lin } else { fHigh += d; linHigh += lin }
+            }
+            fbPrev[2 * nb + j] = h1; fbPrev[nb + j] = h0; fbPrev[j] = l
+        }
+        havePrev = true
+        fLow /= Float(max(1, fbSplit)); fHigh /= Float(max(1, nb - fbSplit))
+        let fluxRaw = 0.5 * (fLow + fHigh)
+
+        // Stimmhöhe und Periodizität (64 ms bei ~8 kHz) -> Rauschigkeit: wenig Periodizität oder Energie überwiegend über 3 kHz
+        let clarity = analyzePitch(gate: gate, dt: Float(hop) / Float(rate))
+        let harm = FreeVoiceChannel.smooth(0.55, 0.90, clarity)
+        if active {
+            let hiShare = rawBand.4 + rawBand.5
+            rawFlat = max(1 - harm, FreeVoiceChannel.smooth(0.35, 0.75, hiShare) * (1 - 0.6 * harm))
+            rawOpen *= harm; rawBright *= harm
+        }
+
+        let dt = Float(hop) / Float(rate)
+        gate += (gateT - gate) * (1 - expf(-dt / (gateT > gate ? 0.008 : 0.040)))
+        let g = gate
+        // Bänder: Anstieg 10 ms, Abklingen 45 ms
+        // Anteile (Summe 1) weich verdichtet: kleine Anteile bleiben sichtbar, ein dominantes Band erreicht ~1 ohne Dauersättigung
+        @inline(__always) func comp(_ x: Float) -> Float { min(1, powf(max(0, x) * 1.25, 0.8)) }
+        FreeVoiceChannel.ease(&eChest, g * comp(rawBand.0), dt, 0.010, 0.045)
+        FreeVoiceChannel.ease(&eLow, g * comp(rawBand.1), dt, 0.010, 0.045)
+        FreeVoiceChannel.ease(&eOpenMid, g * comp(rawBand.2 * 1.3), dt, 0.010, 0.045)
+        FreeVoiceChannel.ease(&eUpper, g * comp(rawBand.3 * 1.3), dt, 0.010, 0.045)
+        FreeVoiceChannel.ease(&ePres, g * comp(rawBand.4), dt, 0.010, 0.045)
+        FreeVoiceChannel.ease(&eSib, g * comp(rawBand.5), dt, 0.010, 0.045)
+        FreeVoiceChannel.ease(&eCentroid, g * rawCentroid, dt, 0.020, 0.030)
+        FreeVoiceChannel.ease(&eFlat, g * rawFlat, dt, 0.010, 0.040)
+        FreeVoiceChannel.ease(&eOpen, g * rawOpen, dt, 0.020, 0.030)
+        FreeVoiceChannel.ease(&eBright, g * rawBright, dt, 0.020, 0.030)
+        let fluxT = g * (1 - expf(-max(0, fluxRaw - 0.04) / 0.30))
+        // Verschlusspause (Puffer praktisch still): Anschlag-Reste des vorigen Lauts klingen schnell ab, damit ein frischer Plosiv
+        // nie auf dem ausklingenden Flux/Höhenanteil des Vorlauts aufsetzt (Anschlag-Klick beim Abbruch des Vokals inklusive)
+        let pause = gateT < 0.10
+        FreeVoiceChannel.ease(&eFlux, fluxT, dt, 0.004, pause ? 0.012 : 0.055)
+        // Höhenanteil des Anschlags: gilt, bis ein mindestens so starker Anschlag kommt (Halten klingt mit 40 ms ab). So
+        // überschreiben leise Folge-Sprünge den hellen Anteil nicht, egal wo im Puffer der Anschlag lag. Ein frischer Anschlag
+        // setzt den Höhenanteil sofort (kein Nachschleifen des alten Lauts). Direkt nach einem hellen Plosiv (T/K/S-Burst) hält
+        // der Höhenanteil 75 ms gegen den stärkeren, aber dumpferen Vokal-Wiedereinsatz; eine Pause beendet das Halten.
+        fluxHold = pause ? 0 : max(0, fluxHold - dt)
+        fluxLatch *= expf(-dt / (pause ? 0.008 : 0.040))
+        if pause { eFluxHigh *= expf(-dt / 0.025) }
+        if fluxLatch < 1e-6 { fluxLatch = 0 }
+        if abs(eFluxHigh) < 1e-12 { eFluxHigh = 0 }
+        if fluxRaw > 0.06 && g > 0.3 && fluxRaw >= fluxLatch {
+            fluxLatch = fluxRaw
+            let share = linHigh / max(1e-12, linLow + linHigh)
+            if !(fluxHold > 0 && share < eFluxHigh) { eFluxHigh = share }
+            if share >= 0.5 { fluxHold = 0.075 }
+        }
+    }
+
+    /// Normierte Autokorrelation (NSDF) über die letzten 512 dezimierten Samples, Lags 75–420 Hz, erster Gipfel ≥ 85 % des Maximums.
+    /// Liefert die Klarheit der Periodizität (0 = Rauschen/Stille, 1 = streng periodisch).
+    private func analyzePitch(gate g: Float, dt: Float) -> Float {
+        let L = FreeVoiceChannel.pitchLen
+        guard pFilled == L else { return 0 }
+        for i in 0..<L {
+            var j = pPos + i; if j >= L { j -= L }
+            pLin[i] = pRing[j]
+        }
+        let fs = Float(rate) / Float(decim)
+        let lagMin = max(2, Int(fs / 420)), lagMax = min(L / 2, Int((fs / 75).rounded(.up)))
+        let W = L - lagMax
+        var e0: Float = 0
+        vDSP_svesq(pLin, 1, &e0, vDSP_Length(W))
+        var best: Float = 0
+        if e0 > 1e-9 {
+            for tau in lagMin...lagMax {
+                var r: Float = 0, e1: Float = 0
+                vDSP_dotpr(pLin, 1, pLin + tau, 1, &r, vDSP_Length(W))
+                vDSP_svesq(pLin + tau, 1, &e1, vDSP_Length(W))
+                let v = 2 * r / max(e0 + e1, 1e-12)
+                nsdf[tau] = v
+                best = max(best, v)
+            }
+        }
+        var f0: Float = 0, clarity: Float = 0
+        if best > 0.5 {
+            let thr = 0.85 * best
+            var tau = lagMin + 1
+            while tau < lagMax {
+                if nsdf[tau] >= thr && nsdf[tau] >= nsdf[tau - 1] && nsdf[tau] >= nsdf[tau + 1] {
+                    let a = nsdf[tau - 1], b = nsdf[tau], c = nsdf[tau + 1]
+                    let den = a - 2 * b + c
+                    let off = abs(den) > 1e-9 ? max(-0.5, min(0.5, 0.5 * (a - c) / den)) : 0
+                    f0 = fs / (Float(tau) + off)
+                    clarity = b
+                    break
+                }
+                tau += 1
+            }
+        }
+        let voicedNow = f0 >= 70 && f0 <= 440 && clarity > 0.62 && g > 0.5
+        FreeVoiceChannel.ease(&eVoiced, voicedNow ? g * FreeVoiceChannel.smooth(0.62, 0.92, clarity) : 0, dt, 0.015, 0.06)
+        if voicedNow {
+            let st = 12 * log2f(f0 / 100)
+            if !pitchMeanSet { pitchMean = st; pitchMeanSet = true } else { pitchMean += (st - pitchMean) * (1 - expf(-dt / 2.0)) }
+            lastF0 = f0
+            FreeVoiceChannel.ease(&ePitch, max(-1, min(1, (st - pitchMean) / 5)), dt, 0.035, 0.035)
+        } else {
+            ePitch *= expf(-dt / 0.30)
+            if abs(ePitch) < 1e-12 { ePitch = 0 }
+        }
+        return best > 0.5 ? max(clarity, best * 0.9) : max(0, best)
     }
 }

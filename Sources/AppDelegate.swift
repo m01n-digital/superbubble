@@ -231,6 +231,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, Settin
     private lazy var jellyStrengthSetting = JellyStrengthSetting(defaults: settingsDefaults, restricted: launchOptions.isTestRun)
     private lazy var clickThroughSetting = ClickThroughSetting(defaults: settingsDefaults, restricted: launchOptions.isTestRun)
     private lazy var hoverPeekSetting = HoverPeekSetting(defaults: settingsDefaults, restricted: launchOptions.isTestRun)
+    /// Freie 3D-Stile (Etappe 2): Stil (Standard „Klassisch“) und freie Position. Testläufe (`isTestRun`) lesen und speichern nie.
+    private lazy var figureStyleSetting = FigureStyleSetting(defaults: settingsDefaults, restricted: launchOptions.isTestRun)
+    private lazy var freePositionSetting = FreePositionSetting(defaults: settingsDefaults, restricted: launchOptions.isTestRun)
+    private lazy var figureStyle: FigureStyle = figureStyleSetting.stored
+    private lazy var freePosition: FreePosition = freePositionSetting.stored
+    /// Live-Hintergrund für die freie Lichtbrechung: derselbe Hardware-Rahmen wie die Götterspeise (ohne eigenen Schalter:
+    /// bei „Lichtbrechung“ ist die Brechung der Stil selbst). Ohne Freigabe/Unterstützung zeigt sie den deckenden Kristall-Look.
+    private var freeBackdropEnabled: Bool { figureStyle.usesBackdropCapture && jellySupported }
     /// Live-Hintergrund für die Götterspeise (nur bei eingeschaltetem Effekt, erteiltem Recht und sichtbarer Figur; nie im Testlauf).
     private var backdropCapture: BackdropCapture?
     /// Leistungseinschätzung dieses Macs: Hardware einmal gelesen, Stromsparmodus bei jedem Abruf live.
@@ -277,6 +285,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, Settin
         let dictionary = DictionaryStore(supportDir: support, containmentRoot: LabIdentity.supportDirOverride)
         self.dictionary = dictionary
         whisper = WhisperService(modelPathProvider: { models.usablePath }, engineOverride: options.enginePath, promptProvider: { dictionary.currentPrompt() })
+        // Schleifen-Wächter: erkennt Wiederholungsschleifen der Engine, löst den Zweitlauf ohne Fenster-Kontext aus und
+        // verhindert, dass Schleifen-Text ausgeliefert wird. Ins Protokoll geht nur der Kurzbefund ohne Diktatinhalt.
+        whisper.loopGuard = { TranscriptGuard.verdict(text: $0, units: $1, contextFree: $2, firstPass: $3)?.summary }
         let pb = TestRunIsolation.pasteboard(testRun: options.isTestRun)
         pasteboard = pb
         dictation = DictationController(whisper: whisper, models: models, history: history, textTransform: { dictionary.apply(to: $0) },
@@ -294,7 +305,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, Settin
         let restingPreview = edgePreviewActive && dictation.state == .idle && !demoThinking
         return .resolve(recording: dictation.state == .recording || demoRecording || restingPreview,
                         transcribing: dictation.state == .transcribing || demoThinking,
-                        holding: !escapeSuspended && (belly.count > 0 || overlay?.bellyDragWake == true))
+                        holding: !escapeSuspended && figureStyle.supportsBellyTray && (belly.count > 0 || overlay?.bellyDragWake == true))
     }
 
     // MARK: Start / Ende
@@ -509,12 +520,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, Settin
             }
             // Grafiktest: immer die ausdrücklich genannte Position (`--position`), sonst unten rechts – nie die gespeicherte.
             overlay.figureSize = figureSizeSetting.stored
+            overlay.freePosition = freePosition
+            overlay.figureStyle = figureStyle
+            overlay.onFreeMoved = { [weak self] p, uuid in self?.userMovedFreeFigure(to: p, display: uuid) }
+            if figureStyle.isFreeFloating { renderer.prepareFreeStyles() }   // Shader im Hintergrund, nie im ersten Frame
             overlay.position = launchOptions.grafikTest ? (launchOptions.positionOverride ?? .standard) : selectedPosition
             // Grafiktest: MacBook-Notch nachstellen (`--notch`), damit oben-mitte auch ohne Notch-Display prüfbar ist.
             if launchOptions.grafikTest, let n = launchOptions.notchSimulation {
                 overlay.notchProvider = { NotchGeometry.simulated(in: $0.frame, width: n.width, height: n.height) }
             }
             overlay.levelProvider = { [unowned self] in self.currentLevels() }
+            overlay.freeVoiceProvider = { [unowned self] in self.currentFreeVoice() }
             overlay.onHidden = { [weak self] in self?.grafikTest?.overlayDidHide() }
             // Grafiktest: immer automatisch (Fokus-Bildschirm), nie der gemerkte Bildschirm der Lab-App.
             overlay.pinnedDisplayUUID = launchOptions.grafikTest ? nil : displaySetting.stored
@@ -643,6 +659,23 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, Settin
             let lvl = phrase > 0.15 ? (0.45 + 0.42 * abs(sin(t * 14.0))) : 0.0
             let syl = phrase > 0.15 ? (0.35 + 0.65 * abs(sin(t * 19.5))) : 0.0
             return (lvl, syl, sin(t * 5.0) * 0.6, 0, 0)
+        }
+    }
+
+    /// Freie 3D-Stile: eigener Stimm-Kanal. Aufnahme -> echtes Mikrofon (`freeVoiceSignals`); Dauer-Vorschau und Ausdrucks-Demos
+    /// -> stumme synthetische Stimme (Vorschau wechselt zwischen normalem und lauterem Sprechen); sonst Stille.
+    private func currentFreeVoice() -> FreeVoiceInput? {
+        if dictation.state == .recording { return FreeVoiceInput(dictation.audio.freeVoiceSignals()) }
+        if demoStyle == nil && edgePreviewActive && dictation.state == .idle {
+            return FreeVoiceInput.demo(.talk, t: CACurrentMediaTime() - edgePreviewStart)
+        }
+        guard let style = demoStyle else { return .silent }
+        let t = CACurrentMediaTime() - demoStart
+        switch style {
+        case .schreien: return FreeVoiceInput.demo(.shout, t: t)
+        case .fluestern: return FreeVoiceInput.demo(.whisper, t: t)
+        case .plappern: return FreeVoiceInput.demo(.talk, t: t)
+        case .denken: return .silent
         }
     }
 
@@ -910,7 +943,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, Settin
             let drop = BellyStatusDropView(frame: button.bounds)
             drop.autoresizingMask = [.width, .height]
             drop.receive = { [weak self] in self?.overlay?.receiveBelly($0) == true }
-            drop.acceptsDrop = { [weak self] in self?.overlay != nil && self?.belly.draggingItemID == nil }
+            // Bauch-Ablage nur beim klassischen Rand-Stil (frei schwebend: kein Drop-Ziel, auch nicht am Menüleisten-Symbol).
+            drop.acceptsDrop = { [weak self] in
+                self?.overlay != nil && self?.belly.draggingItemID == nil && self?.figureStyle.supportsBellyTray == true
+            }
             drop.registerForDraggedTypes(BellyEdgeWake.types)
             button.addSubview(drop)
         }
@@ -961,6 +997,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, Settin
         var st = AppMenus.StatusState()
         st.restricted = restrictedTestInstance
         st.bellyCount = belly.count
+        st.bellyHiddenByStyle = !figureStyle.supportsBellyTray
         if launchOptions.windowTest && !launchOptions.grafikTest {
             st.restrictedTitle = L10n.t("Superbubble · Fenstertest")
             st.restrictedQuitTitle = L10n.t("Fenstertest beenden")
@@ -1015,7 +1052,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, Settin
 
     /// Kontextmenü der Figur. Grafiktest: nur neutraler Hinweis, ohne History oder Einstellungen anzufassen.
     private func figureContextMenu() -> NSMenu {
-        AppMenus.figureContextMenu(entries: restrictedTestInstance ? [] : history.entries, restricted: restrictedTestInstance, actions: menuActions, belly: belly.items)
+        AppMenus.figureContextMenu(entries: restrictedTestInstance ? [] : history.entries, restricted: restrictedTestInstance, actions: menuActions,
+                                   belly: belly.items, bellyHiddenByStyle: !figureStyle.supportsBellyTray)
     }
 
     private func toggleRecordingFromMenu() { if !restrictedTestInstance { dictation.toggleFromMenu() } }
@@ -1262,8 +1300,45 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, Settin
     }
 
     /// LAB Götterspeise: Aufnahme starten/aktualisieren/stoppen (nur Effekt an + Recht erteilt + Figur sichtbar).
+    /// Freie Stile: nur „Lichtbrechung“ nimmt auf (gleiche Mac- und Freigabe-Regeln); die anderen 4 nie.
     private func updateBackdropCapture() {
+        if figureStyle.isFreeFloating {
+            backdropCapture?.update(enabled: freeBackdropEnabled, overlay: overlay)
+            return
+        }
         backdropCapture?.update(enabled: effectiveJellyEnabled, overlay: overlay)
+    }
+
+    /// Live-Stilwechsel (ohne Neustart): Figur, Aufnahme, Bauch-Phase, Menüs und Einstellungen ziehen sofort nach.
+    /// Dateien in der Bauch-Ablage bleiben unangetastet (beim Zurückwechseln auf „Klassisch“ sofort wieder im Bauch).
+    private func selectFigureStyle(_ style: FigureStyle) {
+        guard !settingsLocked, figureStyleSetting.set(style) else { return }
+        figureStyle = style
+        if style.isFreeFloating { overlay?.renderer.prepareFreeStyles() }
+        overlay?.figureStyle = style
+        applyOptics()      // Hintergrund-Regeln des neuen Stils (inkl. Aufnahme an/aus)
+        applyPhase()       // Bauch-Halten nur klassisch
+    }
+
+    private func selectFreePosition(_ p: FreePosition) {
+        guard !settingsLocked, freePositionSetting.set(p) else { return }
+        freePosition = p
+        overlay?.freePosition = p
+    }
+
+    private func resetFreePosition() {
+        guard !settingsLocked, freePositionSetting.reset() else { return }
+        freePosition = .standard
+        overlay?.freePosition = .standard
+    }
+
+    /// Freies Ziehen losgelassen: freie Position (und bei Bildschirmwechsel den Bildschirm) merken. Die 8 Rand-Positionen
+    /// (`PositionSetting`) bleiben unberührt. Testläufe speichern nie.
+    private func userMovedFreeFigure(to p: FreePosition, display uuid: String?) {
+        guard freePositionSetting.set(p) else { return }
+        freePosition = p
+        if let u = uuid { displaySetting.set(u) }
+        settingsWindow.refresh()
     }
 
     private func applyOptics() {
@@ -1365,6 +1440,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, Settin
         s.appLanguage = L10n.selection
         s.dictationLanguage = dictationLanguageSetting.stored
         s.figureSize = figureSizeSetting.stored
+        s.figureStyle = overlay?.figureStyle ?? figureStyle
+        s.freePosition = overlay?.freePosition ?? freePosition
         s.bezelShadow = bezelShadowSetting.value
         s.lightMode = lightModeSetting.stored
         s.jellySupported = jellySupported
@@ -1447,6 +1524,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, Settin
             return nil
         case .figureSize(let size):
             if figureSizeSetting.set(size) { overlay?.figureSize = size }
+        case .figureStyle(let style):
+            selectFigureStyle(style)
+        case .freePosition(let p):
+            selectFreePosition(p)
+            return nil   // Ziehen im Monitor-Bild: live, ohne Menü- und Fenster-Neuaufbau bei jedem Zwischenwert
+        case .resetFreePosition:
+            resetFreePosition()
         case .bezelShadow(let shadow):
             if bezelShadowSetting.set(shadow) { overlay?.renderer.optics.bezelShadow = shadow }
             return nil
@@ -1561,6 +1645,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, Settin
             "colorId": selectedColorId,
             "customColorHex": customColor.hex,
             "figureSize": figureSizeSetting.stored.rawValue,
+            "figureStyle": figureStyle.rawValue,
+            "freePosition": [Double(freePosition.x), Double(freePosition.y)],
+            "freeBackdropEnabled": freeBackdropEnabled,
             "bezelShadowStrength": bezelShadowSetting.value.strength,
             "bezelShadowSoftness": bezelShadowSetting.value.softness,
             "bezelShadowDepth": bezelShadowSetting.value.depth,
@@ -1731,6 +1818,32 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, Settin
                             // Dasselbe bei der Mindestbreite 700 pt (Farbfelder brechen sauber auf 4 + 3 um).
                             renderOptikVariant(name: "einstellungen-figur-eigene-700-\(suffix).png", width: 700, { s in
                                 s.colorId = CustomBubbleColor.colorId; s.customColor = .standard
+                            }) { renderFreeStyles(then: done) }
+                        }
+                    }
+                }
+            }
+            // Freie 3D-Stile (Etappe 2): Stilraster mit gewähltem freiem Stil, freie Position im Monitor-Bild, „Position zurücksetzen“,
+            // Hinweis zu Bauch-Ablage/Rahmen-Schatten (3 wartende Dateien) und der ehrliche Lichtbrechungs-Status. Nur Abbildung.
+            func renderFreeStyles(then done: @escaping () -> Void) {
+                renderOptikVariant(name: "einstellungen-stil-frei-\(suffix).png", { s in
+                    s.figureStyle = .velvetFlower; s.freePosition = FreePosition(x: 0.3, y: 0.62); s.bellyCount = 3
+                    s.colorId = 5; s.clickThrough = true
+                }) {
+                    renderOptikVariant(name: "einstellungen-stil-frei-700-\(suffix).png", width: 700, { s in
+                        s.figureStyle = .neonGel; s.freePosition = .standard; s.bellyCount = 1; s.colorId = 1
+                    }) {
+                        renderOptikVariant(name: "einstellungen-stil-lichtbrechung-\(suffix).png", { s in
+                            s.figureStyle = .refraction; s.freePosition = FreePosition(x: 0.55, y: 0.45)
+                            s.jellySupported = true; s.screenCaptureGranted = false; s.screenCaptureLocked = false
+                            s.macAssessment = MacCapability.evaluate(chipName: "Apple M4 Pro", gpuCores: 20, memoryBytes: 24 << 30, hasUnifiedMemory: true, lowPowerMode: false)
+                        }) {
+                            renderOptikVariant(name: "einstellungen-stil-lichtbrechung-gesperrt-\(suffix).png", { s in
+                                // 8-GB-Mac wie im Produktivbetrieb: keine Testlauf-Sperre, damit Bild und Status den echten Text zeigen
+                                // („Nicht genutzt · Dieser Mac zeigt den deckenden Kristall-Look“), Monitor-Bühne ohne Demo-Brechung.
+                                s.figureStyle = .refraction; s.freePosition = .standard
+                                s.jellySupported = false; s.jellyGlass = false; s.screenCaptureLocked = false
+                                s.macAssessment = MacCapability.evaluate(chipName: "Apple M2", gpuCores: 8, memoryBytes: 8 << 30, hasUnifiedMemory: true, lowPowerMode: false)
                             }) { renderUpdates(then: done) }
                         }
                     }
@@ -1903,5 +2016,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, Settin
             // Dem Zielfenster kurz Zeit geben, das Einfügen zu verarbeiten, dann regulär beenden.
             DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) { NSApp.terminate(nil) }
         }
+    }
+}
+
+extension FreeVoiceInput {
+    /// 1:1 aus dem freien Stimm-Kanal der Aufnahme (`AudioCapture.freeVoiceSignals()`).
+    init(_ s: FreeVoiceSignals) {
+        self.init(loudness: s.loudness, bass: s.bass, mid: s.mid, high: s.high, whisper: s.whisper,
+                  syllable: s.syllable, phrase: s.phrase, rms: s.rms, anger: s.anger,
+                  chest: s.chest, lowMid: s.lowMid, openMid: s.openMid, upperMid: s.upperMid, presence: s.presence, sibilance: s.sibilance,
+                  centroid: s.centroid, flatness: s.flatness, flux: s.flux, fluxHigh: s.fluxHigh,
+                  pitch: s.pitch, voiced: s.voiced, vowelOpen: s.vowelOpen, vowelBright: s.vowelBright, hasTimbre: s.hasTimbre)
     }
 }

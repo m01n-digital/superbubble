@@ -34,14 +34,14 @@ else
   echo "FEHLER: unten-rechts weicht vom Referenzstand $REF ab:"; cmp "$WORK/ref/trace.txt" "$WORK/neu/trace.txt" || true; exit 1
 fi
 cp "$HERE/geo_main.swift" "$WORK/geo/main.swift"
-swiftc -O -swift-version 5 -target arm64-apple-macos14.0 "$ROOT/Sources/BubbleSim.swift" "$ROOT/Sources/L10n.swift" "$ROOT/Sources/OverlayController.swift" \
+swiftc -O -swift-version 5 -target arm64-apple-macos14.0 "$ROOT/Sources/BubbleSim.swift" "$ROOT/Sources/L10n.swift" "$ROOT/Sources/OverlayController.swift" "$ROOT/Sources/FreeBubbleStyle.swift" "$ROOT/Sources/FreeBubbleSim.swift" "$ROOT/Sources/FreeBubbleRenderer.swift" \
   "$ROOT/Sources/BubbleRenderer.swift" "$WORK/geo/main.swift" -o "$WORK/geo/positionscheck" \
   -framework Cocoa -framework Metal -framework MetalKit -framework QuartzCore
 "$WORK/geo/positionscheck"
 # 3. Echter Bildschirmwechsel des sichtbaren Panels (nur mit mindestens zwei Bildschirmen; zeigt das eigene Testpanel kurz).
 mkdir -p "$WORK/wechsel"
 cp "$HERE/wechsel_main.swift" "$WORK/wechsel/main.swift"
-swiftc -O -swift-version 5 -target arm64-apple-macos14.0 "$ROOT/Sources/BubbleSim.swift" "$ROOT/Sources/L10n.swift" "$ROOT/Sources/OverlayController.swift" \
+swiftc -O -swift-version 5 -target arm64-apple-macos14.0 "$ROOT/Sources/BubbleSim.swift" "$ROOT/Sources/L10n.swift" "$ROOT/Sources/OverlayController.swift" "$ROOT/Sources/FreeBubbleStyle.swift" "$ROOT/Sources/FreeBubbleSim.swift" "$ROOT/Sources/FreeBubbleRenderer.swift" \
   "$ROOT/Sources/BubbleRenderer.swift" "$WORK/wechsel/main.swift" -o "$WORK/wechsel/positionscheck-wechsel" \
   -framework Cocoa -framework Metal -framework MetalKit -framework QuartzCore
 "$WORK/wechsel/positionscheck-wechsel" "$ROOT/Resources/Shaders.metal"

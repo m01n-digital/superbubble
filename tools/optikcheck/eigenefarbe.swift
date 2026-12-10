@@ -66,11 +66,11 @@ func partCustomColor(preRef: BubbleRenderer) {
         for (on, optics, surf) in opticsVariants {
             let bd = surf.map { surface($0, sim) }
             for color in 0..<6 {
-                let a = render(rNew, sim, color: color, optics: optics, backdrop: bd)
-                let b = render(preRef, sim, color: color, optics: optics, backdrop: bd)
+                let pair = bitEqualPair("\(sn) · \(on) · \(colorNames[color]!)", { render(rNew, sim, color: color, optics: optics, backdrop: bd) },
+                                        { render(preRef, sim, color: color, optics: optics, backdrop: bd) })
                 compared += 1
-                badHDR += a.hdrBad
-                if a.raw != b.raw { differing.append("\(sn) · \(on) · \(colorNames[color]!)") }
+                badHDR += pair.a.hdrBad
+                if !pair.equal { differing.append("\(sn) · \(on) · \(colorNames[color]!)") }
             }
         }
     }
@@ -96,23 +96,24 @@ func partCustomColor(preRef: BubbleRenderer) {
         defer { for r in [rNew, preRef] { r.setBellyTiles([]); r.bellyUniforms = [] } }
         return body()
     }
-    var bellyCompared = 0, bellyDiff: [String] = []
+    var bellyCompared = 0, bellyRenders = 0, bellyDiff: [String] = []
     let framesBefore = rNew.bellyFrames
     for (sn, sim) in [scenes[0], scenes[4]] {
         withBelly(sim) {
             for (on, optics, surf) in [opticsVariants[0], opticsVariants[3], opticsVariants[4]] {
                 let bd = surf.map { surface($0, sim) }
                 for color in 0..<6 {
-                    let a = render(rNew, sim, color: color, optics: optics, backdrop: bd)
-                    let b = render(preRef, sim, color: color, optics: optics, backdrop: bd)
+                    let pair = bitEqualPair("Bauch \(sn) · \(on) · \(colorNames[color]!)", { render(rNew, sim, color: color, optics: optics, backdrop: bd) },
+                                            { render(preRef, sim, color: color, optics: optics, backdrop: bd) })
                     bellyCompared += 1
-                    if a.raw != b.raw { bellyDiff.append("\(sn) · \(on) · \(colorNames[color]!)") }
+                    bellyRenders += pair.renders   // Wiederholungen zeichnen den Bauch ebenfalls (Zähler unten)
+                    if !pair.equal { bellyDiff.append("\(sn) · \(on) · \(colorNames[color]!)") }
                 }
             }
         }
     }
     check("Bauch-Ablage: 6 feste Farben bitgleich zu 4e4b286 (\(bellyCompared) Frames, Gel + F3, Standard + Variante B)",
-          bellyDiff.isEmpty && rNew.bellyFrames - framesBefore == bellyCompared, bellyDiff.isEmpty ? "" : "abweichend: \(bellyDiff.prefix(6))")
+          bellyDiff.isEmpty && rNew.bellyFrames - framesBefore == bellyRenders, bellyDiff.isEmpty ? "" : "abweichend: \(bellyDiff.prefix(6))")
 
     // b) Wunschfarben
     let lava = { (sim: BubbleSim, o: RenderOptics, bd: RenderBackdrop?) in render(rNew, sim, color: 3, optics: o, backdrop: bd) }

@@ -349,9 +349,10 @@ final class DictationController {
         whisper.transcribeWithLanguage(wavURL: wavURL, audioSeconds: duration, shoutIntervals: shout) { [weak self] result in
             guard let self = self, self.jobID == job, self.state == .transcribing else { return }
             let ms = Int((CACurrentMediaTime() - t0) * 1000)
-            switch result {
-            case .failure(let error):
-                // Nichts verwerfen: Aufnahme bleibt als fehlgeschlagener Eintrag in der History und kann erneut transkribiert werden.
+            // Nichts verwerfen: Aufnahme bleibt als fehlgeschlagener Eintrag in der History und kann erneut transkribiert werden.
+            // Das gilt auch für `repetitionLoop` (Wiederholungsschleife in beiden Läufen): der Schleifen-Text kommt hier
+            // gar nicht an, es wird nichts eingefügt und die Zwischenablage bleibt unberührt.
+            let failed: (WhisperService.WhisperError) -> Void = { error in
                 let note = "\(error)"
                 if existingEntry {
                     self.history.update(id: id) { $0.note = note; $0.processingMs = ms }
@@ -361,6 +362,10 @@ final class DictationController {
                 }
                 self.onOutcome?(.failed)
                 self.setIdle(error: L10n.f("%@. Die Aufnahme liegt in der History und kann erneut transkribiert werden.", note))
+            }
+            switch result {
+            case .failure(let error):
+                failed(error)
             case .success(let transcription):
                 let rawText = transcription.text
                 // Füllwörter (nur wenn eingeschaltet) in genau der Sprache, die dieser Auftrag an Whisper geschickt hat.
@@ -370,6 +375,13 @@ final class DictationController {
                 let transformed = self.textTransform?(input) ?? Self.stripOuterGuillemets(input)
                 let cleaned = transformed.trimmingCharacters(in: .whitespacesAndNewlines)
                 if DictationController.isHallucination(cleaned, midPeak: midPeak) {
+                    // Zweitlauf nach erkannter Schleife ohne verwertbaren Text: der erste Lauf hat Sprache gehört, die
+                    // Aufnahme ist also nicht still. Sie wird nicht gelöscht, sondern wie bei der Schleife in beiden
+                    // Läufen als erneut transkribierbarer Fehler-Eintrag behalten.
+                    if transcription.afterLoop {
+                        failed(.repetitionLoopDetected)
+                        return
+                    }
                     if existingEntry {
                         self.history.update(id: id) { $0.note = L10n.t("Kein verwertbarer Text erkannt"); $0.processingMs = ms }
                     } else {

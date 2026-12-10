@@ -45,7 +45,16 @@ hash_tree() {  # stabile Hashliste der Native-Quellen (ohne Packaging/dist)
 
 # 1. Engine (eigener Build, siehe build-engine.sh)
 ENGINE="$WORK/engine/whisper-server"
-if [[ ! -x "$ENGINE" ]] || ! grep -q d1be6fde11ac6e0407606b4e42fe72d34add8037 "$WORK/engine/engine-manifest.txt" 2>/dev/null; then
+# Gecachte Engine nur wiederverwenden, wenn Commit und exakt die aktuellen Patches (Name + SHA-256) im Manifest stehen
+# und das Binary mit neutralisierten Quellpfaden gebaut wurde (Zeile „prefix-map whisper.cpp“, siehe build-engine.sh)
+PATCH_LINES=""
+for p in "$PKG_DIR"/patches/*.patch; do
+  [[ -f "$p" ]] && PATCH_LINES+="patch $(basename "$p") $(shasum -a 256 "$p" | awk '{print $1}')"$'\n'
+done
+MANIFEST_PATCH_LINES="$(grep '^patch ' "$WORK/engine/engine-manifest.txt" 2>/dev/null || true)"
+if [[ ! -x "$ENGINE" ]] || ! grep -q d1be6fde11ac6e0407606b4e42fe72d34add8037 "$WORK/engine/engine-manifest.txt" 2>/dev/null \
+   || [[ "$MANIFEST_PATCH_LINES" != "${PATCH_LINES%$'\n'}" ]] \
+   || ! grep -qx 'prefix-map whisper.cpp' "$WORK/engine/engine-manifest.txt" 2>/dev/null; then
   bash "$PKG_DIR/build-engine.sh"
 fi
 ENGINE_SHA="$(shasum -a 256 "$ENGINE" | awk '{print $1}')"

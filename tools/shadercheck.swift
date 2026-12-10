@@ -34,7 +34,23 @@ do {
         FileHandle.standardError.write("Shader-Funktionen (eigene Farbe) fehlen: \(missingCustom.joined(separator: ", "))\n".data(using: .utf8)!)
         exit(1)
     }
-    print("Shader OK (\(device.name)): \(required.joined(separator: ", ")); eigene Farbe: \(requiredCustom.joined(separator: ", "))")
+    // Freie 3D-Stile: eigene Kompilationseinheit wie im Renderer (SUPERBUBBLE_EMPTY_PASS + SUPERBUBBLE_FREE_PASS).
+    let freeOptions = MTLCompileOptions()
+    freeOptions.preprocessorMacros = ["SUPERBUBBLE_EMPTY_PASS": NSNumber(value: 1), "SUPERBUBBLE_FREE_PASS": NSNumber(value: 1)]
+    let free = try device.makeLibrary(source: source, options: freeOptions)
+    let requiredFree = ["free_quad_vs", "free_scene_fs", "free_bloom_down_fs", "free_bloom_up_fs", "free_final_fs"]
+    let missingFree = requiredFree.filter { free.makeFunction(name: $0) == nil }
+    if !missingFree.isEmpty {
+        FileHandle.standardError.write("Shader-Funktionen (freie Stile) fehlen: \(missingFree.joined(separator: ", "))\n".data(using: .utf8)!)
+        exit(1)
+    }
+    // Die freien Einstiege dürfen weder im normalen Pfad noch in der Einheit der eigenen Farbe auftauchen (getrennte Arithmetik).
+    let leaked = requiredFree.filter { library.makeFunction(name: $0) != nil || custom.makeFunction(name: $0) != nil }
+    if !leaked.isEmpty {
+        FileHandle.standardError.write("Freie Einstiege außerhalb von SUPERBUBBLE_FREE_PASS: \(leaked.joined(separator: ", "))\n".data(using: .utf8)!)
+        exit(1)
+    }
+    print("Shader OK (\(device.name)): \(required.joined(separator: ", ")); eigene Farbe: \(requiredCustom.joined(separator: ", ")); freie Stile: \(requiredFree.joined(separator: ", "))")
 } catch {
     FileHandle.standardError.write("Shader-Fehler:\n\(error)\n".data(using: .utf8)!)
     exit(1)

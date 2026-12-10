@@ -219,6 +219,59 @@ func shortDictationLanguage() {
     check("Weg C: nicht unterstützte Systemsprache ko-KR bei 0,8 s -> auto", lang(0.8) == "auto")
 }
 
+/// Fenster-Kontext: `window_context=false` in jeder Anfrage, `max_context=0` ohne Wörterbuch-Hinweis und im Zweitlauf.
+func contextFields() {
+    func list(_ f: [(name: String, value: String)]) -> [String] { f.map { "\($0.name)=\($0.value)" } }
+    func fields(_ prompt: String?, shout: Bool = false, retry: Bool = false) -> [String] {
+        list(WhisperService.inferenceFields(language: .de, wantsShout: shout, prompt: prompt, disableContext: retry))
+    }
+    let base = ["temperature=0.0", "response_format=json", "language=de"]
+    check("Felder mit Wörterbuch-Hinweis: …prompt, window_context=false, kein max_context",
+          fields("  Kubernetes  ") == base + ["prompt=Kubernetes", "window_context=false"])
+    check("Felder ohne Wörterbuch-Hinweis (nil, leer, nur Leerraum): window_context=false und max_context=0, kein prompt",
+          [nil, "", "  \n\t "].allSatisfy { fields($0) == base + ["window_context=false", "max_context=0"] })
+    check("Felder im Zweitlauf mit Hinweis: prompt bleibt, dazu max_context=0",
+          fields("Kubernetes", retry: true) == base + ["prompt=Kubernetes", "window_context=false", "max_context=0"])
+    check("Felder im Zweitlauf ohne Hinweis: max_context=0 genau einmal", fields(nil, retry: true) == base + ["window_context=false", "max_context=0"])
+    check("Felder im Schrei-Modus: verbose_json, split_on_word=true, dieselben Kontext-Felder",
+          fields("Kubernetes", shout: true) == ["temperature=0.0", "response_format=verbose_json", "language=de", "split_on_word=true",
+                                                 "prompt=Kubernetes", "window_context=false"]
+          && fields("Kubernetes", shout: true, retry: true).suffix(2) == ["window_context=false", "max_context=0"]
+          && fields(nil, shout: true).suffix(2) == ["window_context=false", "max_context=0"])
+    check("isContextFree erkennt genau max_context=0",
+          WhisperService.isContextFree([("max_context", "0")]) && !WhisperService.isContextFree([("max_context", "64")])
+          && !WhisperService.isContextFree([("window_context", "false")]) && !WhisperService.isContextFree([]))
+    var prompt: String? = "Kubernetes"
+    let svc = WhisperService(modelPathProvider: { nil }, engineOverride: "/nicht/da", port: 18999, promptProvider: { prompt })
+    let first = list(svc.requestFields(language: .de, wantsShout: false)), retry = list(svc.requestFields(language: .de, wantsShout: false, disableContext: true))
+    prompt = "   "
+    let empty = list(svc.requestFields(language: .de, wantsShout: false))
+    check("requestFields des Dienstes: Hinweis je Anfrage frisch gelesen; erster Lauf ohne, Zweitlauf mit max_context=0; leerer Hinweis sofort max_context=0",
+          first == base + ["prompt=Kubernetes", "window_context=false"] && retry == first + ["max_context=0"]
+          && empty == base + ["window_context=false", "max_context=0"])
+    check("Ohne gesetzten Wächter ist der Zweitlauf aus (die App setzt ihn in AppDelegate)", svc.loopGuard == nil)
+    let unitsJSON = WhisperService.guardUnits(json: ["text": " eins zwei\n drei\n"])
+    let unitsVerbose = WhisperService.guardUnits(json: ["text": " eins zwei drei\n", "segments": [["text": " eins zwei"], ["text": " drei"], ["start": 1.0]]])
+    check("guardUnits: json -> die Zeilen des Rohtexts; verbose_json -> zusätzlich die Segment-Texte als eigene Folge; ohne Text keine Folge",
+          unitsJSON == [[" eins zwei", " drei"]] && unitsVerbose == [[" eins zwei drei"], [" eins zwei", " drei"]] && WhisperService.guardUnits(json: [:]).isEmpty)
+    check("hasWords: Buchstaben oder Ziffern zählen, Leerraum und Satzzeichen nicht",
+          WhisperService.hasWords("Ja.") && WhisperService.hasWords(" 7 ") && !WhisperService.hasWords("") && !WhisperService.hasWords(" \n\t ")
+          && !WhisperService.hasWords("... !?"))
+    check("Transcription: afterLoop ist im Normalfall false und Teil des Vergleichs",
+          !WhisperService.Transcription(text: "x", language: .de).afterLoop
+          && WhisperService.Transcription(text: "x", language: .de) != WhisperService.Transcription(text: "x", language: .de, afterLoop: true))
+    L10n.select(.de)
+    let de = WhisperService.WhisperError.repetitionLoopDetected
+    L10n.select(.en)
+    let en = WhisperService.WhisperError.repetitionLoopDetected
+    L10n.select(.de)
+    check("Fehlerfall repetitionLoopDetected: eigenes Merkmal, nicht „abgebrochen“, Meldung in DE und EN",
+          de.repetitionLoop && !de.cancelled && en.repetitionLoop
+          && de.description == "Die Erkennung lief in eine Wiederholungsschleife, der Text wurde verworfen"
+          && en.description == "Recognition got stuck in a repetition loop, so the text was discarded"
+          && !WhisperService.WhisperError(description: "x").repetitionLoop && !WhisperService.WhisperError(description: "x", cancelled: true).repetitionLoop)
+}
+
 /// Weiche Silero-VAD-Schwellen und Padding direkt hinter `--vad -vm <Modell>`.
 func softVADArguments() {
     let args = WhisperService.serverArguments(model: "m.bin", threads: 6, port: 18999, vadModel: "v.bin", language: .de)
@@ -384,6 +437,7 @@ verification()
 softVADArguments()
 vadTraceOwnership()
 shortDictationLanguage()
+contextFields()
 do { try integration() } catch { check("Integration: \(error)", false) }
 do { try shutdownAndWait() } catch { check("shutdownAndWait: \(error)", false) }
 realVAD()

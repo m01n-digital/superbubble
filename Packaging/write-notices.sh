@@ -30,7 +30,8 @@ done
   echo "Superbubble: Hinweise zu enthaltenen Drittkomponenten / Third-party notices"
   echo
   echo "Contents/MacOS/whisper-server ist ein statischer Build von whisper.cpp $WHISPER_TAG (Commit $WHISPER_COMMIT,"
-  echo "https://github.com/ggml-org/whisper.cpp, MIT). Darin einkompiliert:"
+  echo "https://github.com/ggml-org/whisper.cpp, MIT), mit lokalem Server-Patch Packaging/patches/whisper-server-window-context.patch"
+  echo "auf examples/server/server.cpp. Darin einkompiliert:"
   echo "  - ggml (Teil von whisper.cpp, MIT)"
   echo "  - cpp-httplib 0.20.0 (examples/server/httplib.h, MIT). Die eingebundene Kopfdatei trägt den Vermerk"
   echo "    \"Copyright (c) 2025 Yuji Hirose. All rights reserved.\", die Lizenzdatei von v0.20.0 \"Copyright (c) 2017 yhirose\"."

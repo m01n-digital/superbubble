@@ -7,7 +7,10 @@
 #   update   Selbst-Updater: Ed25519, URL-/Redirect-Regeln, Limits, SHA-256, Baum, Codesignatur, Installierbarkeit, --apply-update
 #   space    Figur/Ziel-Marke auf allen Schreibtischen (Spaces), Heilung verlorener Space-Zuordnung, Zero-Idle
 #   menu     Menüleisten-Menü, Rechtsklick-Kontextmenü, Hauptmenü, Rechtsklick greift nie, Einstellungsfenster-Logik
-#   whisper  Verifikation, Abbruch, Timeout und echter verwaister Test-Listener (isolierter Port)
+#   whisper  Verifikation, Abbruch, Timeout und echter verwaister Test-Listener (isolierter Port), danach die Zweitlauf-Prüfung
+#   schleife   Schleifen-Wächter TranscriptGuard (reine Funktionen): Satz- und Wortgruppen-Schleifen, Engine-Einheiten, Negativproben, Urteil je Lauf
+#   zweitlauf  Zweitlauf ohne Fenster-Kontext über WhisperService und Diktier-Controller gegen den Test-Listener (läuft auch in „whisper“),
+#              dazu Zweitlauf ohne verwertbaren Text, widersprüchliche Läufe und Auftragswechsel mit Wiedereintritt
 #   dienst   Abbruch während Modellladen / laufender Inferenz mit echter Engine: run.sh dienst <engine> <modell> <kurz.wav> <lang.wav> [port]
 #   controller  derselbe Abbruch über den Diktier-Controller (History/Aufnahme bleiben): run.sh controller <engine> <modell> <lang.wav> [port]
 # dienst/controller brauchen seit der VAD-Einbindung das VAD-Modell: Umgebungsvariable BUBBLEHEAD_VADMODEL=<Pfad zu ggml-silero-v6.2.0.bin> (nur für diese Prüfungen).
@@ -68,26 +71,37 @@ case "${1:-}" in
     [[ -x "$APP/Contents/MacOS/Superbubble" ]] || { echo "Gebautes Bundle fehlt: $APP (erst build.sh)" >&2; exit 2; }
     "${SWIFTC[@]}" "${APPFILES[@]}" "$(prep update update_main.swift)" -o "$WORK/updatecheck" "${APPFW[@]}"
     "$WORK/updatecheck" "$WORK" "$APP" "$SRC" ;;
-  whisper)
+  schleife)
+    "${SWIFTC[@]}" "$SRC/TranscriptGuard.swift" "$(prep schleife schleife_main.swift)" -o "$WORK/schleifecheck" -framework Foundation
+    "$WORK/schleifecheck" ;;
+  whisper|zweitlauf)
     case "$WORK" in /tmp/?*|/private/tmp/?*) ;; *) echo "Whisper-Test benötigt einen temporären Arbeitsordner." >&2; exit 2 ;; esac
     FIELD="$(mktemp -d "$WORK/whisper.XXXXXX")"
     trap 'rm -rf "$FIELD"' EXIT
     clang -Wall -Wextra -Werror "$HERE/whisper_listener.c" -o "$FIELD/whisper-server"
-    "${SWIFTC[@]}" "$SRC/WhisperService.swift" "$SRC/L10n.swift" "$SRC/ShoutText.swift" "$(prep whisper whisper_main.swift)" -o "$WORK/whispercheck" -framework Foundation
     codesign --force --sign - --options runtime "$FIELD/whisper-server"
-    codesign --force --sign - --options runtime "$WORK/whispercheck"
-    "$WORK/whispercheck" "$FIELD" "$HERE/../../Resources" ;;
+    if [[ "$1" == "whisper" ]]; then
+      "${SWIFTC[@]}" "$SRC/WhisperService.swift" "$SRC/L10n.swift" "$SRC/ShoutText.swift" "$(prep whisper whisper_main.swift)" -o "$WORK/whispercheck" -framework Foundation
+      codesign --force --sign - --options runtime "$WORK/whispercheck"
+      "$WORK/whispercheck" "$FIELD" "$HERE/../../Resources"
+    fi
+    # Zweitlauf: derselbe Listener spielt die Engine nach Skript (WHISPER_TEST_SCRIPT), mit dem echten Schleifen-Wächter.
+    "${SWIFTC[@]}" "$SRC/DictationController.swift" "$SRC/MediaDucking.swift" "$SRC/SoundEffects.swift" "$SRC/HotkeyMonitor.swift" "$SRC/TextCleanup.swift" "$SRC/L10n.swift" "$SRC/AudioCapture.swift" "$SRC/WhisperService.swift" "$SRC/ShoutText.swift" "$SRC/ModelStore.swift" \
+      "$SRC/HistoryStore.swift" "$SRC/PasteService.swift" "$SRC/MemoryDefaults.swift" "$SRC/TranscriptGuard.swift" "$(prep zweitlauf zweitlauf_main.swift)" -o "$WORK/zweitlaufcheck" \
+      -framework Cocoa -framework AVFoundation -framework Accelerate -framework ApplicationServices -framework CryptoKit
+    codesign --force --sign - --options runtime "$WORK/zweitlaufcheck"
+    "$WORK/zweitlaufcheck" "$FIELD" "$HERE/../../Resources" ;;
   dienst)
     PORT="${6:-18973}"
     if lsof -nP -iTCP:"$PORT" -sTCP:LISTEN >/dev/null 2>&1; then echo "Port $PORT ist belegt – Prüfung wird nicht gestartet." >&2; exit 3; fi
-    "${SWIFTC[@]}" "$SRC/WhisperService.swift" "$SRC/L10n.swift" "$SRC/ShoutText.swift" "$(prep dienst service_main.swift)" -o "$WORK/servicecheck" -framework Foundation
+    "${SWIFTC[@]}" "$SRC/WhisperService.swift" "$SRC/L10n.swift" "$SRC/ShoutText.swift" "$SRC/TranscriptGuard.swift" "$(prep dienst service_main.swift)" -o "$WORK/servicecheck" -framework Foundation
     "$WORK/servicecheck" "$2" "$3" "$4" "$5" "$PORT" ;;
   controller)
     PORT="${5:-18973}"
     if lsof -nP -iTCP:"$PORT" -sTCP:LISTEN >/dev/null 2>&1; then echo "Port $PORT ist belegt – Prüfung wird nicht gestartet." >&2; exit 3; fi
     "${SWIFTC[@]}" "$SRC/DictationController.swift" "$SRC/MediaDucking.swift" "$SRC/SoundEffects.swift" "$SRC/HotkeyMonitor.swift" "$SRC/TextCleanup.swift" "$SRC/L10n.swift" "$SRC/AudioCapture.swift" "$SRC/WhisperService.swift" "$SRC/ShoutText.swift" "$SRC/ModelStore.swift" \
-      "$SRC/HistoryStore.swift" "$SRC/PasteService.swift" "$SRC/MemoryDefaults.swift" "$(prep controller controller_main.swift)" -o "$WORK/controllercheck" \
+      "$SRC/HistoryStore.swift" "$SRC/PasteService.swift" "$SRC/MemoryDefaults.swift" "$SRC/TranscriptGuard.swift" "$(prep controller controller_main.swift)" -o "$WORK/controllercheck" \
       -framework Cocoa -framework AVFoundation -framework Accelerate -framework ApplicationServices -framework CryptoKit
     "$WORK/controllercheck" "$2" "$3" "$4" "$WORK/controller-daten" "$PORT" ;;
-  *) echo "Aufruf: run.sh paste|modell|autostart|migration|belly|space|menu|update|d1|whisper|dienst|controller …" >&2; exit 64 ;;
+  *) echo "Aufruf: run.sh paste|modell|autostart|migration|belly|space|menu|update|d1|whisper|schleife|zweitlauf|dienst|controller …" >&2; exit 64 ;;
 esac

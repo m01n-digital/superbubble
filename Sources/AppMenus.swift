@@ -43,6 +43,8 @@ enum AppMenus {
     struct StatusState {
         enum Dictation { case idle, starting, recording, transcribing }
         var bellyCount = 0
+        /// Freier Stil aktiv: die Bauch-Ablage ist nur beim klassischen Rand-Stil sichtbar (Dateien bleiben erhalten).
+        var bellyHiddenByStyle = false
         var hasLastDictation = false
         var restricted = false
         /// Kopfzeilen der gesperrten Test-Instanz (Grafik- bzw. Fenstertest).
@@ -66,6 +68,12 @@ enum AppMenus {
 
     static func bellyStatus(_ count: Int) -> String {
         count == 1 ? L10n.t("Bauch-Ablage: 1 Datei") : L10n.f("Bauch-Ablage: %d Dateien", count)
+    }
+
+    /// Freier Stil mit belegter Bauch-Ablage: kurzer Hinweis, wo die Dateien sind.
+    static func bellyHiddenHint(_ count: Int) -> String {
+        count == 1 ? L10n.t("Bauch-Ablage: 1 Datei, sichtbar im Stil „Klassisch“")
+            : L10n.f("Bauch-Ablage: %d Dateien, sichtbar im Stil „Klassisch“", count)
     }
 
     static let maxContextEntries = 5
@@ -107,6 +115,7 @@ enum AppMenus {
         head.isEnabled = false
         menu.addItem(head)
         menu.addItem(disabled(s.statusText))
+        if s.bellyCount > 0 && s.bellyHiddenByStyle { menu.addItem(disabled(bellyHiddenHint(s.bellyCount))) }
         if s.bellyCount > 0 { menu.addItem(action(L10n.t("Bauch leeren"), #selector(MenuActions.clearBellyAction(_:)), actions)) }
         for n in s.notices { menu.addItem(disabled(clip(n, 120))) }
         if !s.hotkeyLine.isEmpty { menu.addItem(disabled(clip(s.hotkeyLine, 110))) }
@@ -155,7 +164,8 @@ enum AppMenus {
 
     /// Ruhiges Kontextmenü auf der sichtbaren Figur: bis zu 5 letzte erfolgreiche Diktate (Klick kopiert), History, Einstellungen.
     /// Gesperrte Instanz (Grafiktest): nur ein neutraler Hinweis, kein Zugriff auf Diktate oder Einstellungen.
-    static func figureContextMenu(entries: [HistoryEntry], restricted: Bool, actions: MenuActions, belly: [BellyItem] = []) -> NSMenu {
+    static func figureContextMenu(entries: [HistoryEntry], restricted: Bool, actions: MenuActions, belly: [BellyItem] = [],
+                                  bellyHiddenByStyle: Bool = false) -> NSMenu {
         let menu = NSMenu()
         menu.autoenablesItems = false
         if restricted {
@@ -164,7 +174,7 @@ enum AppMenus {
             return menu
         }
         if !belly.isEmpty {
-            menu.addItem(disabled(L10n.f("Bauch-Ablage (%d)", belly.count)))
+            menu.addItem(disabled(bellyHiddenByStyle ? bellyHiddenHint(belly.count) : L10n.f("Bauch-Ablage (%d)", belly.count)))
             for file in belly {
                 let item = action(file.name, #selector(MenuActions.revealBellyAction(_:)), actions)
                 item.toolTip = L10n.t("Im Finder zeigen")

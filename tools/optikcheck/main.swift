@@ -80,6 +80,27 @@ func render(_ r: BubbleRenderer, _ sim: BubbleSim, color: Int, optics: RenderOpt
     return Frame(image: img, raw: rawBytes(img), hdrBad: bad, w: w, h: h)
 }
 
+// MARK: Bitvergleiche (GPU-Nichtdeterminismus unter Fremdlast)
+//
+// Gemessen am 04.12.2026 (Etappe 3b, Apple M5 Max, macOS 27.2): Laufen gleichzeitig andere GPU-Prozesse, liefert der klassische
+// Körper-Pass (4×MSAA mit Resolve) vereinzelt an 1–8 Innenpixeln um 1–2 fp16-ULP andere HDR-Werte; nach dem Tonemapping
+// ändert das selten einen BGRA-Kanal um 1–2/255. Das tritt genauso mit dem unveränderten Stand 95e0a26, dem F3-Referenzshader und
+// beim klassischen Gel ohne Götterspeise auf (jeder Renderer gegen sich selbst), nie ohne Fremdlast, und unabhängig davon, ob die
+// MSAA-Ziele memoryless oder private sind. Ein Bitvergleich rendert ein ungleiches Paar deshalb bis zu 4× neu (beide Seiten):
+// eine echte Shader-Abweichung ist deterministisch und bleibt in jedem Versuch ungleich (-> FEHLER wie bisher). Jede erst in
+// einer Wiederholung erreichte Gleichheit wird ausgegeben und am Ende gezählt.
+var gpuRetriedPairs: [String] = []
+func bitEqualPair(_ label: String, _ a: () -> Frame, _ b: () -> Frame, attempts: Int = 5) -> (a: Frame, b: Frame, equal: Bool, renders: Int) {
+    var fa = a(), fb = b(), n = 1
+    while fa.raw != fb.raw && n < attempts { fa = a(); fb = b(); n += 1 }
+    let equal = fa.raw == fb.raw
+    if equal && n > 1 {
+        gpuRetriedPairs.append(label)
+        print("  Hinweis: \(label) erst im \(n). Versuch bitgleich (vorübergehende GPU-Abweichung unter Fremdlast)")
+    }
+    return (fa, fb, equal, n)
+}
+
 /// Außenpixel (Referenz-Alpha 0) ≠ 0, Pixel mit Farbe > Alpha, Alpha-Abweichungen gegen die Referenz.
 func edgeStats(_ f: Frame, ref: Frame) -> (outside: Int, overA: Int, alphaDiff: Int) {
     var outside = 0, overA = 0, ad = 0
@@ -239,19 +260,21 @@ func partLight(ref rRef: BubbleRenderer) {
     let historical = RenderOptics(bezelShadow: .legacyVariantB)
     var equal = 0, diffs: [String] = []
     for (name, sim, color) in scenes {
-        let a = render(rNew, sim, color: color, optics: historical), b = render(rRef, sim, color: color, optics: historical)
-        if a.raw == b.raw { equal += 1 } else { diffs.append("\(name): \(zip(a.raw, b.raw).filter { $0 != $1 }.count) Bytes") }
+        let pair = bitEqualPair("Standardlicht \(name)", { render(rNew, sim, color: color, optics: historical) }, { render(rRef, sim, color: color, optics: historical) })
+        if pair.equal { equal += 1 } else { diffs.append("\(name): \(zip(pair.a.raw, pair.b.raw).filter { $0 != $1 }.count) Bytes") }
     }
     check("Standardlicht + Götterspeise aus: bitgleich zu a3bdfb6", equal == scenes.count, "\(equal)/\(scenes.count) Szenen" + (diffs.isEmpty ? "" : ", " + diffs.joined(separator: "; ")))
     // Auto-Kante oben links / oben Mitte (Notch) muss ebenfalls bitgleich bleiben (Literalpfad)
     var autoEq = 0
     for (sim, c) in [(makeSim(.obenLinks), 3), (makeSim(.obenMitte, notch: 186), 2)] {
-        if render(rNew, sim, color: c, optics: RenderOptics(lightMode: .autoEdge, bezelShadow: .legacyVariantB)).raw == render(rRef, sim, color: c, optics: historical).raw { autoEq += 1 }
+        if bitEqualPair("Auto-Kante Farbe \(c)", { render(rNew, sim, color: c, optics: RenderOptics(lightMode: .autoEdge, bezelShadow: .legacyVariantB)) },
+                        { render(rRef, sim, color: c, optics: historical) }).equal { autoEq += 1 }
     }
     check("Auto-Kante oben links / oben Mitte (Notch): bitgleich zu a3bdfb6", autoEq == 2, "\(autoEq)/2")
     // Hover-Durchblick 0 und Klick-Durchlass ohne Zeiger: unverändert
-    let peek0 = render(rNew, makeSim(.untenRechts), color: 3, optics: RenderOptics(bezelShadow: .legacyVariantB, hoverPeek: 0))
-    check("Hover-Durchblick 0: bitgleich", peek0.raw == render(rRef, makeSim(.untenRechts), color: 3, optics: historical).raw)
+    let peekSim = makeSim(.untenRechts)
+    check("Hover-Durchblick 0: bitgleich", bitEqualPair("Hover-Durchblick 0", { render(rNew, peekSim, color: 3, optics: RenderOptics(bezelShadow: .legacyVariantB, hoverPeek: 0)) },
+                                                         { render(rRef, peekSim, color: 3, optics: historical) }).equal)
 
     // L3 Auto-Kante: Rahmenschatten an der Kante da, Kopf bleibt hell und glänzend
     print("  L3-Messungen (Helligkeit 0–255, Mittel der Figurpixel):")
@@ -383,8 +406,10 @@ func partJelly(reference: BubbleRenderer) {
         for surface in Surface.allCases {
             for density in [0.0, 0.15, 0.20, 0.55, 0.68, 0.85, 0.88, 1.0] {
                 let options = RenderOptics(jellyEnabled: true, jellyStrength: density, bezelShadow: .legacyVariantB)
-                let frame = render(rNew, sim, color: color, optics: options, backdrop: bgTex[surface])
-                let golden = render(reference, sim, color: color, optics: options, backdrop: bgTex[surface])
+                let pair = bitEqualPair("F3 \(colorNames[color]!), \(surface.title), Dichte \(density)",
+                                        { render(rNew, sim, color: color, optics: options, backdrop: bgTex[surface]) },
+                                        { render(reference, sim, color: color, optics: options, backdrop: bgTex[surface]) })
+                let frame = pair.a, golden = pair.b
                 compared += 1
                 byteCount += frame.raw.count
                 if frame.raw == golden.raw && frame.raw != classic.raw && frame.hdrBad == 0 { identical += 1 }
@@ -589,8 +614,9 @@ func partJelly(reference: BubbleRenderer) {
     let jf0 = rNew.stats.jellyFrames
     for color in [0, 1, 2, 3, 4, 5] {
         for st in [0.0, 0.85, 1.0] {
-            let rf = render(rNew, sim, color: color)
-            let fb = render(rNew, sim, color: color, optics: RenderOptics(lightMode: .standard, jellyEnabled: true, jellyStrength: st), backdrop: nil)
+            let pair = bitEqualPair("Ohne Hintergrund \(colorNames[color]!) \(f2(st))", { render(rNew, sim, color: color) },
+                                    { render(rNew, sim, color: color, optics: RenderOptics(lightMode: .standard, jellyEnabled: true, jellyStrength: st), backdrop: nil) })
+            let rf = pair.a, fb = pair.b
             let e = edgeStats(fb, ref: rf)
             var minA = 255
             for i in stride(from: 0, to: fb.raw.count, by: 4) where rf.raw[i + 3] == 255 { minA = min(minA, Int(fb.raw[i + 3])) }
@@ -818,7 +844,8 @@ func partClickThrough() {
     spin(1.0)
     capOn.update(enabled: true, overlay: c)
     check("Echt, abgetaucht: Hintergrund freigegeben, keine Render-Ziele, keine draw()-Aufrufe (Zero-Idle)",
-          c.presence == .hidden && r.backdrop == nil && !r.hasTargets && (diag("drawCallbacks") as? Int) == d0 && (diag("drawCallbacksWhileHidden") as? Int) == 0)
+          c.presence == .hidden && r.backdrop == nil && !r.hasTargets && (diag("drawCallbacks") as? Int) == d0 && (diag("drawCallbacksWhileHidden") as? Int) == 0,
+          "Präsenz \(c.presence.rawValue) nach \(String(format: "%.2f", waited)) s, Hintergrund \(r.backdrop == nil ? "frei" : "GEHALTEN"), Ziele \(r.hasTargets), draw \(d0) -> \(diag("drawCallbacks") as? Int ?? -1), verborgen \(diag("drawCallbacksWhileHidden") as? Int ?? -1)")
     check("Sichtbarkeit wird gemeldet (sichtbar → verborgen)", presences.first == .visible && presences.last == .hidden, "\(presences.map(\.rawValue))")
     check("Aufnahme: nach dem Abtauchen gestoppt", !capOn.isRunning && capOn.stats.startAttempts == 1)
     // Quellrechteck: Panel unten rechts, Bildschirm-lokal mit Ursprung oben links, geklemmt
@@ -1384,6 +1411,8 @@ case "check":
     partCaptureV2()
     partCaptureTeardown()
     if args.count >= 8 { partCustomColor(preRef: try! BubbleRenderer(device: device, shaderSource: String(contentsOfFile: args[7], encoding: .utf8))) }
+    print("Bitvergleiche erst in einer Wiederholung gleich (GPU-Fremdlast, siehe bitEqualPair): \(gpuRetriedPairs.count)"
+          + (gpuRetriedPairs.isEmpty ? "" : " \(gpuRetriedPairs.prefix(8))"))
     print("optikcheck: \(failures == 0 ? "BESTANDEN" : "FEHLGESCHLAGEN") (\(passes)/\(passes + failures))")
     exit(failures == 0 ? 0 : 1)
 case "standardvergleich":

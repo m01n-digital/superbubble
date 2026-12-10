@@ -26,6 +26,12 @@ if let problem = options.isolationProblem() {
     exit(66)
 }
 
+// `--freistiltest`: rein offscreen (Metal) mit eigenem `--daten`, VOR Einzelinstanz-Prüfung, NSApplication, AppDelegate, Engine
+// und Einstellungen. Schreibt ausschließlich nach `--ausgabe` und darf deshalb neben einer laufenden Superbubble prüfen.
+if options.freeStyleTest {
+    exit(FreeStyleTest.run(options))
+}
+
 // Nur eine Instanz (verhindert doppelte Overlays). Betrifft ausschließlich Prozesse mit der eigenen Bundle-ID.
 // Ausnahme: stummer Grafiktest mit eigenem, vom echten Ordner getrenntem Datenordner (`--grafiktest --daten <ordner>`).
 // Er hat keine Diktier-Taste, kein Mikrofon, keine Engine, ein Menü ohne Diktat- und Einstellungsaktionen und schreibt nichts

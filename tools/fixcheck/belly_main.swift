@@ -767,6 +767,16 @@ func exerciseIncoming(_ renderer: BubbleRenderer, file: URL) throws {
     panel.scriptedPointer = { input }
     defer { panel.forceHide(); tray.cleanup() }
     func tick(_ seconds: Double) { RunLoop.main.run(until: Date().addingTimeInterval(seconds)) }
+    /// Runloop, bis die Simulation mindestens `minSim` s weiter ist und `ok()` gilt (höchstens `maxSim` s Simulationszeit,
+    /// Notbremse 5 s Wandzeit). Gemessen (Etappe 3b): mit Durchklick steigt die Neigung zum Rand erst nach ≈ 0,30 s
+    /// Simulationszeit über 0,30 r und bleibt stationär bei ≈ 0,31 r. Ein Messpunkt nach fester Wandzeit (0,32 s) lag damit
+    /// genau auf der Schwellenkante und hing vom Frame-Takt ab. Geprüft wird jetzt der eingeschwungene Zustand.
+    func settle(minSim: Double, maxSim: Double = 1.2, until ok: () -> Bool) {
+        let c0 = panel.sim.clockTime, end = Date().addingTimeInterval(5)
+        tick(0.01)
+        while panel.sim.clockTime - c0 < minSim && Date() < end { tick(0.01) }
+        while !ok() && panel.sim.clockTime - c0 < maxSim && Date() < end { tick(0.01) }
+    }
     for p in [OverlayPosition.untenMitte, .untenRechts, .obenMitte] {
         for filled in [false, true] {
             panel.position = p
@@ -802,14 +812,25 @@ func exerciseIncoming(_ renderer: BubbleRenderer, file: URL) throws {
             for clickThrough in [false, true] {
                 panel.clickThrough = clickThrough
                 moveDrag(margin)
-                tick(0.32)
-                let lean = SIMD2(sim.symbolAnchor.x, sim.symbolAnchor.y) - rest
-                try require(view.bounds.contains(NSPoint(x: margin.x, y: margin.y)) &&
-                            !sim.hitsBody(clientX: margin.x, clientY: margin.y) &&
-                            panel.presence == .visible && !panel.bellyDragWake &&
-                            panel.diagnostics["windowIgnoresMouse"] as? Bool == true &&
-                            sim.incomingDragPoint != nil && !sim.pointerDown && simd_dot(lean, direction) > 0.30 * sim.r,
-                            "transparent margin, lean and grip: \(p) filled=\(filled) clickThrough=\(clickThrough)")
+                // Jede Teilbedingung einzeln benannt (ein Fehlschlag nennt genau die verletzte samt Messwert).
+                func marginParts() -> [(String, Bool)] {
+                    let leanR = simd_dot(SIMD2(sim.symbolAnchor.x, sim.symbolAnchor.y) - rest, direction) / sim.r
+                    return [
+                        ("Rand im Panel", view.bounds.contains(NSPoint(x: margin.x, y: margin.y))),
+                        ("Rand nicht auf dem Körper", !sim.hitsBody(clientX: margin.x, clientY: margin.y)),
+                        ("sichtbar (\(panel.presence.rawValue))", panel.presence == .visible),
+                        ("kein Bauch-Wecker", !panel.bellyDragWake),
+                        ("Panel durchlässig (windowIgnoresMouse \(panel.diagnostics["windowIgnoresMouse"] as? Bool as Any))",
+                         panel.diagnostics["windowIgnoresMouse"] as? Bool == true),
+                        ("Drag-Punkt gesetzt", sim.incomingDragPoint != nil),
+                        ("kein Griff", !sim.pointerDown),
+                        (String(format: "Neigung %.3f r > 0,30 r", leanR), leanR > 0.30)
+                    ]
+                }
+                settle(minSim: 0.32) { marginParts().allSatisfy(\.1) }
+                let violated = marginParts().filter { !$0.1 }.map(\.0)
+                try require(violated.isEmpty,
+                            "transparent margin, lean and grip: \(p) filled=\(filled) clickThrough=\(clickThrough) – verletzt: \(violated)")
                 moveDrag(sim.toClient(sim.symbolAnchor.x, sim.symbolAnchor.y))
                 tick(0.04)
                 try require(panel.diagnostics["windowIgnoresMouse"] as? Bool == false &&
@@ -831,7 +852,10 @@ func exerciseIncoming(_ renderer: BubbleRenderer, file: URL) throws {
             input = .init(x: head.x, y: head.y, down: true)
             locate(sim.toClient(target.x, target.y))
             try require(view.draggingEntered(sender).isEmpty, "plus in empty margin")
-            tick(0.32)
+            settle(minSim: 0.32) {
+                !sim.pointerDown && simd_dot(SIMD2(sim.symbolAnchor.x, sim.symbolAnchor.y) - rest, direction) > 0.30 * sim.r
+                    && sim.incomingDragPoint.map { simd_distance($0, target) < 1e-6 } == true
+            }
             let moved = SIMD2(sim.symbolAnchor.x, sim.symbolAnchor.y) - rest
             try require(!sim.pointerDown && simd_dot(moved, direction) > 0.30 * sim.r &&
                         sim.incomingDragPoint.map { simd_distance($0, target) < 1e-6 } == true,

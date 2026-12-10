@@ -649,7 +649,7 @@ do {
           && DictationLanguage.effectiveForInference(selected: .auto, audioSeconds: 0.8, preferredLanguages: de) == .de)
     check("effectiveForInference: feste Sprache bleibt (Englisch bei 0,8 s -> en), nicht unterstützte Systemsprache (ko-KR) bei 0,8 s -> auto",
           eff(.en, 0.8) == .en && eff(.ja, 0.3, ["de-DE"]) == .ja && eff(.auto, 0.8, ["ko-KR"]) == .auto && eff(.auto, 0.8, []) == .auto)
-    var argsOK = true, fieldsOK = true
+    var argsOK = true, fieldsOK = true, contextOK = true
     for l in DictationLanguage.allCases {
         let a = WhisperService.serverArguments(model: "m.bin", threads: 6, port: 18999, vadModel: "v.bin", language: l)
         if let i = a.firstIndex(of: "-l"), a.indices.contains(i + 1), a[i + 1] == l.rawValue, a.contains("--vad"), a.contains("-sns"), !a.contains("-nt") {} else { argsOK = false }
@@ -658,6 +658,13 @@ do {
             if f.first(where: { $0.name == "language" })?.value != l.rawValue || f.first(where: { $0.name == "response_format" })?.value != (shout ? "verbose_json" : "json") { fieldsOK = false }
             // verbose_json bricht sonst Segmente mitten im Wort um (gemessen); json bleibt exakt wie bisher
             if f.contains(where: { $0.name == "split_on_word" && $0.value == "true" }) != shout { fieldsOK = false }
+            // Fenster-Kontext: window_context=false immer; max_context=0 genau ohne Wörterbuch-Hinweis oder im Zweitlauf
+            for (prompt, retry) in [(nil, false), ("Kubernetes", false), (nil, true), ("Kubernetes", true)] as [(String?, Bool)] {
+                let c = WhisperService.inferenceFields(language: l, wantsShout: shout, prompt: prompt, disableContext: retry)
+                if c.filter({ $0.name == "window_context" }).map(\.value) != ["false"] { contextOK = false }
+                if c.filter({ $0.name == "max_context" }).map(\.value) != (prompt == nil || retry ? ["0"] : []) { contextOK = false }
+                if WhisperService.isContextFree(c) != (prompt == nil || retry) { contextOK = false }
+            }
         }
     }
     check("whisper-server-Start: „-l <code|auto>“, VAD und -sns bleiben, kein -nt (alle 12 Sprachen)", argsOK)
@@ -665,6 +672,14 @@ do {
     let pf = WhisperService.inferenceFields(language: .de, wantsShout: false, prompt: "  Kubernetes  ")
     let pe = WhisperService.inferenceFields(language: .de, wantsShout: false, prompt: "   ")
     check("Wörterbuch-Hinweis „prompt“ nur wenn nicht leer (getrimmt)", pf.contains { $0.name == "prompt" && $0.value == "Kubernetes" } && !pe.contains { $0.name == "prompt" })
+    check("Fenster-Kontext: jede Anfrage trägt window_context=false; max_context=0 genau ohne Wörterbuch-Hinweis oder im Zweitlauf (alle 12 Sprachen, json und verbose_json)", contextOK)
+    let pr = WhisperService.inferenceFields(language: .de, wantsShout: false, prompt: "  Kubernetes  ", disableContext: true)
+    check("Feldreihenfolge fest: mit Hinweis …prompt, window_context; ohne Hinweis …window_context, max_context; Zweitlauf …prompt, window_context, max_context",
+          pf.map(\.name) == ["temperature", "response_format", "language", "prompt", "window_context"]
+          && pe.map(\.name) == ["temperature", "response_format", "language", "window_context", "max_context"]
+          && pr.map(\.name) == ["temperature", "response_format", "language", "prompt", "window_context", "max_context"]
+          && pr.contains { $0.name == "prompt" && $0.value == "Kubernetes" },
+          pr.map { "\($0.name)=\($0.value)" }.joined(separator: " "))
     let svc = WhisperService(modelPathProvider: { nil }, engineOverride: "/nicht/da", port: 18999)
     check("WhisperService: Sprachquelle Standard = Automatisch", svc.languageProvider() == .auto)
     svc.languageProvider = { .ja }
@@ -672,14 +687,23 @@ do {
     let ws = code("WhisperService.swift"), ad = code("AppDelegate.swift")
     check("Code: Sprache je Auftrag genau einmal (effectiveLanguage -> requestFields -> inferenceFields) und im Ergebnis zurück, Start serverArguments(… languageProvider()), App setzt die Quelle",
           ws.contains("let language = self.effectiveLanguage(audioSeconds: audioSeconds)")
-          && ws.contains("for f in self.requestFields(language: language, wantsShout: wantsShout)")
-          && ws.contains("Transcription(text: composed.text, language: language)") && ws.contains("Transcription(text: ShoutText.plainText(text), language: language)")
+          && ws.contains("let fields = requestFields(language: language, wantsShout: wantsShout, disableContext: firstPass != nil)")
+          && ws.contains("Transcription(text: composed.text, language: language, afterLoop: firstPass != nil)") && ws.contains("let plain = ShoutText.plainText(text)")
+          && ws.contains("Transcription(text: plain, language: language, afterLoop: firstPass != nil)")
           && ws.contains("DictationLanguage.effectiveForInference(selected: languageProvider(), audioSeconds: audioSeconds,")
           && ws.contains("preferredLanguages: preferredLanguagesProvider())")
           && ws.contains("WhisperService.inferenceFields(language: language, wantsShout: wantsShout") && ws.contains("language: languageProvider())")
           && ad.contains("whisper.languageProvider = { [weak self] in self?.dictationLanguageSetting.stored ?? .standard }")
           && ad.contains("DictationLanguageSetting(defaults: settingsDefaults, restricted: launchOptions.grafikTest,")
           && ad.contains("preferredLanguages: launchOptions.windowTest ? { [] } : { Locale.preferredLanguages })"))
+    check("Code: Schleifen-Wächter in der App gesetzt (TranscriptGuard.verdict, nur der Kurzbefund), Zweitlauf am selben Auftrag, Schleifen-Text wird nie abgeschlossen",
+          ad.contains("whisper.loopGuard = { TranscriptGuard.verdict(text: $0, units: $1, contextFree: $2, firstPass: $3)?.summary }")
+          && ws.contains("let units = WhisperService.guardUnits(json: json)")
+          && ws.contains("guard let finding = self.loopGuard?(reply.plain, reply.units, contextFree, firstPass) else {")
+          && ws.contains("finish(.failure(.repetitionLoopDetected))")
+          && ws.contains("language: language, firstPass: reply.plain, finish: finish)")
+          && ws.contains("guard let self = self, self.activeJob == job else { return }")
+          && ws.components(separatedBy: "trace?.expect(filename)").count == 2 && ws.components(separatedBy: "currentTask = task").count == 2)
     let dc = code("DictationController.swift")
     check("Füllwörter: genau die an Whisper gesendete Sprache dieses Auftrags (kein erneutes Lesen der Einstellung), nur wenn eingeschaltet",
           dc.contains("whisper.transcribeWithLanguage(wavURL: wavURL, audioSeconds: duration, shoutIntervals: shout)")

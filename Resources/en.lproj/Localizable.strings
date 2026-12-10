@@ -88,6 +88,7 @@
 "Die Antwort der Sprach-Engine ist nicht lesbar" = "The speech engine’s response can’t be read";
 "Die Aufnahme konnte nicht gespeichert werden" = "The recording couldn’t be saved";
 "Die Aufnahme-Datei ist nicht lesbar" = "The recording file can’t be read";
+"Die Erkennung lief in eine Wiederholungsschleife, der Text wurde verworfen" = "Recognition got stuck in a repetition loop, so the text was discarded";
 "Die Figur ist in dieser Sitzung nicht verfügbar (Grafik-Fehler)." = "The figure isn’t available in this session (graphics error).";
 "Die geladene Datei ist unvollständig (%@ statt %@ Bytes)" = "The downloaded file is incomplete (%@ instead of %@ bytes)";
 "Die geladene Datei kann nicht gespeichert werden: %@" = "The downloaded file can’t be saved: %@";
@@ -533,3 +534,37 @@
 /* Eigene Farbe (Farbwähler) */
 "Eigene Farbe" = "Custom";
 "Eigene Farbe frei wählen (öffnet den Farbwähler)" = "Pick your own color (opens the color picker)";
+
+/* Freie 3D-Stile (Etappe 2) */
+"Stil" = "Style";
+"Stil, Farbe, Platz auf dem Bildschirm und Ausdruck der Figur." = "Style, color, place on screen and expression of the bubble.";
+"Klassisch" = "Classic";
+"Neon-Gel" = "Neon Gel";
+"Lichtbrechung" = "Refraction";
+"Samt-Stern" = "Velvet Star";
+"Beeren-Cluster" = "Berry Cluster";
+"Samt-Blume" = "Velvet Flower";
+"Frei schwebend" = "Free floating";
+"Am Bildschirmrand" = "At the screen edge";
+"Freie Position der Bubble" = "Free position of the bubble";
+"Position zurücksetzen" = "Reset position";
+"Klick oder Ziehen im Bild setzt die Bubble frei an ihren Platz. Auf dem Bildschirm lässt sie sich direkt mit der Maus verschieben (im Durchklick-Modus mit ⌥ Option)." = "Click or drag in the picture to place the bubble freely. On screen you can move it directly with the mouse (in click-through mode with ⌥ Option).";
+"Am echten Bildschirm testen" = "Test on screen";
+"Die echte Bubble schwebt stumm an ihrer freien Position: Stil, Farbe, Größe und Ausdrücke wirken sofort, mit der Maus lässt sie sich direkt verschieben. Taucht beim Ausschalten, beim Schließen dieses Fensters oder bei einem echten Diktat wieder ab." = "The real bubble floats silently at its free position: style, color, size and expressions apply instantly, and you can move it directly with the mouse. It dives away when you switch this off, close this window or start a real dictation.";
+"Zeigt die echte Bubble stumm an ihrer freien Position auf dem Bildschirm, damit du Stil, Farbe und Größe sofort siehst. Ohne Mikrofon, ohne Text." = "Shows the real bubble silently at its free position on screen so you see style, color and size right away. No microphone, no text.";
+"Frei schwebende Bubble" = "Free floating bubble";
+"Bauch-Ablage und Rahmen-Schatten sind nur bei der klassischen Rand-Bubble verfügbar." = "Belly tray and edge shadows are only available for the classic edge bubble.";
+"1 Datei wartet sicher in der Bauch-Ablage und erscheint wieder, sobald du zu „Klassisch“ zurückwechselst." = "1 file is waiting safely in the belly tray and reappears as soon as you switch back to “Classic”.";
+"%d Dateien warten sicher in der Bauch-Ablage und erscheinen wieder, sobald du zu „Klassisch“ zurückwechselst." = "%d files are waiting safely in the belly tray and reappear as soon as you switch back to “Classic”.";
+"Bauch-Ablage: 1 Datei, sichtbar im Stil „Klassisch“" = "Belly tray: 1 file, visible in the “Classic” style";
+"Bauch-Ablage: %d Dateien, sichtbar im Stil „Klassisch“" = "Belly tray: %d files, visible in the “Classic” style";
+"Lichtbrechung auf diesem Mac" = "Refraction on this Mac";
+"Mit Live-Hintergrund scheint durch die Bubble gebrochen durch, was dahinter liegt. Ohne passenden Mac oder ohne Freigabe der Bildschirmaufnahme zeigt sie den deckenden Kristall-Look." = "With a live background, whatever lies behind the bubble shines through it, refracted. Without a suitable Mac or without screen recording permission it shows the opaque crystal look.";
+"Für die echte Lichtbrechung liest Superbubble nur den Bereich direkt hinter der Bubble in Retina-Auflösung mit, solange sie zu sehen ist. Nichts wird gespeichert oder gesendet. Ohne Freigabe zeigt die Bubble den deckenden Kristall-Look. Nach dem Aktivieren in den Systemeinstellungen muss Superbubble ggf. einmal neu gestartet werden, damit macOS die Freigabe übernimmt." = "For real refraction, Superbubble only reads the area directly behind the bubble in Retina resolution while it is visible. Nothing is stored or sent. Without permission the bubble shows the opaque crystal look. After enabling it in System Settings, Superbubble may need to be restarted once so macOS applies the permission.";
+"Live-Lichtbrechung möglich" = "Live refraction available";
+"Die Bubble bricht live, was hinter ihr liegt." = "The bubble refracts whatever lies behind it, live.";
+"Ohne Freigabe der Bildschirmaufnahme zeigt sie den deckenden Kristall-Look." = "Without screen recording permission it shows the opaque crystal look.";
+"Kristall-Look ohne Live-Hintergrund" = "Crystal look without live background";
+"Live-Lichtbrechung braucht Apple Silicon mit 16 GB Arbeitsspeicher. Die Bubble zeigt hier den deckenden Kristall-Look." = "Live refraction needs Apple Silicon with 16 GB of memory. Here the bubble shows the opaque crystal look.";
+"Nicht genutzt · Dieser Mac zeigt den deckenden Kristall-Look" = "Not used · This Mac shows the opaque crystal look";
+"Erforderlich · Ohne Freigabe zeigt die Bubble den deckenden Kristall-Look" = "Required · Without permission the bubble shows the opaque crystal look";

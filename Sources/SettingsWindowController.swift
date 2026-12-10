@@ -55,6 +55,9 @@ struct SettingsSnapshot {
     var dictationLanguage: DictationLanguage = .standard
     /// LAB Optik & Licht (Standard: wie bisher).
     var figureSize: FigureSize = .medium
+    /// Freie 3D-Stile (Etappe 2): Darstellungsstil und freie Position.
+    var figureStyle: FigureStyle = .classic
+    var freePosition: FreePosition = .standard
     var bezelShadow = BezelShadowConfig.standard
     var lightMode: LightMode = .standard
     var jellyGlass = false
@@ -125,6 +128,10 @@ enum SettingsAction: Equatable {
     case dictationLanguage(DictationLanguage)
     /// LAB Optik & Licht
     case figureSize(FigureSize)
+    /// Freie 3D-Stile: Stil (live), freie Position (Klick/Ziehen im Monitor-Bild, live) und „Position zurücksetzen“.
+    case figureStyle(FigureStyle)
+    case freePosition(FreePosition)
+    case resetFreePosition
     case bezelShadow(BezelShadowConfig)
     case lightMode(LightMode)
     case jellyGlass(Bool)
@@ -178,7 +185,7 @@ final class SettingsWindowController: NSObject, NSWindowDelegate, NSTextViewDele
         var subtitle: String {
             switch self {
             case .general: return L10n.t("Diktier-Taste, Sprache, Verhalten beim Start und Berechtigungen.")
-            case .appearance: return L10n.t("Farbe, Platz am Bildschirmrand und Ausdruck der Figur.")
+            case .appearance: return L10n.t("Stil, Farbe, Platz auf dem Bildschirm und Ausdruck der Figur.")
             case .model: return L10n.t("Whisper-Modell für die Spracherkennung. Läuft vollständig auf diesem Mac.")
             case .dictionary: return L10n.t("Eigene Begriffe und feste Ersetzungen für bessere Ergebnisse.")
             case .diagnostics: return L10n.t("App-Infos, Sprach-Engine und Datenordner.")
@@ -378,6 +385,7 @@ final class SettingsWindowController: NSObject, NSWindowDelegate, NSTextViewDele
         if let o = keyObserver { NotificationCenter.default.removeObserver(o) }
         keyObserver = nil
         detachColorPanel(keepPending: true)   // letzte Wunschfarbe übernehmen, Farbwähler lösen und schließen
+        cancelStyleThumbnails()   // laufende Kachel-Arbeit beenden; beim Wiederöffnen wird Fehlendes neu geplant
         stopPreview()   // Zero-Idle: sofort anhalten und Render-Ziele freigeben
         onClose?()      // Dauer-Vorschau am echten Rand beenden
     }
@@ -695,6 +703,133 @@ final class SettingsWindowController: NSObject, NSWindowDelegate, NSTextViewDele
         guard let t = customPortraitTarget else { return }
         customPortraitTarget = nil
         if let img = previewEngine?.portrait(colorId: CustomBubbleColor.colorId, customColor: t.color) { t.swatch?.portrait = img }
+        refreshClassicStyleTile()   // die Klassisch-Kachel zeigt dasselbe Porträt
+    }
+
+    // MARK: Stil-Miniaturen (Etappe 2, asynchron seit Etappe 3b)
+    //
+    // Der Hauptthread plant nur und setzt fertige Bilder ein: freie Stile rendert `FigurePreviewEngine` auf ihrer eigenen
+    // Hintergrund-Queue (nie Shader-Warten, GPU-Ende oder Readback hier), Klassisch kommt aus dem Porträt-Cache der Farbfelder.
+    // Vollständig ist eine Farbe erst, wenn wirklich alle 6 Kacheln ein Bild haben: Fensterschluss bricht laufende Arbeit ab und
+    // vergisst den Farbschlüssel; jedes `refresh()` plant fehlende Kacheln wieder ein (Schließen vor dem ersten Kachel-Takt,
+    // Wiederöffnen mit derselben Farbe -> trotzdem 6/6).
+
+    private weak var styleGridForTest: StyleGridView?
+    private var styleThumbTiles: [StyleTileView] = []
+    /// Farbe, für die die Kacheln zuletzt geplant wurden ("<id>|<hex>"); "" = neu planen.
+    private var styleThumbKey = ""
+    /// Gebündelte Neuplanung beim Farbwechsel (auch Ziehen im Farbwähler).
+    private var styleThumbTimer: Timer?
+    private var styleThumbColor: (Int, CustomBubbleColor) = (0, .standard)
+    /// Auf den Shader-Rückruf der freien Stile wartend (einmal je Planung).
+    private var styleThumbAwaitingShaders = false
+    /// Diagnose/Prüfungen: Planungen und eingesetzte Bilder.
+    private(set) var styleThumbPlans = 0, styleThumbDeliveries = 0
+
+    /// Nur Prüfungen: Kacheln (Stil, aktiv, Miniatur vorhanden, Rahmen) des Stilrasters.
+    var styleTilesForTest: [(style: FigureStyle, selected: Bool, hasThumbnail: Bool, frame: NSRect)] {
+        styleThumbTiles.map { ($0.style, $0.isSelected, $0.thumbnail != nil, $0.frame) }
+    }
+    /// Nur Prüfungen: Engine-Zustand der Kacheln (offene Aufträge, Render-Threads der freien Miniaturen).
+    var styleThumbDiagnostics: (pending: Int, mainRenders: Int, backgroundRenders: Int, plans: Int, deliveries: Int) {
+        let t = previewEngine?.styleThumbRenderThreads ?? (main: 0, background: 0)
+        return (previewEngine?.styleThumbsPending ?? 0, t.main, t.background, styleThumbPlans, styleThumbDeliveries)
+    }
+
+    private var styleThumbsComplete: Bool { !styleThumbTiles.isEmpty && styleThumbTiles.allSatisfy { $0.thumbnail != nil } }
+    private var styleThumbWindowLive: Bool { window?.isVisible == true || !previewRequiresVisibleWindow }
+
+    /// Kacheln auf eine Farbe setzen: Gecachtes sofort, Fehlendes als Hintergrund-Auftrag (fertige Bilder kommen einzeln über
+    /// den Hauptthread). Freie Stile ohne fertige Shader: nach deren Rückruf neu. Fenstertest: synchron und vollständig.
+    private func updateStyleThumbnails(colorId: Int, customColor: CustomBubbleColor) {
+        styleThumbKey = "\(colorId)|\(customColor.hex)"
+        styleThumbColor = (colorId, customColor)
+        styleThumbPlans += 1
+        let pal = StatusIcon.palette(colorId: colorId, customColor: customColor)
+        var missing: [StyleTileView] = []
+        for t in styleThumbTiles {
+            t.placeholderColor = pal.mid
+            if let e = previewEngine, let img = e.cachedStyleThumbnail(t.style, colorId: colorId, customColor: customColor) {
+                t.thumbnail = img
+            } else {
+                t.thumbnail = nil
+                missing.append(t)
+            }
+        }
+        guard !missing.isEmpty, let engine = ensurePreviewEngine() else { return }
+        if snapshotMode {
+            // Nur Fenster-PNG (nie die App): synchron, damit das Bild vollständig ist.
+            for t in missing { t.thumbnail = engine.styleThumbnail(t.style, colorId: colorId, customColor: customColor, waitForShaders: true) }
+            return
+        }
+        requestMissingStyleThumbnails()
+    }
+
+    /// Fehlende Kacheln der aktuellen Farbe anfordern (nur bei sichtbarem Fenster; sonst beim nächsten `refresh()`).
+    private func requestMissingStyleThumbnails() {
+        guard !snapshotMode, styleThumbWindowLive, let engine = previewEngine else { return }
+        let key = styleThumbKey
+        let (cid, cc) = styleThumbColor
+        var needShaders = false
+        for t in styleThumbTiles where t.thumbnail == nil {
+            let r = engine.requestStyleThumbnail(t.style, colorId: cid, customColor: cc) { [weak self, weak t] img in
+                guard let self, let t, self.styleThumbKey == key, let img else { return }
+                t.thumbnail = img
+                self.styleThumbDeliveries += 1
+            }
+            if let img = r.image { t.thumbnail = img }
+            else if !r.scheduled && t.style != .classic { needShaders = true }
+        }
+        if needShaders && !styleThumbAwaitingShaders && !engine.renderer.freeStylesReady && !engine.renderer.freeStylesFailed {
+            styleThumbAwaitingShaders = true
+            engine.renderer.prepareFreeStyles { [weak self] in
+                guard let self else { return }
+                self.styleThumbAwaitingShaders = false
+                self.requestMissingStyleThumbnails()
+            }
+        }
+    }
+
+    /// Klassisch-Kachel nachziehen, sobald das Porträt der aktuellen Farbe existiert (eigene Farbe: nach dem Übersetzen).
+    private func refreshClassicStyleTile() {
+        guard let e = previewEngine, let t = styleThumbTiles.first(where: { $0.style == .classic }), t.thumbnail == nil else { return }
+        let (cid, cc) = styleThumbColor
+        if let img = e.cachedStyleThumbnail(.classic, colorId: cid, customColor: cc) { t.thumbnail = img }
+    }
+
+    /// Farbänderung (auch beim Ziehen im Farbwähler): gebündelt nach kurzer Ruhe neu planen.
+    private func scheduleStyleThumbnails(colorId: Int, customColor: CustomBubbleColor) {
+        let key = "\(colorId)|\(customColor.hex)"
+        guard key != styleThumbKey || snapshotMode else { return }
+        if snapshotMode { updateStyleThumbnails(colorId: colorId, customColor: customColor); return }
+        styleThumbKey = key
+        styleThumbColor = (colorId, customColor)
+        previewEngine?.beginStyleThumbnailBatch()   // Aufträge der alten Farbe sind überholt
+        styleThumbTimer?.invalidate()
+        styleThumbTimer = SettingsWindowController.commonTimer(0.15) { [weak self] _ in
+            guard let self else { return }
+            self.styleThumbTimer = nil
+            self.updateStyleThumbnails(colorId: self.styleThumbColor.0, customColor: self.styleThumbColor.1)
+        }
+    }
+
+    /// Bei jedem `refresh()`: neue Farbe -> neu planen; gleiche Farbe, aber noch nicht 6/6 und nichts unterwegs -> Fehlendes
+    /// erneut anfordern (deckt Schließen/Wiederöffnen, verdecktes Fenster und späte Shader ab).
+    private func syncStyleThumbnails(colorId: Int, customColor: CustomBubbleColor) {
+        if styleThumbKey != "\(colorId)|\(customColor.hex)" { scheduleStyleThumbnails(colorId: colorId, customColor: customColor); return }
+        guard !snapshotMode, !styleThumbsComplete, styleThumbTimer == nil, (previewEngine?.styleThumbsPending ?? 0) == 0 else { return }
+        refreshClassicStyleTile()
+        requestMissingStyleThumbnails()
+    }
+
+    /// Fensterschluss: Kachel-Timer und laufende Aufträge beenden; der Farbschlüssel wird vergessen, damit das nächste Öffnen
+    /// Fehlendes sicher neu plant.
+    private func cancelStyleThumbnails() {
+        styleThumbTimer?.invalidate()
+        styleThumbTimer = nil
+        styleThumbAwaitingShaders = false
+        previewEngine?.cancelStyleThumbnails()
+        styleThumbKey = ""
     }
 
     // MARK: Aktionen (eine Schleuse für alles)
@@ -1375,11 +1510,27 @@ final class SettingsWindowController: NSObject, NSWindowDelegate, NSTextViewDele
 
     private func buildAppearance(_ b: PageBuilder) -> (SettingsSnapshot) -> Void {
         let s0 = snapshot
-        // Bühne: modernes Apple-Display mit Live-3D-Figur und 8 Positionspunkten
+        // Stil: 3 × 2 Kacheln mit echten Metal-Miniaturen (asynchron gecacht; nur im Fenstertest fertig gerendert abgewartet)
+        let styleTiles = FigureStyle.allCases.map { StyleTileView(style: $0) }
+        for t in styleTiles { t.onClick = { [weak self] st in self?.send(.figureStyle(st)) } }
+        let styleGrid = StyleGridView(styleTiles)
+        styleGridForTest = styleGrid
+        styleThumbTiles = styleTiles
+        b.heading(L10n.t("Stil"))
+        b.add(SettingsCard(rows: [PaddedView(styleGrid, insetX: 10, insetY: 10)]), after: 14)
+
+        // Bühne: modernes Apple-Display mit Live-3D-Figur und 8 Positionspunkten (freie Stile: freie Position im Bild)
         let preview = ensurePreviewController(colorId: s0.colorId, position: s0.position)
+        preview?.figureStyle = s0.figureStyle
         let stage = DisplayStageView(preview: preview)
         stage.selected = s0.position
+        stage.figureStyle = s0.figureStyle
+        stage.freePosition = s0.freePosition
         stage.onPick = { [weak self] p in self?.send(.position(p)) }
+        stage.onFreePick = { [weak self] p in
+            guard let self, self.send(.freePosition(p)) else { return }
+            self.refresh()
+        }
         self.stage = stage
         let stageBox = NSView()
         stageBox.translatesAutoresizingMaskIntoConstraints = false
@@ -1398,7 +1549,13 @@ final class SettingsWindowController: NSObject, NSWindowDelegate, NSTextViewDele
         sizes.setAccessibilityLabel(L10n.t("Figurengröße"))
         let sizeRow = SettingsRow(title: L10n.t("Figurengröße"), symbol: "arrow.up.left.and.arrow.down.right", accessory: sizes)
         let posHint = WrappingLabel(L10n.t("Klick auf einen Punkt setzt die Figur an diese Ecke oder Kante. Unterwegs geht es auch mit ⌥ Option und Ziehen."), size: 11.5)
-        let stageBody = NSStackView.vertical([stageBox, posLabel, posHint], spacing: 4)
+        let resetFree = smallButton(L10n.t("Position zurücksetzen")) { [weak self] in
+            guard let self, self.send(.resetFreePosition) else { return }
+            self.refresh()
+        }
+        resetFree.setAccessibilityIdentifier("resetFreePosition")
+        let stageBody = NSStackView.vertical([stageBox, posLabel, posHint, resetFree], spacing: 4)
+        stageBody.setCustomSpacing(8, after: posHint)
         stageBody.setCustomSpacing(12, after: stageBox)
         stageBox.widthAnchor.constraint(equalTo: stageBody.widthAnchor).isActive = true
 
@@ -1447,6 +1604,7 @@ final class SettingsWindowController: NSObject, NSWindowDelegate, NSTextViewDele
             for sw in swatches { sw.isSelected = sw.isCustom }
             customSwatch?.customColor = c
             self.scheduleCustomPortrait(c, swatch: customSwatch)
+            self.scheduleStyleThumbnails(colorId: CustomBubbleColor.colorId, customColor: c)
         }
         customColorLiveUpdate = applyCustom
         if !ownReady, let e = engine {
@@ -1457,6 +1615,8 @@ final class SettingsWindowController: NSObject, NSWindowDelegate, NSTextViewDele
         }
         let swatchRow = SwatchGridView(swatches)
         swatchGridForTest = swatchRow
+        // Stil-Kacheln erst jetzt planen: die Klassisch-Kachel nimmt das eben gerenderte Farbporträt aus dem Cache.
+        updateStyleThumbnails(colorId: s0.colorId, customColor: s0.customColor)
         b.heading(L10n.t("Gel-Farbe"))
         b.add(SettingsCard(rows: [PaddedView(swatchRow, insetX: 10, insetY: 10)]), after: 14)
 
@@ -1473,6 +1633,16 @@ final class SettingsWindowController: NSObject, NSWindowDelegate, NSTextViewDele
 
         return { [weak self] s in
             guard let self = self else { return }
+            for t in styleTiles { t.isSelected = t.style == s.figureStyle; t.isEnabled = !self.locked }
+            self.syncStyleThumbnails(colorId: s.colorId, customColor: s.customColor)
+            let free = s.figureStyle.isFreeFloating
+            stage.figureStyle = s.figureStyle
+            stage.freePosition = s.freePosition
+            resetFree.isHidden = !free
+            resetFree.isEnabled = !self.locked && s.freePosition != .standard
+            posHint.stringValue = free
+                ? L10n.t("Klick oder Ziehen im Bild setzt die Bubble frei an ihren Platz. Auf dem Bildschirm lässt sie sich direkt mit der Maus verschieben (im Durchklick-Modus mit ⌥ Option).")
+                : L10n.t("Klick auf einen Punkt setzt die Figur an diese Ecke oder Kante. Unterwegs geht es auch mit ⌥ Option und Ziehen.")
             for sw in swatches { sw.isSelected = sw.colorId == s.colorId }
             if let cs = customSwatch, cs.customColor != s.customColor {
                 cs.customColor = s.customColor
@@ -1484,15 +1654,24 @@ final class SettingsWindowController: NSObject, NSWindowDelegate, NSTextViewDele
             stage.selected = s.position
             preview?.colorId = s.colorId
             preview?.optics = RenderOptics(lightMode: s.lightMode, jellyEnabled: s.jellyGlass, jellyStrength: s.jellyStrength, bezelShadow: s.bezelShadow)
-            stage.jellyBackdrop = s.jellyGlass
+            // Lichtbrechung: Demo-Brechung vor dem App-Fenster-Motiv nur auf Macs, die sie live können. Auf 8-GB-Macs ehrlich der
+            // deckende Kristall-Look wie das echte Overlay (kein Motiv, keine Brechung).
+            let freeRefraction = free && s.figureStyle.usesBackdropCapture && s.jellySupported
+            preview?.freeBackdropAllowed = s.jellySupported
+            stage.jellyBackdrop = free ? freeRefraction : s.jellyGlass
             optics.update(s)
-            posLabel.stringValue = s.position.label
+            posLabel.stringValue = free ? s.figureStyle.label + " · " + s.figureStyle.placementLabel : s.position.label
             // Fenstertest: echter, synchron gerenderter Metal-Frame statt der (offscreen leeren) MTKView
             if self.snapshotMode, let p = preview {
-                let key = "\(s.position.rawValue)-\(s.colorId)-\(s.customColor.hex)-\(s.lightMode.rawValue)-\(s.jellyGlass)-\(s.jellyStrength)-\(s.figureSize.rawValue)-\(s.bezelShadow.strength)-\(s.bezelShadow.softness)-\(s.bezelShadow.depth)"
+                let key = "\(s.position.rawValue)-\(s.colorId)-\(s.customColor.hex)-\(s.lightMode.rawValue)-\(s.jellyGlass)-\(s.jellyStrength)-\(s.figureSize.rawValue)-\(s.bezelShadow.strength)-\(s.bezelShadow.softness)-\(s.bezelShadow.depth)-\(s.figureStyle.rawValue)-\(s.freePosition.x)-\(s.freePosition.y)-\(s.jellySupported)"
                 if self.snapshotKey != key || stage.snapshotImage == nil {
                     self.snapshotKey = key
-                    stage.snapshotImage = p.snapshotFrame(scale: stage.scale * 2, backdrop: s.jellyGlass ? stage.backdropImage(for: s.position, scale: 2) : nil)
+                    if free {
+                        stage.snapshotImage = p.snapshotFrame(scale: stage.scale * 2, backdrop: freeRefraction
+                                                              ? stage.backdropImage(rect: stage.freePanelRect, scale: 2) : nil)
+                    } else {
+                        stage.snapshotImage = p.snapshotFrame(scale: stage.scale * 2, backdrop: s.jellyGlass ? stage.backdropImage(for: s.position, scale: 2) : nil)
+                    }
                 }
             }
             for btn in exprButtons { btn.isEnabled = preview != nil }
@@ -1525,8 +1704,11 @@ final class SettingsWindowController: NSObject, NSWindowDelegate, NSTextViewDele
             // Gesperrt nur durch ein echtes Diktat; die laufende Dauer-Vorschau bleibt immer ausschaltbar.
             realEdge.isEnabled = s.overlayAvailable && (!s.dictationRunning || s.edgePreviewActive)
             realEdge.state = s.edgePreviewActive ? .on : .off
+            realRow.titleLabel.stringValue = free ? L10n.t("Am echten Bildschirm testen") : L10n.t("Vorschau am Bildschirmrand")
             realRow.detailLabel?.stringValue = !s.overlayAvailable ? L10n.t("Die Figur ist in dieser Sitzung nicht verfügbar (Grafik-Fehler).")
                 : s.dictationRunning ? L10n.t("Gesperrt, solange ein Diktat läuft.")
+                : free && s.edgePreviewActive ? L10n.t("Die echte Bubble schwebt stumm an ihrer freien Position: Stil, Farbe, Größe und Ausdrücke wirken sofort, mit der Maus lässt sie sich direkt verschieben. Taucht beim Ausschalten, beim Schließen dieses Fensters oder bei einem echten Diktat wieder ab.")
+                : free ? L10n.t("Zeigt die echte Bubble stumm an ihrer freien Position auf dem Bildschirm, damit du Stil, Farbe und Größe sofort siehst. Ohne Mikrofon, ohne Text.")
                 : s.edgePreviewActive ? L10n.t("Die echte Figur bleibt am Bildschirmrand sichtbar: Farbe, Position, Größe, Licht, Rahmen-Schatten, Götterspeise, Gel-Dichte und Ausdrücke wirken sofort. Taucht beim Ausschalten, beim Schließen dieses Fensters oder bei einem echten Diktat wieder ab.")
                 : L10n.t("Zeigt die echte Figur dauerhaft stumm am Bildschirmrand, damit du Größe, Rahmen-Schatten und weitere Änderungen sofort siehst. Ohne Mikrofon, ohne Text.")
         }
@@ -1658,6 +1840,20 @@ final class SettingsWindowController: NSObject, NSWindowDelegate, NSTextViewDele
                                        detail: L10n.t("Blendet die Figur unter dem Mauszeiger ohne ⌥ Option etwas ab, damit Text dahinter leichter lesbar bleibt. Standardmäßig aus, damit Farbe und Helligkeit unverändert bleiben."),
                                        symbol: "eye", accessory: hoverPeekSwitch)
 
+        // Freie Stile (Etappe 2): Hinweis statt Rand-Optik; bei „Lichtbrechung“ ehrlicher Mac- und Aufnahme-Status.
+        let freeHint = WrappingLabel("", size: 11.5)
+        freeHint.setAccessibilityIdentifier("freeStyleHint")
+        let freeHintRow = SettingsRow(title: L10n.t("Frei schwebende Bubble"), detail: nil, symbol: "info.circle", extra: freeHint)
+        let refrDot = StatusDot(), refrTitle = NSTextField(wrappingLabelWithString: "")
+        refrTitle.font = .systemFont(ofSize: 11.5, weight: .medium)
+        let refrDetail = WrappingLabel("", size: 11)
+        let refrBox = NSStackView.vertical([statusLine(refrDot, refrTitle), refrDetail], spacing: 3)
+        let refrRow = SettingsRow(title: L10n.t("Lichtbrechung auf diesem Mac"),
+                                  detail: L10n.t("Mit Live-Hintergrund scheint durch die Bubble gebrochen durch, was dahinter liegt. Ohne passenden Mac oder ohne Freigabe der Bildschirmaufnahme zeigt sie den deckenden Kristall-Look."),
+                                  symbol: "sparkles", extra: refrBox)
+        let capDetailClassic = capRow.detailLabel?.stringValue ?? ""
+        let capDetailFree = L10n.t("Für die echte Lichtbrechung liest Superbubble nur den Bereich direkt hinter der Bubble in Retina-Auflösung mit, solange sie zu sehen ist. Nichts wird gespeichert oder gesendet. Ohne Freigabe zeigt die Bubble den deckenden Kristall-Look. Nach dem Aktivieren in den Systemeinstellungen muss Superbubble ggf. einmal neu gestartet werden, damit macOS die Freigabe übernimmt.")
+
         let card = SettingsCard(rows: [lightRow, shadows.row, jellyRow, clickRow])
         var shownRows: [NSView] = []
         let actionsLocked = locked
@@ -1670,14 +1866,49 @@ final class SettingsWindowController: NSObject, NSWindowDelegate, NSTextViewDele
             clickSwitch.state = s.clickThrough ? .on : .off
             hoverPeekSwitch.state = s.clickThroughHoverPeek ? .on : .off
             if !slider.isTracking { slider.doubleValue = s.jellyStrength }
-            var rows: [NSView] = [lightRow, shadows.row, jellyRow]
-            if s.jellyGlass {
-                rows += [densityRow, capRow]
-                if !s.screenCaptureGranted { rows.append(capActionRow) }
-                else if case .failed = s.captureLiveState { rows.append(capActionRow) }
+            let free = s.figureStyle.isFreeFloating
+            let refraction = s.figureStyle == .refraction
+            var rows: [NSView]
+            if free {
+                // Keine Rand-Optik (Licht, Rahmen-Schatten, Götterspeise, Durchscheinen): nur Hinweis, ggf. Lichtbrechungs-Status, Durchklick.
+                var hint = L10n.t("Bauch-Ablage und Rahmen-Schatten sind nur bei der klassischen Rand-Bubble verfügbar.")
+                if s.bellyCount == 1 {
+                    hint += " " + L10n.t("1 Datei wartet sicher in der Bauch-Ablage und erscheint wieder, sobald du zu „Klassisch“ zurückwechselst.")
+                } else if s.bellyCount > 1 {
+                    hint += " " + L10n.f("%d Dateien warten sicher in der Bauch-Ablage und erscheinen wieder, sobald du zu „Klassisch“ zurückwechselst.", s.bellyCount)
+                }
+                freeHint.stringValue = hint
+                rows = [freeHintRow]
+                if refraction {
+                    rows += [refrRow, capRow]
+                    if s.jellySupported {
+                        if !s.screenCaptureGranted { rows.append(capActionRow) }
+                        else if case .failed = s.captureLiveState { rows.append(capActionRow) }
+                    }
+                }
+                rows.append(clickRow)
+            } else {
+                rows = [lightRow, shadows.row, jellyRow]
+                if s.jellyGlass {
+                    rows += [densityRow, capRow]
+                    if !s.screenCaptureGranted { rows.append(capActionRow) }
+                    else if case .failed = s.captureLiveState { rows.append(capActionRow) }
+                }
+                rows.append(clickRow)
+                if s.clickThrough { rows.append(hoverPeekRow) }
             }
-            rows.append(clickRow)
-            if s.clickThrough { rows.append(hoverPeekRow) }
+            capRow.detailLabel?.stringValue = refraction ? capDetailFree : capDetailClassic
+            if let a = s.macAssessment, s.jellySupported {
+                refrDot.color = a.tier == .recommended ? .systemGreen : .systemBlue
+                refrTitle.stringValue = L10n.t("Live-Lichtbrechung möglich")
+                refrDetail.stringValue = a.hardwareLine + ". " + (s.screenCaptureGranted ? L10n.t("Die Bubble bricht live, was hinter ihr liegt.")
+                    : L10n.t("Ohne Freigabe der Bildschirmaufnahme zeigt sie den deckenden Kristall-Look."))
+            } else {
+                refrDot.color = .systemGray
+                refrTitle.stringValue = L10n.t("Kristall-Look ohne Live-Hintergrund")
+                refrDetail.stringValue = (s.macAssessment.map { $0.hardwareLine + ". " } ?? "")
+                    + L10n.t("Live-Lichtbrechung braucht Apple Silicon mit 16 GB Arbeitsspeicher. Die Bubble zeigt hier den deckenden Kristall-Look.")
+            }
             if rows != shownRows {
                 card.setRows(rows)
                 shownRows = rows
@@ -1699,9 +1930,13 @@ final class SettingsWindowController: NSObject, NSWindowDelegate, NSTextViewDele
             if s.screenCaptureLocked {
                 capDot.color = .systemGray
                 capLabel.stringValue = L10n.t("Im Testlauf gesperrt (keine Abfrage)")
+            } else if refraction && !s.jellySupported {
+                capDot.color = .systemGray
+                capLabel.stringValue = L10n.t("Nicht genutzt · Dieser Mac zeigt den deckenden Kristall-Look")
             } else if !s.screenCaptureGranted {
                 capDot.color = .systemOrange
-                capLabel.stringValue = L10n.t("Erforderlich · Ohne Freigabe bleibt das klassische Gel aktiv")
+                capLabel.stringValue = (refraction ? L10n.t("Erforderlich · Ohne Freigabe zeigt die Bubble den deckenden Kristall-Look")
+                                        : L10n.t("Erforderlich · Ohne Freigabe bleibt das klassische Gel aktiv"))
                     + (s.screenCaptureRequested ? "\n" + restartHint : "")
             } else {
                 switch s.captureLiveState {
@@ -1720,7 +1955,7 @@ final class SettingsWindowController: NSObject, NSWindowDelegate, NSTextViewDele
                     capLabel.stringValue = L10n.t("Erteilt · Bereit (startet erst, wenn die Figur sichtbar ist)")
                 }
             }
-            capAllow.isHidden = s.screenCaptureGranted && !s.screenCaptureLocked
+            capAllow.isHidden = (s.screenCaptureGranted && !s.screenCaptureLocked) || (refraction && !s.jellySupported)
             let canAct = !actionsLocked && !s.screenCaptureLocked
             capAllow.isEnabled = canAct && !s.screenCaptureRequestPending
             capSettings.isEnabled = canAct

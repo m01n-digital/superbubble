@@ -260,6 +260,17 @@ final class OverlayController: NSObject, MTKViewDelegate {
         var spaceDuckAborts = 0          // abgebrochen ohne Auftauchen (Aktivitätsende, forceHide, Positions-/Bildschirmwechsel)
         var spaceDuckReactionsSuppressed = 0 // nachgereichte Abschluss-Reaktion nach Aktivitätsende im Duck verworfen
         var spaceDuckLastBottomMs = -1.0 // Dauer unten vor dem letzten Wiederauftauchen
+        // Freie 3D-Stile (Etappe 2)
+        var styleSwitches = 0            // Live-Stilwechsel
+        var freeFrames = 0               // draw()-Aufrufe über den freien Pfad
+        var freeDragStarts = 0           // freies Ziehen begonnen (über die 3-pt-Schwelle)
+        var freeDragCommits = 0          // freies Ziehen losgelassen: neue freie Position gemeldet
+        var freeDisplayChanges = 0       // dabei auf einen anderen Bildschirm gezogen (Ziel-Display gemerkt)
+        var freePokes = 0                // kurzer Klick ohne Ziehen: Antippen
+        var freeOptionGrips = 0          // Griff mit gehaltener ⌥ (Durchklick-Modus)
+        var freeGripsRefused = 0         // Druck auf die Figur im Durchklick-Modus ohne ⌥: geht durch
+        var freePlacements = 0           // Panel an der freien Position platziert (Aufwachen, Größe, Bildschirm, Position)
+        var freeDropRejects = 0          // Datei-Drag/Drop bei freiem Stil abgelehnt (keine Bauch-Ablage)
     }
 
     /// Ungeklemmte Abstände zwischen draw()-Aufrufen der aktuellen bzw. letzten sichtbaren Phase (seit wake()).
@@ -370,7 +381,8 @@ final class OverlayController: NSObject, MTKViewDelegate {
             if !dropHover { panelDragPoint = nil; setBellyWake(false) }
             return
         }
-        guard belly != nil, belly?.draggingItemID == nil, let board = dragPasteboard else { return }
+        // Bauch-Ablage nur beim klassischen Rand-Stil: frei schwebend kein Kanten-Wecker.
+        guard figureStyle.supportsBellyTray, belly != nil, belly?.draggingItemID == nil, let board = dragPasteboard else { return }
         let point = mouseLocation()
         if presence == .visible && !bellyDragWake && !contentFrame.insetBy(dx: -160, dy: -160).contains(point) {
             approachPoint = nil
@@ -406,6 +418,14 @@ final class OverlayController: NSObject, MTKViewDelegate {
     }
 
     func dropOperation(types: [NSPasteboard.PasteboardType], mask: NSDragOperation, at point: NSPoint) -> NSDragOperation {
+        guard figureStyle.supportsBellyTray else {
+            // Frei schwebend: kein Datei-Drop-Ziel (Bauch-Ablage nur beim klassischen Rand-Stil).
+            approachPoint = nil
+            panelDragPoint = nil
+            dropHover = false
+            stats.freeDropRejects += 1
+            return []
+        }
         let operation = BellyEdgeWake.operation(for: mask)
         // AppKit owns the drag inside the destination, including empty panel margins.
         approachPoint = nil
@@ -416,6 +436,14 @@ final class OverlayController: NSObject, MTKViewDelegate {
     }
 
     func receiveBelly(_ board: NSPasteboard) -> Bool {
+        guard figureStyle.supportsBellyTray else {
+            consumeDragPasteboard()
+            panelDragPoint = nil
+            dropHover = false
+            setBellyWake(false)
+            stats.freeDropRejects += 1
+            return false
+        }
         let accepted = belly?.draggingItemID == nil && belly?.receive(board) == true
         consumeDragPasteboard()
         panelDragPoint = nil
@@ -480,8 +508,150 @@ final class OverlayController: NSObject, MTKViewDelegate {
         didSet {
             guard figureSize != oldValue else { return }
             sim.figureScale = figureSize.scale
+            freeSim?.size = figureSize
             if presence != .hidden { placeOnCurrentScreen(display: true) }
         }
+    }
+
+    // MARK: Freie 3D-Stile (Etappe 2)
+
+    /// Darstellungsstil. `.classic`: unverändert am Bildschirmrand (8 Anker, Notch, Rahmen-Schatten, Götterspeise, Bauch-Ablage,
+    /// Umziehen). Die 5 freien Stile schweben frei an `freePosition` im sichtbaren Bereich des Bildschirms (`visibleFrame`).
+    /// Wirkt sofort, auch sichtbar (ohne Neustart).
+    var figureStyle: FigureStyle = .classic {
+        didSet { if figureStyle != oldValue { figureStyleChanged(from: oldValue) } }
+    }
+    var isFreeFloating: Bool { figureStyle.isFreeFloating }
+    /// Freie Position (normiert im `visibleFrame`). Unabhängig von den 8 Rand-Positionen (`position`). Wirkt sofort.
+    var freePosition: FreePosition = .standard {
+        didSet { if freePosition != oldValue && !committingFreeDrag { freePositionChanged() } }
+    }
+    /// Freies Ziehen losgelassen: neue freie Position und (nur bei Wechsel des Bildschirms) dessen UUID. Speichern entscheidet
+    /// der Besitzer (Testläufe: nie). Die 8 Rand-Positionen bleiben unberührt.
+    var onFreeMoved: ((FreePosition, String?) -> Void)?
+    /// Simulation des aktiven freien Stils (nil bei `.classic`, bis zum ersten Einblenden bzw. nach einem Stilwechsel).
+    private(set) var freeSim: FreeBubbleSim?
+    /// Geskripteter Zeiger in GLOBALEN Bildschirm-Koordinaten (nur Prüfungen; das freie Panel bewegt sich beim Ziehen mit).
+    var scriptedGlobalPointer: (() -> ScriptedPointer?)?
+    private struct FreeGrab {
+        let start: NSPoint            // Zeiger beim Druck (global)
+        let offset: NSPoint           // Zeiger minus Panelmitte beim Druck
+        let startDisplayID: CGDirectDisplayID?
+        var moved = false
+        var lastPoint: NSPoint
+        var lastTime: CFTimeInterval
+        var velocity = (x: 0.0, y: 0.0)
+    }
+    private var freeGrab: FreeGrab?
+    private var freePointerOver = false
+    private var committingFreeDrag = false
+    private var lastFreeGeometryPush: CFTimeInterval = 0
+    /// Läuft gerade ein freies Ziehen (über die Schwelle)?
+    var isFreeDragging: Bool { freeGrab?.moved == true }
+
+    /// Panelrahmen eines freien Stils: Quadrat `FreeBubbleSim.panelSide`, Mitte an `position` im `visible`-Bereich, auf ganze
+    /// Punkte gerundet und vollständig im `visible`-Bereich (passt es nicht, mittig). Rein rechnerisch.
+    static func freePanelFrame(visible: NSRect, position: FreePosition, figureSize: FigureSize) -> NSRect {
+        let side = CGFloat(FreeBubbleSim.panelSide(for: figureSize))
+        let c = position.center(in: visible, panelSize: NSSize(width: side, height: side))
+        return clampFreeFrame(NSRect(x: c.x - side / 2, y: c.y - side / 2, width: side, height: side), visible: visible)
+    }
+
+    /// Ganzzahlig und innerhalb von `visible` (je Achse; ist das Panel größer, mittig).
+    static func clampFreeFrame(_ r: NSRect, visible v: NSRect) -> NSRect {
+        func axis(_ lo: CGFloat, _ len: CGFloat, _ vLo: CGFloat, _ vLen: CGFloat) -> CGFloat {
+            let minLo = vLo.rounded(.up), maxLo = (vLo + vLen - len).rounded(.down)
+            guard minLo <= maxLo else { return (vLo + (vLen - len) / 2).rounded() }
+            return min(maxLo, max(minLo, lo.rounded()))
+        }
+        return NSRect(x: axis(r.minX, r.width, v.minX, v.width), y: axis(r.minY, r.height, v.minY, v.height), width: r.width, height: r.height)
+    }
+
+    /// Erwarteter freier Panelrahmen auf dem aktuellen Panel-Bildschirm (Diagnose/Prüfungen).
+    var expectedFreeFrame: NSRect {
+        let screen = window.screen ?? fallbackScreen()
+        return OverlayController.freePanelFrame(visible: screen?.visibleFrame ?? NSRect(x: 0, y: 0, width: 1440, height: 900),
+                                                position: freePosition, figureSize: figureSize)
+    }
+
+    /// Antrieb für die freie Simulation (Bauch-Halten gibt es frei schwebend nicht).
+    private var freeDrive: BubbleSim.Drive { drive == .holding ? .none : drive }
+
+    @discardableResult
+    private func ensureFreeSim() -> FreeBubbleSim {
+        if let f = freeSim, f.style == figureStyle { return f }
+        let f = FreeBubbleSim(style: figureStyle)
+        f.size = figureSize
+        f.setDrive(freeDrive)
+        freeSim = f
+        return f
+    }
+
+    /// Freies Panel auf `screen` an `freePosition` setzen (Größe, Bildschirm, Position, Aufwachen).
+    private func placeFree(on screen: NSScreen?, display: Bool) {
+        let vis = screen?.visibleFrame ?? NSRect(x: 0, y: 0, width: 1440, height: 900)
+        let rect = OverlayController.freePanelFrame(visible: vis, position: freePosition, figureSize: figureSize)
+        applyPanelFrame(rect, notch: nil, display: display)
+        freeSim?.size = figureSize
+        stats.freePlacements += 1
+    }
+
+    private func freePositionChanged() {
+        guard isFreeFloating, presence != .hidden, freeGrab == nil else { return }
+        placeFree(on: window.screen ?? fallbackScreen(), display: true)
+        forceInputTick = true
+    }
+
+    /// Live-Stilwechsel. Verborgen: gilt beim nächsten Einblenden. Sichtbar: Panel sofort an die Stelle des neuen Stils (Rand bzw.
+    /// freie Position), der neue Stil taucht dort weich auf. Render-Ziele des alten Pfads werden freigegeben.
+    private func figureStyleChanged(from old: FigureStyle) {
+        stats.styleSwitches += 1
+        if figureStyle.isFreeFloating { renderer.prepareFreeStyles() }
+        freeGrab = nil
+        freePointerOver = false
+        freeSim = nil
+        if !figureStyle.supportsBellyTray {
+            // Bauch-Ablage aus: laufende Griffe/Drops lösen. Abgelegte Dateien bleiben unangetastet in der Ablage.
+            belly?.endPull()
+            panelDragPoint = nil
+            dropHover = false
+            approachPoint = nil
+            sim.incomingDragPoint = nil
+            setBellyWake(false)
+        }
+        guard presence != .hidden else { return }
+        if sim.moving { cancelMove() }
+        cancelSpaceDuck()
+        renderer.releaseTransientResources()
+        let screen = window.screen ?? fallbackScreen()
+        if figureStyle.isFreeFloating {
+            ensureFreeSim()
+            placeFree(on: screen, display: false)
+            hoverPeek = 0
+            hoverPeekTarget = 0
+            renderer.optics.hoverPeek = 0
+        } else {
+            let rect = frame(on: screen, position: position)
+            applyPanelFrame(rect, notch: notch(for: screen), display: false)
+            applyNotchMode(screen)
+            sim.layout(width: Double(view.bounds.width), height: Double(view.bounds.height))
+            sim.restartEmergence()
+        }
+        lastFrameTime = CACurrentMediaTime()
+        forceInputTick = true
+        updateFrameRate()
+        onPanelGeometryChanged?()
+    }
+
+    /// Zeiger über der sichtbaren freien Figur? (Kreis um die Panelmitte, Radius aus der projizierten Grenzkugel.)
+    func freeHits(globalPoint g: NSPoint) -> Bool {
+        guard isFreeFloating, presence == .visible, let fs = freeSim, fs.presence > 0.25 else { return false }
+        let f = contentFrame
+        let R = fs.bound, z = FreeBubbleSim.camZ
+        guard R > 0, R < z * 0.9 else { return false }
+        let projected = R * z / (z * z - R * R).squareRoot() * fs.pointsPerUnit
+        let radius = max(28, projected * 0.78)
+        return hypot(Double(g.x - f.midX), Double(g.y - f.midY)) <= radius
     }
     var colorId: Int
     /// Wunschfarbe für Farb-ID 6 („Eigene Farbe“); bei den festen Farben ohne Wirkung.
@@ -531,6 +701,9 @@ final class OverlayController: NSObject, MTKViewDelegate {
 
     /// Liefert Pegel/Silbe/Tilt sowie Wut/Flüstern (Audio oder synthetische Demo). Wird nur während sichtbarer Frames aufgerufen.
     var levelProvider: () -> (level: Double, syllable: Double, tilt: Double, anger: Double, whisper: Double) = { (0, 0, 0, 0, 0) }
+    /// Freie 3D-Stile: eigener Stimm-Kanal (ungeklemmte Lautheit, 3 Bänder, flinkes Flüstern). nil -> `levelProvider` wie bisher.
+    /// Der klassische Pfad nutzt ausschließlich `levelProvider`.
+    var freeVoiceProvider: (() -> FreeVoiceInput?)?
     var scriptedPointer: (() -> ScriptedPointer?)?
     /// PNG-Ausgaben für die nächsten Figur-Frames, je Frame eine (Grafiktest).
     var pendingCaptures: [URL] = []
@@ -571,7 +744,8 @@ final class OverlayController: NSObject, MTKViewDelegate {
         renderer.optics.lightMode = lightMode
         renderer.optics.jellyEnabled = jellyEnabled
         renderer.optics.jellyStrength = jellyStrength
-        if !jellyEnabled { renderer.backdrop = nil }
+        // Freie Lichtbrechung liest denselben Live-Hintergrund unabhängig vom klassischen Götterspeise-Schalter.
+        if !jellyEnabled && !figureStyle.usesBackdropCapture { renderer.backdrop = nil }
     }
 
     /// Eigene Fenster (Overlay-Panel, Ziel-Marke), die eine Bildschirmaufnahme ausschließen muss.
@@ -672,7 +846,9 @@ final class OverlayController: NSObject, MTKViewDelegate {
     // MARK: Steuerung
 
     /// Einziger Weg, die Figur zu zeigen: expliziter Aktivitätsbeginn (`speaking`/`thinking`). `.none` lässt sie abtauchen.
-    func setDrive(_ newDrive: BubbleSim.Drive) {
+    func setDrive(_ requested: BubbleSim.Drive) {
+        // Frei schwebend gibt es kein Bauch-Halten: die Figur bleibt im Zero-Idle, auch wenn noch Dateien in der Ablage liegen.
+        let newDrive: BubbleSim.Drive = requested == .holding && !figureStyle.supportsBellyTray ? .none : requested
         guard newDrive != drive else { return }
         if newDrive != .none {
             leavingWakeZone = false
@@ -688,12 +864,15 @@ final class OverlayController: NSObject, MTKViewDelegate {
                 presence = .visible
             }
             sim.setDrive(newDrive)
+            if isFreeFloating { ensureFreeSim().setDrive(newDrive) }
         } else {
             // Aktivität endet während des Space-Duck: kein Wiederauftauchen (auch nicht für eine Abschluss-Reaktion),
             // normales Abtauchen in den Ruhezustand.
             if sim.spaceDucking { stats.spaceDuckAborts += 1; sim.cancelReaction(); spaceDuckEndedByIdle = true }
+            if let fs = freeSim, fs.ducking { stats.spaceDuckAborts += 1; fs.ducking = false; spaceDuckEndedByIdle = true }
             spaceDuckBottomSince = 0
             sim.setDrive(.none)
+            freeSim?.setDrive(.none)
             if presence == .visible { presence = .diving }
         }
         forceInputTick = true
@@ -705,6 +884,12 @@ final class OverlayController: NSObject, MTKViewDelegate {
         guard presence != .hidden else { return }
         // Aktivität endete mitten im Space-Duck: kein Hochploppen für eine nachgereichte Reaktion, weiter in den Ruhezustand.
         if spaceDuckEndedByIdle { stats.spaceDuckReactionsSuppressed += 1; return }
+        if isFreeFloating {
+            // Freie Stile haben kein Gesichts-Repertoire für „Aha!“/„Hä?“: ein kurzes Ausbubbeln beim „Aha!“, sonst nichts.
+            if case .aha = reaction { freeSim?.poke() }
+            forceInputTick = true
+            return
+        }
         sim.startReaction(reaction)
         forceInputTick = true
     }
@@ -777,6 +962,7 @@ final class OverlayController: NSObject, MTKViewDelegate {
         if sim.moving { cancelMove() }
         sim.position = position
         guard presence != .hidden else { return }   // verborgen: beim nächsten Einblenden frisch platziert
+        guard !isFreeFloating else { return }       // frei schwebend: die Rand-Position gilt erst wieder bei „Klassisch“
         cancelSpaceDuck()                           // die Figur wächst an der neuen Stelle ohnehin frisch heraus
         // Auf demselben Bildschirm bleiben, nur Kante/Ecke wechseln; die Figur taucht an der neuen Stelle neu auf.
         let screen = window.screen ?? fallbackScreen()
@@ -856,6 +1042,13 @@ final class OverlayController: NSObject, MTKViewDelegate {
     /// umgezogen wird und der Punkt in ihrer Hitbox liegt. Ändert keinen Zustand der Figur (kein Griff, kein Umziehen, kein
     /// `onOptionDrag`) und berührt das Diktat nicht.
     func contextMenu(atScreenPoint g: NSPoint) -> NSMenu? {
+        if isFreeFloating {
+            // Frei schwebend: dasselbe Menü, Treffer auf die sichtbare Bubble, nie während eines freien Ziehens.
+            guard !isFreeDragging, freeHits(globalPoint: g) else { stats.contextMenuMisses += 1; return nil }
+            guard let menu = contextMenuProvider?() else { return nil }
+            stats.contextMenuOpens += 1
+            return menu
+        }
         let f = contentFrame
         guard presence == .visible, !sim.moving, !sim.pointerDown,
               sim.hitsBody(clientX: Double(g.x - f.minX), clientY: Double(f.maxY - g.y)) else {
@@ -868,7 +1061,11 @@ final class OverlayController: NSObject, MTKViewDelegate {
     }
     /// LAB Umziehen + Diktier-Taste ⌥ Rechts: Zeiger liegt gerade über der sichtbaren Figur, greift sie oder zieht sie um.
     /// Ein ⌥-Druck in dieser Lage gehört dem Umziehen, nicht dem Diktat (AppDelegate: `HotkeyMonitor.shouldSwallowPress`).
-    var pointerEngagedWithFigure: Bool { presence != .hidden && (sim.pointerOverBody || sim.pointerDown || sim.moving) }
+    var pointerEngagedWithFigure: Bool {
+        guard presence != .hidden else { return false }
+        if isFreeFloating { return freePointerOver || freeGrab != nil }
+        return sim.pointerOverBody || sim.pointerDown || sim.moving
+    }
     /// LAB Umziehen: einmal je Griff gemeldet, sobald ⌥ als Umzieh-Taste dient (Griff mit gehaltener ⌥-Taste – auch wenn ⌥
     /// erst während des Ziehens dazukommt – oder Umziehen begonnen). AppDelegate entzieht dann einen gerade gehaltenen
     /// ⌥-Rechts-Diktierdruck dem Diktat (`HotkeyMonitor.absorbCurrentPress`).
@@ -1040,12 +1237,20 @@ final class OverlayController: NSObject, MTKViewDelegate {
         guard OverlayController.displayID(of: screen) != OverlayController.displayID(of: current) else { return }
         cancelSpaceDuck()
         targetDisplayID = OverlayController.displayID(of: screen)
+        stats.pinnedRelocations += 1
+        if isFreeFloating {
+            guard freeGrab == nil else { return }
+            placeFree(on: screen, display: false)
+            forceInputTick = true
+            updateFrameRate()
+            onPanelGeometryChanged?()
+            return
+        }
         let rect = frame(on: screen, position: position)
         applyPanelFrame(rect, notch: notch(for: screen), display: false)
         applyNotchMode(screen)
         sim.layout(width: Double(view.bounds.width), height: Double(view.bounds.height))
         sim.restartEmergence()
-        stats.pinnedRelocations += 1
         forceInputTick = true
         updateFrameRate()
     }
@@ -1078,10 +1283,19 @@ final class OverlayController: NSObject, MTKViewDelegate {
         // LAB: gemerkter Bildschirm gewinnt (wenn angeschlossen), sonst wie bisher der Fokus-Bildschirm.
         let screen = wakeScreen()
         targetDisplayID = OverlayController.displayID(of: screen)
-        let rect = frame(on: screen, position: position)
-        applyPanelFrame(rect, notch: notch(for: screen), display: false)
-        applyNotchMode(screen)
-        sim.layout(width: Double(view.bounds.width), height: Double(view.bounds.height))
+        if isFreeFloating {
+            // Frei schwebend: an der freien Position im sichtbaren Bereich, weich einblenden (Präsenz 0 -> 1).
+            renderer.prepareFreeStyles()
+            ensureFreeSim().setDrive(freeDrive)
+            placeFree(on: screen, display: false)
+            freeGrab = nil
+            freePointerOver = false
+        } else {
+            let rect = frame(on: screen, position: position)
+            applyPanelFrame(rect, notch: notch(for: screen), display: false)
+            applyNotchMode(screen)
+            sim.layout(width: Double(view.bounds.width), height: Double(view.bounds.height))
+        }
         // Im Original läuft die Uhr verborgen weiter; hier wird die verborgene Zeit beim Aufwachen nachgetragen.
         sim.advanceClock(by: now - hiddenSince)
         lastFrameTime = now
@@ -1117,6 +1331,10 @@ final class OverlayController: NSObject, MTKViewDelegate {
         sim.incomingDragPoint = nil
         panelDragPoint = nil
         dropHover = false
+        freeGrab = nil
+        freePointerOver = false
+        freeSim?.ducking = false
+        freeSim?.setDragVelocity(x: 0, y: 0)
         optionDragSignalled = false
         clickGripArmed = false
         lastRawMouseDown = false
@@ -1150,6 +1368,8 @@ final class OverlayController: NSObject, MTKViewDelegate {
         spaceDuckBottomSince = 0
         spaceDuckEndedByIdle = false
         sim.forceHidden()
+        freeSim?.forceHidden()
+        freeGrab = nil
         guard presence != .hidden else { consumeDragPasteboard(); return }
         pendingClear = true
         view.draw()          // ein einzelner Transparenz-Frame, dann Stopp
@@ -1168,7 +1388,7 @@ final class OverlayController: NSObject, MTKViewDelegate {
         // Space-Duck nur bei sichtbarer, aktiver und nicht angefasster Figur. Vor der Erneuerung gelesen: die entspannt einen
         // begonnenen Bauchgriff, der danach nicht mehr als Anfassen zählte.
         let active = presence == .visible && drive != .none
-        let handling = userHandlingFigure
+        let handling = isFreeFloating ? freeGrab != nil : userHandlingFigure
         let duck = active && !handling
         // Erst beide Fenster erneuern (Figur, dann Marke unter der neuen Figur), dann genau EINE Meldung mit der
         // vollständigen neuen Fensterliste (ein Filter-Nachzug statt zwei konkurrierender).
@@ -1183,6 +1403,11 @@ final class OverlayController: NSObject, MTKViewDelegate {
             beginSpaceDuck()
         } else if active {
             stats.spaceDuckSkips += 1
+            if handling, let fs = freeSim, fs.ducking {
+                stats.spaceDuckPopsInteraction += 1
+                spaceDuckBottomSince = 0
+                fs.ducking = false
+            }
             // Griff/Drag während eines schon laufenden Duck: die Erneuerung oben hat den Griff evtl. schon gelöst, die Absicht
             // galt aber der Figur -> sofort abbrechen und wieder auftauchen, nicht weiter zum Boden.
             if handling && sim.spaceDucking {
@@ -1202,20 +1427,25 @@ final class OverlayController: NSObject, MTKViewDelegate {
     }
 
     /// Läuft ein Space-Duck (abtauchend oder unten wartend)?
-    var spaceDuckActive: Bool { sim.spaceDucking }
+    var spaceDuckActive: Bool { isFreeFloating ? freeSim?.ducking == true : sim.spaceDucking }
 
     /// Schneller Rückzug in die Kante; Antrieb, Ausdruck, Bauch und Vorschau bleiben, der Display-Link läuft weiter.
     /// Ein weiterer Wechsel setzt Zeitpunkt und Boden-Zeit zurück: sie bleibt unten, bis der NEUESTE Schreibtisch frisch ist.
     private func beginSpaceDuck() {
-        if sim.spaceDucking { stats.spaceDuckRestarts += 1 } else { stats.spaceDucks += 1 }
+        if spaceDuckActive { stats.spaceDuckRestarts += 1 } else { stats.spaceDucks += 1 }
         spaceDuckChangeMach = mach_absolute_time()
         spaceDuckBottomSince = 0
-        sim.beginSpaceDuck()
+        if isFreeFloating { ensureFreeSim().ducking = true } else { sim.beginSpaceDuck() }
         forceInputTick = true
     }
 
     /// Ohne Wiederauftauch-Impuls beenden (Positions-/Bildschirmwechsel: dort wächst die Figur normal neu heraus).
     private func cancelSpaceDuck() {
+        if let fs = freeSim, fs.ducking {
+            stats.spaceDuckAborts += 1
+            spaceDuckBottomSince = 0
+            fs.ducking = false
+        }
         guard sim.spaceDucking else { return }
         stats.spaceDuckAborts += 1
         spaceDuckBottomSince = 0
@@ -1247,6 +1477,33 @@ final class OverlayController: NSObject, MTKViewDelegate {
         stats.spaceDuckLastBottomMs = down * 1000
         spaceDuckBottomSince = 0
         sim.endSpaceDuck(pop: true)
+    }
+
+    /// Freier Stil: wie `updateSpaceDuck`, über die Präsenz der freien Simulation (ganz ausgeblendet = unten). Lichtbrechung wartet
+    /// auf einen frischen Live-Hintergrund (höchstens `spaceDuckFreshTimeout`), die anderen Stile tauchen direkt wieder auf.
+    private func updateFreeSpaceDuck(_ fs: FreeBubbleSim, now: CFTimeInterval) {
+        guard fs.ducking else { return }
+        if freeGrab != nil {
+            stats.spaceDuckPopsInteraction += 1
+            spaceDuckBottomSince = 0
+            fs.ducking = false
+            return
+        }
+        guard fs.duckAtBottom else { return }
+        if spaceDuckBottomSince == 0 { spaceDuckBottomSince = now }
+        let down = now - spaceDuckBottomSince
+        guard down >= OverlayController.spaceDuckMinBottom else { return }
+        let clock = figureStyle.usesBackdropCapture ? backdropFrameClock?() : nil
+        if let t = clock {
+            if t >= spaceDuckChangeMach { stats.spaceDuckPopsFresh += 1 }
+            else if down >= OverlayController.spaceDuckFreshTimeout { stats.spaceDuckPopsTimeout += 1 }
+            else { return }
+        } else {
+            stats.spaceDuckPopsDirect += 1
+        }
+        stats.spaceDuckLastBottomMs = down * 1000
+        spaceDuckBottomSince = 0
+        fs.ducking = false
     }
 
     /// Figuren-Panel nicht (mehr) auf dem aktiven Space: durch ein frisches Panel ersetzen (`OverlayPanel.renewed`).
@@ -1282,6 +1539,11 @@ final class OverlayController: NSObject, MTKViewDelegate {
     /// und eine auftauchende/verschwindende Notch (z. B. Auflösung, Zuklappen).
     private func placeOnCurrentScreen(display: Bool) {
         let screen = window.screen ?? fallbackScreen()
+        if isFreeFloating {
+            if freeGrab == nil { placeFree(on: screen, display: display) }
+            updateFrameRate()
+            return
+        }
         let rect = frame(on: screen, position: position)
         applyPanelFrame(rect, notch: notch(for: screen), display: display)
         applyNotchMode(screen)
@@ -1293,6 +1555,14 @@ final class OverlayController: NSObject, MTKViewDelegate {
     private func panelScreenChanged() {
         stats.screenChangeEvents += 1
         guard presence != .hidden else { return }
+        if isFreeFloating {
+            // Frei schwebend: beim Ziehen setzt das Ziehen selbst den Rahmen; sonst (z. B. Bildschirm abgesteckt) an der freien
+            // Position im sichtbaren Bereich des neuen Bildschirms.
+            if freeGrab == nil, let screen = window.screen { placeFree(on: screen, display: true) }
+            updateFrameRate()
+            onPanelGeometryChanged?()
+            return
+        }
         if let screen = window.screen {
             let n = notch(for: screen)
             if let rect = OverlayController.relocatedFrame(current: window.frame, screenFrame: screen.frame, position: position, notch: n, figureSize: figureSize) {
@@ -1361,6 +1631,10 @@ final class OverlayController: NSObject, MTKViewDelegate {
             }
             stats.lastHiddenDrawDelayMs = sinceHide * 1000
             view.isPaused = true
+            return
+        }
+        if isFreeFloating {
+            drawFree(in: view, now: now)
             return
         }
 
@@ -1474,6 +1748,167 @@ final class OverlayController: NSObject, MTKViewDelegate {
         renderer.render(in: view, sim: sim, colorId: colorId, customColor: customColor, captureURL: capture)
     }
 
+    // MARK: Freier Pfad (Etappe 2)
+
+    /// Ein Frame eines freien Stils: Eingang (60-Hz-Raster), Zeiger/Ziehen, Space-Duck, Simulation, Rendern (nicht blockierend).
+    /// Ausgeblendet und kein Diktat: letzter klarer Frame, Ziele frei, dann `enterHidden()` (MTKView pausiert, Zero-Idle).
+    private func drawFree(in view: MTKView, now: CFTimeInterval) {
+        stats.freeFrames += 1
+        let fs = ensureFreeSim()
+        let timing = OverlayController.frameTiming(rawGap: now - lastFrameTime)
+        lastFrameTime = now
+        recordFrameGap(timing)
+        inputAccumulator += timing.elapsed
+        if forceInputTick || inputAccumulator >= (1.0 / 60.0) - 0.002 {
+            inputAccumulator = 0
+            forceInputTick = false
+            stats.inputTicks += 1
+            if let v = freeVoiceProvider?() {
+                fs.setVoice(v)
+            } else {
+                let lv = levelProvider()
+                fs.applyInput(level: lv.level, syllable: lv.syllable, pitchTilt: lv.tilt, anger: lv.anger, whisper: lv.whisper)
+            }
+            freePointerTick(fs, now: now)
+        }
+        updateFreeSpaceDuck(fs, now: now)
+        fs.step(timing.elapsed)
+        stats.physicsSteps += 1
+        if fs.isIdle && drive == .none {
+            // Abtauchen fertig: klarer Frame (gibt die Ziele des freien Pfads frei), dann Render-Stopp und orderOut.
+            renderer.renderFreeBubble(in: view, sim: fs, style: figureStyle, colorIndex: colorId, customColor: customColor,
+                                      size: figureSize, backdrop: nil)
+            enterHidden()
+            return
+        }
+        pendingCaptures.removeAll()   // Grafiktest-PNGs gibt es nur für den klassischen Pfad
+        let backdrop = figureStyle.usesBackdropCapture ? renderer.acquireBackdropForFrame() : nil
+        renderer.renderFreeBubble(in: view, sim: fs, style: figureStyle, colorIndex: colorId, customColor: customColor,
+                                  size: figureSize, backdrop: backdrop)
+    }
+
+    /// Zeiger der freien Figur: Hover, Griff (Durchklick nur mit ⌥), Ziehen mit Klemmen in den `visibleFrame` des Bildschirms unter
+    /// dem Zeiger, Antippen bei Klick ohne Ziehen, Maus-Annahme des Panels.
+    private func freePointerTick(_ fs: FreeBubbleSim, now: CFTimeInterval) {
+        let f = contentFrame
+        let global: NSPoint, down: Bool, option: Bool
+        if let gp = scriptedGlobalPointer?() {
+            global = NSPoint(x: gp.x, y: gp.y); down = gp.down; option = gp.optionDown
+        } else if let sp = scriptedPointer?() {
+            global = NSPoint(x: f.minX + CGFloat(sp.x), y: f.maxY - CGFloat(sp.y)); down = sp.down; option = sp.optionDown
+        } else {
+            global = NSEvent.mouseLocation
+            down = OverlayController.primaryButtonDown(pressedMouseButtons: NSEvent.pressedMouseButtons, modifiers: NSEvent.modifierFlags)
+            option = NSEvent.modifierFlags.contains(.option)
+        }
+        let over = freeHits(globalPoint: global)
+        let pressStart = down && !lastRawMouseDown
+        lastRawMouseDown = down
+        if var g = freeGrab {
+            if down {
+                updateFreeGrab(&g, fs, at: global, now: now)
+                freeGrab = g
+            } else {
+                freeGrab = nil
+                finishFreeGrab(g, fs)
+            }
+        } else if pressStart && over && presence == .visible {
+            if !clickThrough || option {
+                let screens = NSScreen.screens
+                let startScreen = OverlayController.screenIndex(for: global, in: screens.map(\.frame)).map { screens[$0] }
+                freeGrab = FreeGrab(start: global, offset: NSPoint(x: global.x - f.midX, y: global.y - f.midY),
+                                    startDisplayID: OverlayController.displayID(of: window.screen ?? startScreen),
+                                    lastPoint: global, lastTime: now)
+                if option {
+                    stats.freeOptionGrips += 1
+                    if !optionDragSignalled { optionDragSignalled = true; stats.optionDragSignals += 1; onOptionDrag?() }
+                }
+            } else {
+                stats.freeGripsRefused += 1
+            }
+        }
+        if freeGrab == nil && !down { optionDragSignalled = false }
+        freePointerOver = over
+        hoverPeek = 0
+        hoverPeekTarget = 0
+        // Maus annehmen nur über der Figur (Durchklick: nur mit ⌥) oder während eines Griffs; sonst klickdurchlässig.
+        let engaged = freeGrab != nil || (over && (!clickThrough || option))
+        if window.ignoresMouseEvents == engaged { window.ignoresMouseEvents = !engaged }
+    }
+
+    private func updateFreeGrab(_ g: inout FreeGrab, _ fs: FreeBubbleSim, at p: NSPoint, now: CFTimeInterval) {
+        let dt = now - g.lastTime
+        if dt > 1e-4 {
+            let vx = Double(p.x - g.lastPoint.x) / dt, vy = Double(p.y - g.lastPoint.y) / dt
+            g.velocity = (g.velocity.x + (vx - g.velocity.x) * 0.5, g.velocity.y + (vy - g.velocity.y) * 0.5)
+        }
+        g.lastPoint = p
+        g.lastTime = now
+        if !g.moved && hypot(Double(p.x - g.start.x), Double(p.y - g.start.y)) >= 3 {
+            g.moved = true
+            stats.freeDragStarts += 1
+        }
+        guard g.moved else { return }
+        fs.setDragVelocity(x: g.velocity.x, y: g.velocity.y)
+        // Bildschirm unter dem Zeiger (auch über mehrere Bildschirme), Panel ganz in dessen sichtbarem Bereich.
+        let screens = NSScreen.screens
+        guard let i = OverlayController.screenIndex(for: p, in: screens.map(\.frame)) else { return }
+        let side = CGFloat(FreeBubbleSim.panelSide(for: figureSize))
+        let raw = NSRect(x: p.x - g.offset.x - side / 2, y: p.y - g.offset.y - side / 2, width: side, height: side)
+        let rect = OverlayController.clampFreeFrame(raw, visible: screens[i].visibleFrame)
+        let id = OverlayController.displayID(of: screens[i])
+        if id != targetDisplayID { targetDisplayID = id }
+        if window.frame != rect {
+            window.setFrame(rect, display: false)
+            if view.frame != NSRect(origin: .zero, size: rect.size) { view.frame = NSRect(origin: .zero, size: rect.size) }
+            contentInset = 0
+            // Aufnahme-Ausschnitt (Lichtbrechung) gedrosselt nachziehen; beim Loslassen exakt.
+            if now - lastFreeGeometryPush >= 0.12 {
+                lastFreeGeometryPush = now
+                onPanelGeometryChanged?()
+            }
+        }
+    }
+
+    private func finishFreeGrab(_ g: FreeGrab, _ fs: FreeBubbleSim) {
+        fs.setDragVelocity(x: 0, y: 0)
+        guard g.moved else {
+            fs.poke()
+            stats.freePokes += 1
+            return
+        }
+        let screen = window.screen ?? fallbackScreen()
+        let vis = screen?.visibleFrame ?? NSRect(x: 0, y: 0, width: 1440, height: 900)
+        let f = window.frame
+        let p = FreePosition.from(center: NSPoint(x: f.midX, y: f.midY), in: vis, panelSize: f.size)
+        committingFreeDrag = true
+        freePosition = p
+        committingFreeDrag = false
+        let endID = OverlayController.displayID(of: screen)
+        var uuid: String?
+        if endID != g.startDisplayID, let sc = screen, let u = displayUUIDProvider(sc) {
+            // Auf einen anderen Bildschirm gezogen: dort taucht die Figur ab jetzt auf (wie beim Umziehen).
+            uuid = u
+            stats.freeDisplayChanges += 1
+            relocatingByMove = true
+            pinnedDisplayUUID = u
+            relocatingByMove = false
+        }
+        targetDisplayID = endID
+        stats.freeDragCommits += 1
+        // Exakt an die gespeicherte Position (Rundung wie beim nächsten Aufwachen).
+        placeFree(on: screen, display: false)
+        updateFrameRate()
+        onPanelGeometryChanged?()
+        onFreeMoved?(p, uuid)
+    }
+
+    /// Nur Prüfungen: Zustand des freien Pfads.
+    var testOnlyFreeGrabActive: Bool { freeGrab != nil }
+    var testOnlyDrive: BubbleSim.Drive { drive }
+    var testOnlyViewPaused: Bool { view.isPaused }
+    var testOnlyRegisteredDragTypes: [NSPasteboard.PasteboardType] { view.registeredDraggedTypes }
+
     // MARK: Diagnose
 
     private func recordFrameGap(_ t: FrameTiming) {
@@ -1526,12 +1961,49 @@ final class OverlayController: NSObject, MTKViewDelegate {
         ]
     }
 
+    /// Freie Stile: Simulation, Ziehen und Renderpfad (nur auf Anforderung).
+    private var freeDiagnostics: [String: Any] {
+        var d: [String: Any] = [
+            "active": isFreeFloating,
+            "styleSwitches": stats.styleSwitches,
+            "frames": stats.freeFrames,
+            "dragging": isFreeDragging,
+            "dragStarts": stats.freeDragStarts,
+            "dragCommits": stats.freeDragCommits,
+            "displayChanges": stats.freeDisplayChanges,
+            "pokes": stats.freePokes,
+            "optionGrips": stats.freeOptionGrips,
+            "gripsRefused": stats.freeGripsRefused,
+            "placements": stats.freePlacements,
+            "dropRejects": stats.freeDropRejects,
+            "expectedFrame": isFreeFloating ? [Double(expectedFreeFrame.minX), Double(expectedFreeFrame.minY),
+                                               Double(expectedFreeFrame.width), Double(expectedFreeFrame.height)] : [],
+            "shadersReady": renderer.freeStylesReady
+        ]
+        if let fs = freeSim { d["sim"] = fs.debugSummary }
+        if let p = renderer.freePath as? FreeBubbleRenderPath {
+            let st = p.stats
+            d["renderFrames"] = st.frames
+            d["clearFrames"] = st.clearFrames
+            d["idleFrames"] = st.idleFrames
+            d["notReadyFrames"] = st.notReadyFrames
+            d["hasTargets"] = p.hasTargets
+            d["targetAllocations"] = st.targetAllocations
+            d["targetReleases"] = st.targetReleases
+            d["lastGPUms"] = st.lastGPUms
+        }
+        return d
+    }
+
     var diagnostics: [String: Any] {
         let rs = renderer.stats
         return [
             "frameTiming": frameTimingDiagnostics,
             "presence": presence.rawValue,
             "position": position.rawValue,
+            "figureStyle": figureStyle.rawValue,
+            "freePosition": [Double(freePosition.x), Double(freePosition.y)],
+            "free": freeDiagnostics,
             "colorId": colorId,
             "customColorHex": customColor.hex,
             "ownColorFrames": rs.ownColorFrames,
@@ -1558,8 +2030,8 @@ final class OverlayController: NSObject, MTKViewDelegate {
             "spaceReasserts": stats.spaceReasserts,
             "markerSpaceReasserts": stats.markerSpaceReasserts,
             "spaceDucks": stats.spaceDucks,
-            "spaceDuckActive": sim.spaceDucking,
-            "spaceDuckAtBottom": sim.spaceDuckAtBottom,
+            "spaceDuckActive": spaceDuckActive,
+            "spaceDuckAtBottom": isFreeFloating ? freeSim?.duckAtBottom == true : sim.spaceDuckAtBottom,
             "spaceDuckRestarts": stats.spaceDuckRestarts,
             "spaceDuckSkips": stats.spaceDuckSkips,
             "spaceDuckPopsFresh": stats.spaceDuckPopsFresh,
@@ -1811,7 +2283,7 @@ final class OverlayMetalView: MTKView, NSDraggingSource {
 
     override func mouseDown(with event: NSEvent) {
         if event.modifierFlags.contains(.control) { rightMouseDown(with: event); return }
-        if !event.modifierFlags.contains(.option), let c = controller, let world = worldPoint(event),
+        if !event.modifierFlags.contains(.option), let c = controller, c.figureStyle.supportsBellyTray, let world = worldPoint(event),
            c.belly?.beginPull(world, sim: c.sim) == true { return }
         super.mouseDown(with: event)
     }

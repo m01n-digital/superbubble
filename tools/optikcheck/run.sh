@@ -35,7 +35,7 @@ if [[ "$MODE" == check || "$MODE" == eigenefarbe-check ]]; then
   git -C "$ROOT" show "4e367fe:Resources/Shaders.metal" > "$WORK/Shaders-D1.metal"
   git -C "$ROOT" show "4e4b286:Resources/Shaders.metal" > "$WORK/Shaders-vor-eigener-farbe.metal"   # Stand vor Farb-ID 6
 fi
-swiftc -O -swift-version 5 -target arm64-apple-macos14.0 "$ROOT/Sources/BubbleSim.swift" "$ROOT/Sources/L10n.swift" "$ROOT/Sources/OverlayController.swift" \
+swiftc -O -swift-version 5 -target arm64-apple-macos14.0 "$ROOT/Sources/BubbleSim.swift" "$ROOT/Sources/L10n.swift" "$ROOT/Sources/OverlayController.swift" "$ROOT/Sources/FreeBubbleStyle.swift" "$ROOT/Sources/FreeBubbleSim.swift" "$ROOT/Sources/FreeBubbleRenderer.swift" \
   "$ROOT/Sources/BubbleRenderer.swift" "$ROOT/Sources/MacCapability.swift" "$ROOT/Sources/BackdropCapture.swift" \
   "$ROOT/Sources/MemoryDefaults.swift" "$HERE/d2.swift" "$HERE/surfaces.swift" "$HERE/belege.swift" "$HERE/eigenefarbe.swift" "$WORK/src/main.swift" -o "$WORK/optikcheck" \
   -framework Cocoa -framework Metal -framework MetalKit -framework QuartzCore -framework ScreenCaptureKit -framework IOKit

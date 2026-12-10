@@ -219,7 +219,14 @@ final class BubbleRenderer {
         let belly: [String: MTLRenderPipelineState]
     }
     private enum OwnColorState { case idle, compiling, ready(OwnColorPipelines), failed }
-    private let shaderSource: String
+    /// Shader-Quelle (auch für die bei Bedarf übersetzten Einheiten: eigene Farbe, freie 3D-Stile).
+    let shaderSource: String
+
+    // MARK: Freie 3D-Stile (Etappe 1)
+    //
+    // Pipelines, Render-Ziele (Szene + Bloom-Pyramide) und Übersetzung liegen in FreeBubbleRenderer.swift. Hier nur der Halter:
+    // nil, solange kein freier Stil gezeichnet wurde. `.classic` liest ihn nie (Render-Pfad und Pipelines unverändert).
+    var freePath: FreePathResourceHolder?
     /// Nur Übersetzen (seriell, Hintergrund). Niemand wartet darauf außer `waitForOwnColor` (Prüfläufe, Grafiktest).
     private let ownColorQueue = DispatchQueue(label: "com.m01n.superbubble.eigene-farbe", qos: .userInitiated)
     /// Kurzer Lock nur für Zustand, fertige Pipelines und Warteliste (nie während des Übersetzens gehalten).
@@ -642,6 +649,7 @@ final class BubbleRenderer {
 
     /// Gibt alle größenabhängigen Texturen frei (im verborgenen Zustand hält das Lab keine Render-Ziele).
     func releaseTransientResources() {
+        freePath?.releaseTargets()
         if targets != nil || shadowTexture != nil {
             targets = nil
             shadowTexture = nil
@@ -1204,6 +1212,12 @@ struct RenderBackdrop {
     var uvSize = (w: 1.0, h: 1.0)
     /// Ring-Slot der Bildschirmaufnahme (nil = feste Textur, z. B. Vorschau-Motiv: wird nie überschrieben).
     var lease: BackdropLease? = nil
+}
+
+/// Freie 3D-Stile: Ressourcen-Halter des Renderers (Umsetzung in FreeBubbleRenderer.swift).
+protocol FreePathResourceHolder: AnyObject {
+    /// Gibt die größenabhängigen Render-Ziele frei (Pipelines bleiben).
+    func releaseTargets()
 }
 
 /// LAB Götterspeise: Belegung eines Ring-Slots (nur unter dem Hintergrund-Lock des Renderers verändert).

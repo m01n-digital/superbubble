@@ -58,6 +58,180 @@ final class FigurePreviewEngine {
         return p
     }
 
+    /// Schon gerendertes Porträt (blockiert nie, rendert nichts).
+    func cachedPortrait(colorId: Int, customColor: CustomBubbleColor = .standard) -> CGImage? {
+        if colorId == CustomBubbleColor.colorId { return customPortrait.flatMap { $0.color == customColor ? $0.image : nil } }
+        return portraits[colorId]
+    }
+
+    // MARK: Stil-Miniaturen (Etappe 2, asynchron seit Etappe 3b)
+    //
+    // Die laufende Oberfläche wartet nie auf die GPU: freie Stile rendern auf `styleThumbQueue` (seriell, Hintergrund) mit
+    // Offscreen-Render, GPU-Ende und Readback dort; die fertige Miniatur kommt per `DispatchQueue.main.async` zurück und zählt
+    // nur, wenn ihr Auftrag noch zur aktuellen Generation gehört (`beginStyleThumbnailBatch`, `cancelStyleThumbnails`).
+    // Klassisch ist das Farbporträt der Farbfelder: hier nur aus deren Cache gelesen, nie gerendert.
+    // Nur der Fenstertest (`styleThumbnail(…, waitForShaders: true)`) rendert synchron.
+
+    /// Gecachte Miniaturen je Stil und Farbe (Schlüssel: Stil, Farb-ID, bei Farb-ID 6 die Wunschfarbe). Nur Hauptthread.
+    private var styleThumbs: [String: CGImage] = [:]
+    private(set) var styleThumbRenders = 0
+    static let styleThumbPixels = 128
+    /// Serielle Hintergrund-Queue für Miniaturen (Metal-Offscreen + Readback + Bildbau).
+    private let styleThumbQueue = DispatchQueue(label: "com.m01n.superbubble.stil-miniaturen", qos: .utility)
+    /// Aktuelle Auftragsgeneration (Hauptthread schreibt; Hintergrund liest unter Lock, um überholte Aufträge auszulassen).
+    private let styleThumbLock = NSLock()
+    private var _styleThumbGeneration = 0
+    private var styleThumbGeneration: Int {
+        get { styleThumbLock.lock(); defer { styleThumbLock.unlock() }; return _styleThumbGeneration }
+        set { styleThumbLock.lock(); _styleThumbGeneration = newValue; styleThumbLock.unlock() }
+    }
+    /// Laufende Aufträge der aktuellen Generation: Schlüssel -> Rückrufe (Hauptthread).
+    private var styleThumbWaiting: [String: [(CGImage?) -> Void]] = [:]
+    /// Diagnose/Prüfungen.
+    private(set) var styleThumbJobsStarted = 0, styleThumbJobsSkipped = 0, styleThumbDeliveriesDropped = 0
+    private let thumbStatsLock = NSLock()
+    private var _thumbRenderThreads = (main: 0, background: 0)
+    /// Wo die freien Miniaturen gerendert wurden (Hauptthread muss in der App 0 bleiben).
+    var styleThumbRenderThreads: (main: Int, background: Int) { thumbStatsLock.lock(); defer { thumbStatsLock.unlock() }; return _thumbRenderThreads }
+    /// Offene Aufträge (Hauptthread).
+    var styleThumbsPending: Int { styleThumbWaiting.count }
+
+    private static func thumbKey(_ style: FigureStyle, _ colorId: Int, _ custom: CustomBubbleColor) -> String {
+        "\(style.rawValue)|\(colorId)|\(colorId == CustomBubbleColor.colorId ? custom.hex : "")"
+    }
+
+    /// Schon gerenderte Miniatur oder nil (blockiert nie). Klassisch: das schon gerenderte Farbporträt.
+    func cachedStyleThumbnail(_ style: FigureStyle, colorId: Int, customColor: CustomBubbleColor) -> CGImage? {
+        if style == .classic { return cachedPortrait(colorId: colorId, customColor: customColor) }
+        return styleThumbs[FigurePreviewEngine.thumbKey(style, colorId, customColor)]
+    }
+
+    /// Neue Auftragsrunde (z. B. neue Farbe): alle älteren, noch nicht gelieferten Aufträge gelten als überholt.
+    func beginStyleThumbnailBatch() {
+        styleThumbGeneration += 1
+        styleThumbWaiting = [:]
+    }
+
+    /// Fensterschluss: laufende Arbeit beenden. Wartende Aufträge werden ausgelassen, ein gerade laufender liefert nichts mehr
+    /// aus (seine temporären Render-Ziele enden mit ihm). Der Cache fertiger Miniaturen bleibt.
+    func cancelStyleThumbnails() { beginStyleThumbnailBatch() }
+
+    /// Miniatur anfordern, ohne zu warten. Rückgabe: schon vorhanden (dann sofort, `completion` wird nicht gerufen) oder nil.
+    /// Fehlt sie, rendert die Hintergrund-Queue sie (freie Stile, sobald ihre Shader fertig sind; vorher nil ohne Auftrag)
+    /// und `completion` läuft auf dem Hauptthread, wenn der Auftrag noch aktuell ist. Klassisch: nur Cache (Farbporträts).
+    /// `scheduled`: true = ein Auftrag läuft für diese Miniatur.
+    @discardableResult
+    func requestStyleThumbnail(_ style: FigureStyle, colorId: Int, customColor: CustomBubbleColor,
+                               completion: @escaping (CGImage?) -> Void) -> (image: CGImage?, scheduled: Bool) {
+        if let img = cachedStyleThumbnail(style, colorId: colorId, customColor: customColor) { return (img, false) }
+        guard style != .classic else { return (nil, false) }
+        // Shader noch nicht fertig: Übersetzen anstoßen (einmalig, Hintergrund); der Aufrufer plant nach dessen Rückruf neu.
+        guard renderer.freeStylesReady else { renderer.prepareFreeStyles(); return (nil, false) }
+        let key = FigurePreviewEngine.thumbKey(style, colorId, customColor)
+        if styleThumbWaiting[key] != nil { styleThumbWaiting[key]?.append(completion); return (nil, true) }
+        styleThumbWaiting[key] = [completion]
+        let gen = styleThumbGeneration
+        let r = renderer
+        _ = r.freeRenderPath   // auf dem Hauptthread angelegt; die Queue liest ihn nur
+        styleThumbJobsStarted += 1
+        styleThumbQueue.async { [weak self] in
+            guard let self else { return }
+            // Überholt (neue Farbe, Fenster zu)? Dann gar nicht erst rendern.
+            guard gen == self.styleThumbGeneration else {
+                DispatchQueue.main.async { self.styleThumbJobsSkipped += 1 }
+                return
+            }
+            let img = FigurePreviewEngine.renderFreeThumbnail(renderer: r, style: style, colorId: colorId, customColor: customColor)
+            self.thumbStatsLock.lock()
+            if Thread.isMainThread { self._thumbRenderThreads.main += 1 } else { self._thumbRenderThreads.background += 1 }
+            self.thumbStatsLock.unlock()
+            DispatchQueue.main.async {
+                guard gen == self.styleThumbGeneration, let waiting = self.styleThumbWaiting.removeValue(forKey: key) else {
+                    self.styleThumbDeliveriesDropped += 1
+                    return
+                }
+                if let img { self.storeStyleThumb(img, key: key, colorId: colorId, customColor: customColor) }
+                waiting.forEach { $0(img) }
+            }
+        }
+        return (nil, true)
+    }
+
+    private func storeStyleThumb(_ image: CGImage, key: String, colorId: Int, customColor: CustomBubbleColor) {
+        if colorId == CustomBubbleColor.colorId {
+            // Beim Ziehen im Farbwähler nichts ansammeln: nur die zuletzt gewählte Wunschfarbe behalten.
+            styleThumbs = styleThumbs.filter { k, _ in
+                let parts = k.split(separator: "|", omittingEmptySubsequences: false)
+                return parts.count < 3 || parts[1] != Substring("\(CustomBubbleColor.colorId)") || parts[2] == Substring(customColor.hex)
+            }
+        }
+        styleThumbs[key] = image
+        styleThumbRenders += 1
+    }
+
+    /// Nur Fenstertest/Prüfläufe (nie die laufende App): synchrone Metal-Miniatur eines Stils auf dem aufrufenden Thread.
+    /// Klassisch: das Farbporträt. Freie Stile: `waitForShaders` wartet auf das Übersetzen, sonst nil ohne fertige Shader.
+    func styleThumbnail(_ style: FigureStyle, colorId: Int, customColor: CustomBubbleColor, waitForShaders: Bool = false) -> CGImage? {
+        let key = FigurePreviewEngine.thumbKey(style, colorId, customColor)
+        if let t = styleThumbs[key] { return t }
+        if style == .classic { return portrait(colorId: colorId, customColor: customColor) }
+        if waitForShaders { renderer.waitForFreeStyles() }
+        guard renderer.freeStylesReady else { renderer.prepareFreeStyles(); return nil }
+        guard let image = FigurePreviewEngine.renderFreeThumbnail(renderer: renderer, style: style, colorId: colorId, customColor: customColor) else { return nil }
+        thumbStatsLock.lock(); _thumbRenderThreads.main += Thread.isMainThread ? 1 : 0; thumbStatsLock.unlock()
+        storeStyleThumb(image, key: key, colorId: colorId, customColor: customColor)
+        return image
+    }
+
+    /// Freier Stil, freundlich sprechend (deterministisch eingeschwungen), Ausschnitt um die Figur, transparenter Grund.
+    static func renderFreeThumbnail(renderer: BubbleRenderer, style: FigureStyle, colorId: Int, customColor: CustomBubbleColor) -> CGImage? {
+        let sim = FreeBubbleSim(style: style, seed: 7)
+        sim.size = .medium
+        sim.setState(.speaking)
+        var voice = FreeVoiceScript(kind: .speak, seed: 11)
+        for _ in 0..<150 {
+            let x = voice.update(1.0 / 60)
+            sim.setInput(level: x.level, syllable: x.syllable, bass: x.bass, mid: x.mid, high: x.high, anger: x.anger, whisper: x.whisper)
+            sim.step(1.0 / 60)
+        }
+        let scale = 0.62
+        let backdrop = style.usesBackdropCapture ? thumbnailBackdrop(side: Int((FreeBubbleSim.panelSide(for: .medium) * scale).rounded()))
+            .flatMap { RenderBackdrop.fromImage($0, queue: renderer.queue) } : nil
+        guard let full = renderer.renderFreeOffscreen(sim: sim, style: style, colorIndex: colorId, customColor: customColor, size: .medium,
+                                                      backdrop: backdrop, pixelScale: scale) else { return nil }
+        // Ausschnitt: Kreis der Figur in Ruhe samt Ausbubbeln (Kernradius ~ 80 pt bei Mittel), mittig.
+        let side = Double(full.width) * 0.56
+        let crop = CGRect(x: (Double(full.width) - side) / 2, y: (Double(full.height) - side) / 2, width: side, height: side).integral
+        guard let cut = full.cropping(to: crop) else { return nil }
+        let n = styleThumbPixels
+        guard let cs = CGColorSpace(name: CGColorSpace.sRGB),
+              let ctx = CGContext(data: nil, width: n, height: n, bitsPerComponent: 8, bytesPerRow: 0, space: cs,
+                                  bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue) else { return nil }
+        ctx.interpolationQuality = .high
+        ctx.draw(cut, in: CGRect(x: 0, y: 0, width: n, height: n))
+        return ctx.makeImage()
+    }
+
+    /// Kleines buntes Motiv hinter der Lichtbrechungs-Miniatur (Streifen + Verlauf), damit die Brechung sichtbar wird.
+    static func thumbnailBackdrop(side: Int) -> CGImage? {
+        let n = max(8, side)
+        guard let cs = CGColorSpace(name: CGColorSpace.sRGB),
+              let ctx = CGContext(data: nil, width: n, height: n, bitsPerComponent: 8, bytesPerRow: 0, space: cs,
+                                  bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue) else { return nil }
+        let colors = [CGColor(srgbRed: 0.10, green: 0.14, blue: 0.32, alpha: 1), CGColor(srgbRed: 0.42, green: 0.20, blue: 0.48, alpha: 1)]
+        if let g = CGGradient(colorsSpace: cs, colors: colors as CFArray, locations: [0, 1]) {
+            ctx.drawLinearGradient(g, start: .zero, end: CGPoint(x: n, y: n), options: [])
+        }
+        let stripes: [CGColor] = [CGColor(srgbRed: 1, green: 0.75, blue: 0.2, alpha: 1), CGColor(srgbRed: 0.2, green: 0.85, blue: 0.75, alpha: 1),
+                                  CGColor(srgbRed: 1, green: 1, blue: 1, alpha: 0.9), CGColor(srgbRed: 0.95, green: 0.3, blue: 0.5, alpha: 1)]
+        let w = Double(n) / 14
+        for i in 0..<14 where i % 2 == 0 {
+            ctx.setFillColor(stripes[(i / 2) % stripes.count])
+            ctx.fill(CGRect(x: Double(i) * w, y: 0, width: w * 0.55, height: Double(n)))
+        }
+        return ctx.makeImage()
+    }
+
     /// Kopf an der Kantenmitte unten (gerade, symmetrisch, Gesicht mittig), nah zugeschnitten.
     static func renderPortrait(renderer: BubbleRenderer, colorId: Int, customColor: CustomBubbleColor = .standard) -> CGImage? {
         let sim = BubbleSim()
@@ -139,9 +313,35 @@ final class FigurePreviewController: NSObject, MTKViewDelegate {
         didSet {
             guard figureSize != oldValue else { return }
             prepareSim(sim, position: position)
+            freeSim?.size = figureSize
             invalidateBackdrop()
         }
     }
+    /// Freie 3D-Stile (Etappe 2): der gewählte Stil. Frei schwebend läuft eine eigene `FreeBubbleSim` über den freien Renderpfad
+    /// des Vorschau-Renderers; `.classic` bleibt exakt der bisherige Weg.
+    var figureStyle: FigureStyle = .classic {
+        didSet {
+            guard figureStyle != oldValue else { return }
+            freeSim = nil
+            if figureStyle.isFreeFloating {
+                engine.renderer.prepareFreeStyles()
+                if isActive { ensureFreeSim().setDrive(sim.drive == .none ? .speaking : sim.drive) }
+            }
+            engine.renderer.releaseTransientResources()
+            invalidateBackdrop()
+        }
+    }
+    private(set) var freeSim: FreeBubbleSim?
+    @discardableResult
+    private func ensureFreeSim() -> FreeBubbleSim {
+        if let f = freeSim, f.style == figureStyle { return f }
+        let f = FreeBubbleSim(style: figureStyle)
+        f.size = figureSize
+        freeSim = f
+        return f
+    }
+    /// Kantenlänge des freien Panels in Bildschirm-Punkten (die MTKView ist verkleinert, die Figur gleich gebaut).
+    var freePanelPoints: Double { FreeBubbleSim.panelSide(for: figureSize) }
     private(set) var position: OverlayPosition
     private(set) var isActive = false
     private(set) var expression: Expression?
@@ -179,6 +379,19 @@ final class FigurePreviewController: NSObject, MTKViewDelegate {
     private(set) var backdropBuilds = 0
     /// Die Götterspeise der Vorschau bricht das Display-Motiv der Bühne (eigene Textur, keine Bildschirmaufnahme).
     var hasBackdrop: Bool { engine.renderer.backdrop != nil }
+    /// Freie „Lichtbrechung“: Demo-Brechung nur auf Macs, die sie live können (`jellySupported`). Sonst zeigt die Vorschau
+    /// ehrlich den deckenden Kristall-Look wie das echte Overlay (kein Hintergrund).
+    var freeBackdropAllowed = true {
+        didSet { if freeBackdropAllowed != oldValue { invalidateBackdrop() } }
+    }
+    /// Motiv-Textur: Upload und Mipmaps auf einer eigenen Queue (der Hauptthread wartet nie auf die GPU), Übernahme per
+    /// Hauptthread nur, wenn noch dieselbe Generation gilt. Bis dahin bleibt das bisherige Motiv stehen.
+    private let backdropQueue = DispatchQueue(label: "com.m01n.superbubble.vorschau-motiv", qos: .userInitiated)
+    private var backdropGeneration = 0
+    /// Diagnose/Prüfungen: Uploads (Hintergrund bzw. fälschlich Hauptthread) und verworfene, überholte Uploads.
+    private(set) var backdropUploadsBackground = 0, backdropUploadsMain = 0, backdropUploadsDropped = 0
+    var backdropUploadPending: Bool { backdropPending > 0 }
+    private var backdropPending = 0
 
     /// Motiv neu aufbauen (Position, Hell/Dunkel oder Effekt geändert).
     func invalidateBackdrop() {
@@ -186,12 +399,34 @@ final class FigurePreviewController: NSObject, MTKViewDelegate {
         refreshBackdrop()
     }
 
+    /// Braucht die Vorschau ein Display-Motiv? Klassisch nur mit Götterspeise, frei schwebend nur bei „Lichtbrechung“ auf einem
+    /// fähigen Mac.
+    private var wantsBackdrop: Bool {
+        figureStyle.isFreeFloating ? figureStyle.usesBackdropCapture && freeBackdropAllowed : optics.jellyEnabled
+    }
+
     private func refreshBackdrop() {
-        guard optics.jellyEnabled else { engine.renderer.backdrop = nil; return }
+        guard wantsBackdrop else { backdropGeneration += 1; engine.renderer.backdrop = nil; return }
         guard isActive, !backdropValid else { return }
         backdropValid = true
-        engine.renderer.backdrop = backdropProvider?(position).flatMap { RenderBackdrop.fromImage($0, queue: engine.renderer.queue) }
-        if engine.renderer.backdrop != nil { backdropBuilds += 1 }
+        backdropGeneration += 1
+        let gen = backdropGeneration
+        // Motiv zeichnen (AppKit, CPU) bleibt hier; Textur-Upload, Mipmaps und das Warten darauf laufen im Hintergrund.
+        guard let image = backdropProvider?(position) else { engine.renderer.backdrop = nil; return }
+        let queue = engine.renderer.queue
+        backdropPending += 1
+        backdropQueue.async { [weak self] in
+            let onMain = Thread.isMainThread
+            let bd = RenderBackdrop.fromImage(image, queue: queue)
+            DispatchQueue.main.async {
+                guard let self else { return }
+                self.backdropPending -= 1
+                if onMain { self.backdropUploadsMain += 1 } else { self.backdropUploadsBackground += 1 }
+                guard gen == self.backdropGeneration, self.isActive, self.wantsBackdrop else { self.backdropUploadsDropped += 1; return }
+                self.engine.renderer.backdrop = bd
+                if bd != nil { self.backdropBuilds += 1 }
+            }
+        }
     }
 
     init(engine: FigurePreviewEngine, colorId: Int, position: OverlayPosition) {
@@ -254,6 +489,11 @@ final class FigurePreviewController: NSObject, MTKViewDelegate {
             sim.setDrive(.speaking)
             levelStart = CACurrentMediaTime()
         }
+        if figureStyle.isFreeFloating {
+            engine.renderer.prepareFreeStyles()
+            let f = ensureFreeSim()
+            if f.state == .idle { f.setDrive(.speaking) }
+        }
         engine.renderer.optics = optics
         backdropValid = false
         refreshBackdrop()
@@ -269,11 +509,13 @@ final class FigurePreviewController: NSObject, MTKViewDelegate {
         expression = nil
         engine.renderer.backdrop = nil     // Zero-Idle: auch die Hintergrund-Textur freigeben
         backdropValid = false
+        backdropGeneration += 1            // ein noch laufender Upload wird verworfen
         engine.renderer.releaseTransientResources()
         view.releaseDrawables()
         if was { deactivations += 1; deactivatedAt = CACurrentMediaTime(); inFlightCounted = false }
         // Nächstes Öffnen beginnt frisch (Figur taucht neu auf).
         sim.forceHidden()
+        freeSim?.forceHidden()
     }
 
     var hasRenderTargets: Bool { engine.renderer.hasTargets }
@@ -305,7 +547,7 @@ final class FigurePreviewController: NSObject, MTKViewDelegate {
         case .fluestern:
             run([(0, { self.drive(.speaking) }), (2.8, { self.finish() })])
         case .aha:
-            run([(0, { self.drive(.thinking) }), (1.1, { self.drive(.speaking); self.sim.startReaction(.aha) }), (1.4, { self.finish() })])
+            run([(0, { self.drive(.thinking) }), (1.1, { self.drive(.speaking); self.sim.startReaction(.aha); self.freeSim?.poke() }), (1.4, { self.finish() })])
         case .hae:
             run([(0, { self.drive(.thinking) }), (0.9, { self.drive(.speaking); self.sim.startReaction(.confused) }), (1.6, { self.finish() })])
         }
@@ -313,6 +555,7 @@ final class FigurePreviewController: NSObject, MTKViewDelegate {
 
     private func drive(_ d: BubbleSim.Drive) {
         if sim.drive != d { sim.setDrive(d) }
+        if figureStyle.isFreeFloating { ensureFreeSim().setDrive(d) }
         levelStart = CACurrentMediaTime()
     }
 
@@ -405,6 +648,15 @@ final class FigurePreviewController: NSObject, MTKViewDelegate {
         let timing = OverlayController.frameTiming(rawGap: now - lastFrameTime)
         lastFrameTime = now
         let lv = FigurePreviewController.levels(expression, t: now - levelStart)
+        if figureStyle.isFreeFloating {
+            // Freier Stil: dieselben synthetischen Ausdrucks-Pegel an die freie Simulation, Bild über den freien Pfad.
+            let f = ensureFreeSim()
+            f.applyInput(level: lv.0, syllable: lv.1, pitchTilt: lv.2, anger: lv.3, whisper: lv.4)
+            f.step(timing.elapsed)
+            engine.renderer.renderFreeBubble(in: view, sim: f, style: figureStyle, colorIndex: colorId, customColor: customColor, size: figureSize,
+                                             backdrop: wantsBackdrop ? engine.renderer.backdrop : nil, panelPoints: freePanelPoints)
+            return
+        }
         sim.applyInput(level: lv.0, syllable: lv.1, pitchTilt: lv.2, anger: lv.3, whisper: lv.4, mouse: nil, mouseDown: false, nowMs: now * 1000)
         _ = OverlayController.advance(sim, by: timing)
         engine.renderer.render(in: view, sim: sim, colorId: colorId, customColor: customColor)
@@ -418,6 +670,7 @@ final class FigurePreviewController: NSObject, MTKViewDelegate {
     /// Ein echter, synchroner 3D-Frame der Figur an `position` (aufgetaucht, freundlich plappernd) in Pixelgröße des Panels × `scale`.
     /// `backdrop`: Display-Motiv hinter dem Panel (Götterspeise-Brechung im Fenstertest), nil = ohne.
     func snapshotFrame(scale: CGFloat, backdrop: CGImage? = nil) -> CGImage? {
+        if figureStyle.isFreeFloating { return freeSnapshotFrame(scale: scale, backdrop: backdrop) }
         let s = BubbleSim()
         prepareSim(s, position: position)
         s.setDrive(.speaking)
@@ -429,6 +682,31 @@ final class FigurePreviewController: NSObject, MTKViewDelegate {
         defer { engine.renderer.backdrop = keep }
         return engine.renderer.renderOffscreen(sim: s, colorId: colorId, customColor: customColor, width: Int((CGFloat(panel.width) * scale).rounded()),
                                                height: Int((CGFloat(panel.height) * scale).rounded()))
+    }
+}
+
+extension FigurePreviewController {
+    /// Freier Stil im Fenstertest: freundlich sprechend eingeschwungen, Quadrat `panelSide × scale` (transparenter Grund).
+    func freeSnapshotFrame(scale: CGFloat, backdrop: CGImage?) -> CGImage? {
+        let r = engine.renderer
+        guard r.waitForFreeStyles() else { return nil }
+        let f = FreeBubbleSim(style: figureStyle, seed: 7)
+        f.size = figureSize
+        f.setState(.speaking)
+        var voice = FreeVoiceScript(kind: .speak, seed: 11)
+        for _ in 0..<150 {
+            let x = voice.update(1.0 / 60)
+            f.setInput(level: x.level, syllable: x.syllable, bass: x.bass, mid: x.mid, high: x.high, anger: x.anger, whisper: x.whisper)
+            f.step(1.0 / 60)
+        }
+        let bd = figureStyle.usesBackdropCapture ? backdrop.flatMap { RenderBackdrop.fromImage($0, queue: r.queue) } : nil
+        return r.renderFreeOffscreen(sim: f, style: figureStyle, colorIndex: colorId, customColor: customColor, size: figureSize,
+                                     backdrop: bd, pixelScale: Double(scale))
+    }
+
+    /// Nur Prüfungen: Zustand der freien Vorschau.
+    var freePreviewState: (style: FigureStyle, simState: String, presence: Double)? {
+        freeSim.map { ($0.style, $0.state.rawValue, $0.presence) }
     }
 }
 
@@ -449,6 +727,22 @@ final class DisplayStageView: NSView {
     var selected: OverlayPosition = .standard { didSet { if selected != oldValue { layoutFigure(); needsDisplay = true; dots.needsDisplay = true } } }
     var isEnabled = true
     var onPick: ((OverlayPosition) -> Void)?
+    /// Freie 3D-Stile: Stil und freie Position. Frei schwebend: keine 8 Punkte, die Live-Figur schwebt an `freePosition` im
+    /// sichtbaren Bereich des Displays (unter der Menüleiste, über dem Dock); Klick oder Ziehen im Bild setzt sie (live).
+    var figureStyle: FigureStyle = .classic {
+        didSet {
+            guard figureStyle != oldValue else { return }
+            preview?.figureStyle = figureStyle
+            setAccessibilityLabel(figureStyle.isFreeFloating ? L10n.t("Freie Position der Bubble") : L10n.t("Position am Bildschirmrand"))
+            layoutFigure(); needsDisplay = true; dots.needsDisplay = true
+            preview?.invalidateBackdrop()
+        }
+    }
+    var freePosition: FreePosition = .standard {
+        didSet { if freePosition != oldValue { layoutFigure(); needsDisplay = true; if jellyBackdrop { preview?.invalidateBackdrop() } } }
+    }
+    var onFreePick: ((FreePosition) -> Void)?
+    var isFree: Bool { figureStyle.isFreeFloating }
     /// Live-Figur (nil = kein Metal: nur das Display mit Punkten).
     private(set) var preview: FigurePreviewController?
     /// Fenstertest: statt der MTKView ein synchron gerenderter Frame (cacheDisplay bildet eine MTKView offscreen nicht ab).
@@ -476,7 +770,10 @@ final class DisplayStageView: NSView {
         clip.layer?.masksToBounds = true
         addSubview(clip)
         if let p = preview { clip.addSubview(p.view) }
-        preview?.backdropProvider = { [weak self] p in self?.backdropImage(for: p, scale: 2) }
+        preview?.backdropProvider = { [weak self] p in
+            guard let self else { return nil }
+            return self.isFree ? self.backdropImage(rect: self.freePanelRect, scale: 2) : self.backdropImage(for: p, scale: 2)
+        }
         dots.stage = self
         addSubview(dots)
         setAccessibilityRole(.radioGroup)
@@ -494,7 +791,11 @@ final class DisplayStageView: NSView {
 
     /// Display-Motiv hinter dem Figur-Panel einer Position als Bild (Pixel = Punkte × scale, Ursprung oben links).
     func backdropImage(for p: OverlayPosition, scale: CGFloat) -> CGImage? {
-        let r = panelRect(p)
+        backdropImage(rect: panelRect(p), scale: scale)
+    }
+
+    /// Display-Motiv hinter einem beliebigen Rechteck der Bühne (Ansichts-Koordinaten).
+    func backdropImage(rect r: NSRect, scale: CGFloat) -> CGImage? {
         let pw = max(2, Int((r.width * scale).rounded())), ph = max(2, Int((r.height * scale).rounded()))
         // Eigener sRGB-CGContext mit ausdrücklicher Skalierung: NSGraphicsContext(bitmapImageRep:) übernimmt `rep.size` NICHT als
         // Skalierung (gemessen: bei scale 2 landete das Motiv halb so groß unten links, der Rest blieb transparent = schwarz).
@@ -546,6 +847,26 @@ final class DisplayStageView: NSView {
         return NSRect(x: x, y: y, width: w, height: h)
     }
 
+    /// Sichtbarer Bereich des dargestellten Bildschirms (wie `NSScreen.visibleFrame`): unter der Menüleiste, über dem Dock.
+    var freeVisibleRect: NSRect {
+        let s = screenRect
+        let bottom = dockRect.maxY + 2, top = s.maxY - menuBarHeight
+        return NSRect(x: s.minX, y: bottom, width: s.width, height: max(1, top - bottom))
+    }
+    /// Freies Panel (quadratisch, verkleinert) an `freePosition`, ganz im sichtbaren Bereich.
+    var freePanelRect: NSRect {
+        let side = CGFloat(FreeBubbleSim.panelSide(for: figureSize)) * scale
+        let c = freePosition.center(in: freeVisibleRect, panelSize: NSSize(width: side, height: side))
+        return NSRect(x: c.x - side / 2, y: c.y - side / 2, width: side, height: side)
+    }
+    /// Rahmen der Figur im aktuellen Stil (Rand-Panel bzw. freies Panel).
+    var figureRect: NSRect { isFree ? freePanelRect : panelRect(selected) }
+    /// Freie Position für einen Klick/Zug im Bild (Panelmitte unter dem Zeiger, geklemmt).
+    func freePosition(at point: NSPoint) -> FreePosition {
+        let side = CGFloat(FreeBubbleSim.panelSide(for: figureSize)) * scale
+        return FreePosition.from(center: point, in: freeVisibleRect, panelSize: NSSize(width: side, height: side))
+    }
+
     /// Mittelpunkt eines Positionspunkts, nah an der jeweiligen Ecke/Kante (oben unter Menüleiste bzw. Notch).
     func dotCenter(_ p: OverlayPosition) -> NSPoint {
         let s = screenRect, inset: CGFloat = 13
@@ -572,8 +893,27 @@ final class DisplayStageView: NSView {
     }
 
     override func mouseDown(with event: NSEvent) {
-        guard isEnabled, let p = position(at: convert(event.locationInWindow, from: nil)) else { return }
+        let point = convert(event.locationInWindow, from: nil)
+        if isFree {
+            guard isEnabled, screenRect.contains(point) else { return }
+            freeDragging = true
+            pickFree(at: point)
+            return
+        }
+        guard isEnabled, let p = position(at: point) else { return }
         onPick?(p)
+    }
+    private var freeDragging = false
+    override func mouseDragged(with event: NSEvent) {
+        guard isFree, isEnabled, freeDragging else { return }
+        pickFree(at: convert(event.locationInWindow, from: nil))
+    }
+    override func mouseUp(with event: NSEvent) { freeDragging = false }
+    private func pickFree(at point: NSPoint) {
+        let p = freePosition(at: point)
+        guard p != freePosition else { return }
+        freePosition = p
+        onFreePick?(p)
     }
 
     private func layoutStage() {
@@ -585,7 +925,7 @@ final class DisplayStageView: NSView {
     private func layoutFigure() {
         guard let p = preview else { return }
         p.setPosition(selected)
-        let r = panelRect(selected)
+        let r = figureRect
         // In Clip-Koordinaten (gekippt: Ursprung oben links).
         let s = screenRect
         p.view.frame = NSRect(x: r.minX - s.minX, y: s.maxY - r.maxY, width: r.width, height: r.height)
@@ -623,7 +963,7 @@ final class DisplayStageView: NSView {
         // Fenstertest: echter Metal-Frame der Figur an der gewählten Stelle
         if let img = snapshotImage {
             NSGraphicsContext.current?.cgContext.interpolationQuality = .high
-            NSImage(cgImage: img, size: panelRect(selected).size).draw(in: panelRect(selected))
+            NSImage(cgImage: img, size: figureRect.size).draw(in: figureRect)
         }
         NSGraphicsContext.restoreGraphicsState()
         drawNotch()
@@ -689,7 +1029,7 @@ final class DisplayStageView: NSView {
     /// lesbarer Schrift, Trennlinien) hinter dem Figur-Panel. Wird als 2×-Retina-Textur an die Vorschau gegeben: scharfe Kanten
     /// und Buchstaben machen die 3D-Linsenbrechung auch in der Miniatur sofort sichtbar.
     private func drawAppCard(dark: Bool) {
-        let pr = panelRect(selected), k = scale
+        let pr = figureRect, k = scale
         let card = NSRect(x: pr.minX + pr.width * 0.06, y: pr.minY + pr.height * 0.06, width: pr.width * 0.88, height: pr.height * 0.86)
         let path = NSBezierPath(roundedRect: card, xRadius: 18 * k, yRadius: 18 * k)
         (dark ? NSColor(srgbRed: 0.11, green: 0.13, blue: 0.19, alpha: 1) : NSColor(srgbRed: 0.98, green: 0.98, blue: 0.99, alpha: 1)).setFill()
@@ -789,7 +1129,7 @@ final class StageDotsView: NSView {
     weak var stage: DisplayStageView?
     override func hitTest(_ point: NSPoint) -> NSView? { nil }
     override func draw(_ dirtyRect: NSRect) {
-        guard let st = stage else { return }
+        guard let st = stage, !st.isFree else { return }   // frei schwebend: keine 8 Rand-Punkte
         for p in OverlayPosition.allCases {
             let c = st.dotCenter(p)
             if p == st.selected {

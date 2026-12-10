@@ -24,6 +24,13 @@ final class WhisperService {
     struct WhisperError: Error, CustomStringConvertible {
         let description: String
         var cancelled = false
+        /// Der erkannte Text war auch ohne Fenster-Kontext eine Wiederholungsschleife und wurde verworfen (`loopGuard`).
+        var repetitionLoop = false
+
+        /// Fehlerfall „Schleife in beiden Läufen“: der Aufrufer liefert nichts aus, die Aufnahme bleibt erhalten.
+        static var repetitionLoopDetected: WhisperError {
+            WhisperError(description: L10n.t("Die Erkennung lief in eine Wiederholungsschleife, der Text wurde verworfen"), repetitionLoop: true)
+        }
     }
 
     static let port = 18974
@@ -49,6 +56,9 @@ final class WhisperService {
     private var activeJob = 0
     private var jobCounter = 0
     private var activeFinish: ((Swift.Result<Transcription, WhisperError>) -> Void)?
+    /// true, solange `transcribeWithLanguage` den bisherigen Auftrag ablöst. In dieser Zeit läuft dessen Abbruch-Callback
+    /// synchron; ein Auftrag, der von dort aus gestartet wird, darf nie aktiv werden (der ablösende Auftrag setzt sich danach ein).
+    private var replacingJob = false
     private let session: URLSession = {
         let c = URLSessionConfiguration.ephemeral
         c.requestCachePolicy = .reloadIgnoringLocalCacheData
@@ -70,6 +80,14 @@ final class WhisperService {
     var languageProvider: () -> DictationLanguage = { .standard }
     /// Bevorzugte Systemsprachen für den Kurzdiktat-Schutz (`DictationLanguage.effectiveForInference`), austauschbar für Prüfungen.
     var preferredLanguagesProvider: () -> [String] = { Locale.preferredLanguages }
+    /// Schleifen-Wächter (App: `TranscriptGuard.verdict`). Bekommt den erkannten Text fortlaufend und ohne
+    /// Schrei-Großschreibung, dazu die ursprünglichen Einheiten der Engine (`guardUnits`: Rohtext-Zeilen und Segment-Texte),
+    /// ob die Anfrage schon ohne Fenster-Kontext lief (`max_context=0`), und im Zweitlauf den Text des ersten Laufs.
+    /// nil = der Text gilt; sonst ein Kurzbefund ohne Diktatinhalt (nur er geht ins Protokoll). Meldet der Wächter eine
+    /// Schleife, rechnet der Auftrag dieselbe Aufnahme genau einmal ohne Fenster-Kontext nach; bleibt die Schleife oder
+    /// bleibt der Zweitlauf ohne Text, endet er mit `WhisperError.repetitionLoopDetected`. Ohne Wächter (nil) läuft jeder
+    /// Auftrag genau einmal.
+    var loopGuard: ((_ text: String, _ units: [[String]], _ contextFree: Bool, _ firstPass: String?) -> String?)?
     var processID: Int32? { (process?.isRunning ?? false) ? process?.processIdentifier : nil }
     var isProcessRunning: Bool { process?.isRunning ?? false }
 
@@ -363,12 +381,28 @@ final class WhisperService {
     /// Formularfelder einer `/inference`-Anfrage (ohne die Audiodatei), in dieser Reihenfolge.
     /// Mit `verbose_json` bricht whisper-server Segmente nach etwa 60 Zeichen um, ohne `split_on_word` mitten im Wort
     /// (am 27.11.2026 gemessen: `" …Autistin anger"` + `"annt kam."`). Deshalb dort immer `split_on_word=true`.
-    static func inferenceFields(language: DictationLanguage, wantsShout: Bool, prompt: String?) -> [(name: String, value: String)] {
+    ///
+    /// Fenster-Kontext: whisper.cpp reicht den Text jedes 30-s-Fensters als Kontext ins nächste weiter. Daran kippte ein
+    /// langes Diktat in eine Wiederholungsschleife (am 10.12.2026 gemessen). Deshalb:
+    ///   `window_context=false`  bei jeder Anfrage. Die eigene Engine behält damit den Wörterbuch-Hinweis in jedem Fenster
+    ///                           und gibt keinen erkannten Text weiter; eine Engine ohne dieses Feld ignoriert es.
+    ///   `max_context=0`         ohne Wörterbuch-Hinweis und im Zweitlauf (`disableContext`): gar kein Kontext. Das wirkt
+    ///                           in jeder Engine und hat Vorrang; ein mitgeschickter Hinweis bleibt dann ohne Wirkung.
+    static func inferenceFields(language: DictationLanguage, wantsShout: Bool, prompt: String?,
+                                disableContext: Bool = false) -> [(name: String, value: String)] {
         var f: [(name: String, value: String)] = [("temperature", "0.0"), ("response_format", wantsShout ? "verbose_json" : "json"),
                                                   ("language", language.whisperCode)]
         if wantsShout { f.append(("split_on_word", "true")) }
-        if let p = prompt?.trimmingCharacters(in: .whitespacesAndNewlines), !p.isEmpty { f.append(("prompt", p)) }
+        let p = prompt?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        if !p.isEmpty { f.append(("prompt", p)) }
+        f.append(("window_context", "false"))
+        if p.isEmpty || disableContext { f.append(("max_context", "0")) }
         return f
+    }
+
+    /// true, wenn diese Felder den Fenster-Kontext ganz abschalten (`max_context=0`).
+    static func isContextFree(_ fields: [(name: String, value: String)]) -> Bool {
+        fields.contains { $0.name == "max_context" && $0.value == "0" }
     }
 
     /// Sprache, die eine Anfrage für eine Aufnahme dieser Länge bekommt. Kurzdiktat-Schutz: bei „Automatisch“ und einer
@@ -378,15 +412,33 @@ final class WhisperService {
                                                 preferredLanguages: preferredLanguagesProvider())
     }
 
-    /// Formularfelder einer konkreten Anfrage in genau dieser Sprache.
-    func requestFields(language: DictationLanguage, wantsShout: Bool) -> [(name: String, value: String)] {
-        WhisperService.inferenceFields(language: language, wantsShout: wantsShout, prompt: promptProvider?())
+    /// Formularfelder einer konkreten Anfrage in genau dieser Sprache. `disableContext`: Zweitlauf ohne Fenster-Kontext.
+    func requestFields(language: DictationLanguage, wantsShout: Bool, disableContext: Bool = false) -> [(name: String, value: String)] {
+        WhisperService.inferenceFields(language: language, wantsShout: wantsShout, prompt: promptProvider?(), disableContext: disableContext)
     }
 
     /// Ergebnis einer Transkription: Text und die Sprache, die genau diese Anfrage an die Engine geschickt hat.
     struct Transcription: Equatable {
         let text: String
         let language: DictationLanguage
+        /// true: der Text stammt aus dem Zweitlauf nach einer erkannten Wiederholungsschleife. Die Aufnahme enthält dann
+        /// Sprache. Behält der Aufrufer keinen verwertbaren Text, darf er sie nicht wie eine stille Aufnahme verwerfen.
+        var afterLoop = false
+    }
+
+    /// Ursprüngliche Einheiten einer Engine-Antwort für den Schleifen-Wächter, je Quelle eine Folge: die Zeilen des
+    /// Rohtexts (die Engine schreibt je Segment eine Zeile) und, bei `verbose_json`, die Texte der Segmente. Im
+    /// fortlaufenden Text (`ShoutText.plainText`) sind diese Grenzen nicht mehr zu sehen.
+    static func guardUnits(json: [String: Any]) -> [[String]] {
+        var units: [[String]] = []
+        if let text = json["text"] as? String { units.append(text.split(whereSeparator: \.isNewline).map(String.init)) }
+        if let segments = json["segments"] as? [[String: Any]] { units.append(segments.compactMap { $0["text"] as? String }) }
+        return units
+    }
+
+    /// true, wenn der Text mindestens einen Buchstaben oder eine Ziffer enthält.
+    static func hasWords(_ text: String) -> Bool {
+        text.unicodeScalars.contains(where: CharacterSet.alphanumerics.contains)
     }
 
     private func pollReadiness(for proc: Process) {
@@ -506,9 +558,10 @@ final class WhisperService {
             return
         }
         guard let finish = activeFinish else { return }
-        let task = currentTask
+        // Erst die Netzwerk-Anfrage dieses Auftrags abbrechen, dann abschließen: nach dem Callback folgt hier nichts mehr,
+        // ein darin gestarteter neuer Auftrag wird also nicht angefasst.
+        currentTask?.cancel()
         finish(.failure(WhisperError(description: L10n.t("Transkription abgebrochen"), cancelled: true)))
-        task?.cancel()
     }
 
     /// Großzügige Obergrenze statt pauschaler 15 s: schwächere Macs brauchen länger. Der Nutzer kann jederzeit abbrechen.
@@ -529,8 +582,22 @@ final class WhisperService {
     func transcribeWithLanguage(wavURL: URL, audioSeconds: Double, shoutIntervals: [ClosedRange<Double>] = [],
                                 completion: @escaping (Swift.Result<Transcription, WhisperError>) -> Void) {
         precondition(Thread.isMainThread)
+        // Wiedereintritt: dieser Aufruf kommt aus dem Abbruch-Callback eines Auftrags, den ein anderer Aufruf gerade
+        // ablöst (C löst A ab, der Callback von A startet B). C setzt sich gleich danach ein. B wird deshalb gar nicht
+        // erst aktiv, schickt nichts an die Engine und wird im nächsten Durchlauf der Main-Queue genau einmal als
+        // abgebrochen abgeschlossen. Der Abschluss läuft bewusst nicht verschachtelt: auch ein Aufrufer, der in jedem
+        // Abbruch-Callback neu startet, erzeugt so keine Endlosschleife und keine endlose Rekursion.
+        guard !replacingJob else {
+            DispatchQueue.main.async {
+                completion(.failure(WhisperError(description: L10n.t("Transkription abgebrochen"), cancelled: true)))
+            }
+            return
+        }
         // Es gibt nur einen Auftrag zur selben Zeit. Sollte doch noch einer offen sein, wird er sauber abgeschlossen.
+        // Sein Callback läuft hier synchron; erst danach wird der neue Auftrag eingesetzt.
+        replacingJob = true
         cancelCurrent()
+        replacingJob = false
         jobCounter += 1
         let job = jobCounter
         activeJob = job
@@ -552,72 +619,115 @@ final class WhisperService {
             guard let audioData = try? Data(contentsOf: wavURL) else {
                 finish(.failure(WhisperError(description: L10n.t("Die Aufnahme-Datei ist nicht lesbar")))); return
             }
-            let boundary = "Boundary-\(UUID().uuidString)"
-            var request = URLRequest(url: URL(string: "http://127.0.0.1:\(self.port)/inference")!)
-            request.httpMethod = "POST"
-            request.setValue("multipart/form-data; boundary=\(boundary)", forHTTPHeaderField: "Content-Type")
-            request.timeoutInterval = WhisperService.inferenceTimeout(audioSeconds: audioSeconds)
-
-            var body = Data()
-            func appendField(_ name: String, _ value: String) {
-                body.append("--\(boundary)\r\n".data(using: .utf8)!)
-                body.append("Content-Disposition: form-data; name=\"\(name)\"\r\n\r\n".data(using: .utf8)!)
-                body.append("\(value)\r\n".data(using: .utf8)!)
-            }
-            let wantsShout = !shoutIntervals.isEmpty
-            let filename = wantsShout ? "\(boundary).wav" : "audio.wav"
-            let trace = wantsShout ? self.vadTrace : nil
-            trace?.expect(filename)
-            // Sprache genau einmal festlegen: sie geht in die Anfrage und mit dem Ergebnis zurück.
+            // Sprache genau einmal festlegen: sie geht in jede Anfrage dieses Auftrags und mit dem Ergebnis zurück.
             let language = self.effectiveLanguage(audioSeconds: audioSeconds)
-            for f in self.requestFields(language: language, wantsShout: wantsShout) {
-                appendField(f.name, f.value)
-            }
-            body.append("--\(boundary)\r\n".data(using: .utf8)!)
-            body.append("Content-Disposition: form-data; name=\"file\"; filename=\"\(filename)\"\r\n".data(using: .utf8)!)
-            body.append("Content-Type: audio/wav\r\n\r\n".data(using: .utf8)!)
-            body.append(audioData)
-            body.append("\r\n--\(boundary)--\r\n".data(using: .utf8)!)
-            request.httpBody = body
-
-            let task = self.session.dataTask(with: request) { [weak self] data, response, error in
-                let result: Swift.Result<Transcription, WhisperError>
-                if let error = error as NSError? {
-                    if error.code == NSURLErrorCancelled {
-                        result = .failure(WhisperError(description: L10n.t("Transkription abgebrochen"), cancelled: true))
-                    } else if error.code == NSURLErrorTimedOut {
-                        result = .failure(WhisperError(description: L10n.t("Die Transkription hat zu lange gedauert")))
-                    } else {
-                        result = .failure(WhisperError(description: L10n.f("Transkription fehlgeschlagen: %@", error.localizedDescription)))
-                    }
-                } else if let http = response as? HTTPURLResponse, http.statusCode != 200 {
-                    result = .failure(WhisperError(description: L10n.f("Die Sprach-Engine antwortet mit HTTP %d", http.statusCode)))
-                } else if let data = data,
-                          let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-                          let text = json["text"] as? String {
-                    // Die Engine liefert je Segment eine Zeile; für ein Diktat wird daraus fortlaufender Text.
-                    // LAB: mit Schrei-Fenstern die gebrüllten Abschnitte GROSS; nicht verwertbar -> unveränderter Text.
-                    if wantsShout, let composed = ShoutText.compose(json: json, shout: shoutIntervals,
-                            timeline: trace?.timeline(for: filename) ?? .unavailable, wav: audioData) {
-                        result = .success(Transcription(text: composed.text, language: language))
-                    } else {
-                        result = .success(Transcription(text: ShoutText.plainText(text), language: language))
-                    }
-                } else {
-                    result = .failure(WhisperError(description: L10n.t("Die Antwort der Sprach-Engine ist nicht lesbar")))
-                }
-                DispatchQueue.main.async {
-                    // Antwort nur gelten lassen, wenn der eigene Server die ganze Zeit lief.
-                    if case .success = result, self?.isProcessRunning != true {
-                        finish(.failure(WhisperError(description: L10n.t("Die Sprach-Engine lief während der Transkription nicht mehr"))))
-                    } else {
-                        finish(result)
-                    }
-                }
-            }
-            self.currentTask = task
-            task.resume()
+            self.sendInference(job: job, audioData: audioData, audioSeconds: audioSeconds, shoutIntervals: shoutIntervals,
+                               language: language, firstPass: nil, finish: finish)
         }
+    }
+
+    /// Schickt die Aufnahme des Auftrags `job` an die Engine und wertet die Antwort aus. `firstPass == nil`: erster Lauf.
+    /// Sonst der Zweitlauf ohne Fenster-Kontext, `firstPass` ist der Text des ersten Laufs. Jede Anfrage hat ihren eigenen
+    /// Dateinamen und ihre eigene VAD-Erwartung, damit der Zweitlauf nie die Zeitblöcke des ersten Laufs liest. Beide
+    /// Anfragen hängen am selben Auftrag (`activeJob`, `currentTask`, `finish`): ein Abbruch trifft die gerade laufende.
+    private func sendInference(job: Int, audioData: Data, audioSeconds: Double, shoutIntervals: [ClosedRange<Double>],
+                               language: DictationLanguage, firstPass: String?,
+                               finish: @escaping (Swift.Result<Transcription, WhisperError>) -> Void) {
+        let boundary = "Boundary-\(UUID().uuidString)"
+        var request = URLRequest(url: URL(string: "http://127.0.0.1:\(port)/inference")!)
+        request.httpMethod = "POST"
+        request.setValue("multipart/form-data; boundary=\(boundary)", forHTTPHeaderField: "Content-Type")
+        request.timeoutInterval = WhisperService.inferenceTimeout(audioSeconds: audioSeconds)
+
+        var body = Data()
+        func appendField(_ name: String, _ value: String) {
+            body.append("--\(boundary)\r\n".data(using: .utf8)!)
+            body.append("Content-Disposition: form-data; name=\"\(name)\"\r\n\r\n".data(using: .utf8)!)
+            body.append("\(value)\r\n".data(using: .utf8)!)
+        }
+        let wantsShout = !shoutIntervals.isEmpty
+        let filename = wantsShout ? "\(boundary).wav" : "audio.wav"
+        let trace = wantsShout ? vadTrace : nil
+        trace?.expect(filename)
+        let fields = requestFields(language: language, wantsShout: wantsShout, disableContext: firstPass != nil)
+        let contextFree = WhisperService.isContextFree(fields)
+        for f in fields {
+            appendField(f.name, f.value)
+        }
+        body.append("--\(boundary)\r\n".data(using: .utf8)!)
+        body.append("Content-Disposition: form-data; name=\"file\"; filename=\"\(filename)\"\r\n".data(using: .utf8)!)
+        body.append("Content-Type: audio/wav\r\n\r\n".data(using: .utf8)!)
+        body.append(audioData)
+        body.append("\r\n--\(boundary)--\r\n".data(using: .utf8)!)
+        request.httpBody = body
+
+        let task = session.dataTask(with: request) { [weak self] data, response, error in
+            // `plain` und `units`: der erkannte Text ohne Schrei-Großschreibung, fortlaufend und in den ursprünglichen
+            // Einheiten der Engine. Beides nur für den Schleifen-Wächter.
+            let result: Swift.Result<(transcription: Transcription, plain: String, units: [[String]]), WhisperError>
+            if let error = error as NSError? {
+                if error.code == NSURLErrorCancelled {
+                    result = .failure(WhisperError(description: L10n.t("Transkription abgebrochen"), cancelled: true))
+                } else if error.code == NSURLErrorTimedOut {
+                    result = .failure(WhisperError(description: L10n.t("Die Transkription hat zu lange gedauert")))
+                } else {
+                    result = .failure(WhisperError(description: L10n.f("Transkription fehlgeschlagen: %@", error.localizedDescription)))
+                }
+            } else if let http = response as? HTTPURLResponse, http.statusCode != 200 {
+                result = .failure(WhisperError(description: L10n.f("Die Sprach-Engine antwortet mit HTTP %d", http.statusCode)))
+            } else if let data = data,
+                      let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                      let text = json["text"] as? String {
+                // Die Engine liefert je Segment eine Zeile; für ein Diktat wird daraus fortlaufender Text.
+                // LAB: mit Schrei-Fenstern die gebrüllten Abschnitte GROSS; nicht verwertbar -> unveränderter Text.
+                let plain = ShoutText.plainText(text)
+                let units = WhisperService.guardUnits(json: json)
+                if wantsShout, let composed = ShoutText.compose(json: json, shout: shoutIntervals,
+                        timeline: trace?.timeline(for: filename) ?? .unavailable, wav: audioData) {
+                    result = .success((Transcription(text: composed.text, language: language, afterLoop: firstPass != nil), plain, units))
+                } else {
+                    result = .success((Transcription(text: plain, language: language, afterLoop: firstPass != nil), plain, units))
+                }
+            } else {
+                result = .failure(WhisperError(description: L10n.t("Die Antwort der Sprach-Engine ist nicht lesbar")))
+            }
+            DispatchQueue.main.async {
+                // Abgebrochen oder von einem neueren Auftrag abgelöst: nichts mehr auswerten, keinen Zweitlauf starten.
+                guard let self = self, self.activeJob == job else { return }
+                switch result {
+                case .failure(let error):
+                    finish(.failure(error))
+                case .success(let reply):
+                    // Antwort nur gelten lassen, wenn der eigene Server die ganze Zeit lief.
+                    guard self.isProcessRunning else {
+                        finish(.failure(WhisperError(description: L10n.t("Die Sprach-Engine lief während der Transkription nicht mehr"))))
+                        return
+                    }
+                    // Zweitlauf nach erkannter Schleife ohne ein einziges Wort: das ist keine stille Aufnahme (der erste
+                    // Lauf hat Sprache gehört). Ein Erfolg mit leerem Text ließe den Aufrufer die Aufnahme verwerfen.
+                    if firstPass != nil, !WhisperService.hasWords(reply.plain) {
+                        NSLog("%@", "Superbubble: Zweitlauf ohne Fenster-Kontext blieb ohne Text, Aufnahme bleibt erhalten")
+                        finish(.failure(.repetitionLoopDetected))
+                        return
+                    }
+                    guard let finding = self.loopGuard?(reply.plain, reply.units, contextFree, firstPass) else {
+                        finish(.success(reply.transcription))
+                        return
+                    }
+                    if contextFree {
+                        // Letzte Instanz: Schleifen-Text wird nie ausgeliefert.
+                        NSLog("%@", "Superbubble: Wiederholungsschleife auch ohne Fenster-Kontext (\(finding)), Text verworfen")
+                        finish(.failure(.repetitionLoopDetected))
+                    } else {
+                        NSLog("%@", "Superbubble: Wiederholungsschleife erkannt (\(finding)), Zweitlauf ohne Fenster-Kontext")
+                        self.sendInference(job: job, audioData: audioData, audioSeconds: audioSeconds, shoutIntervals: shoutIntervals,
+                                           language: language, firstPass: reply.plain, finish: finish)
+                    }
+                }
+            }
+        }
+        currentTask = task
+        task.resume()
     }
 }
 
