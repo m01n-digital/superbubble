@@ -32,6 +32,11 @@ if options.freeStyleTest {
     exit(FreeStyleTest.run(options))
 }
 
+// `--mikrotest`: Mikrofon-Warnung (rotes Kreuz + Label) rein offscreen, gleiche Isolation wie `--freistiltest`.
+if options.microphoneWarningTest {
+    exit(MicrophoneWarningTest.run(options))
+}
+
 // Nur eine Instanz (verhindert doppelte Overlays). Betrifft ausschließlich Prozesse mit der eigenen Bundle-ID.
 // Ausnahme: stummer Grafiktest mit eigenem, vom echten Ordner getrenntem Datenordner (`--grafiktest --daten <ordner>`).
 // Er hat keine Diktier-Taste, kein Mikrofon, keine Engine, ein Menü ohne Diktat- und Einstellungsaktionen und schreibt nichts

@@ -2,7 +2,7 @@ import Cocoa
 
 final class SoundEffects {
     static let startDuration: TimeInterval = 0.105
-    enum Cue: CaseIterable { case start, done, cancel, busy, pop }
+    enum Cue: CaseIterable { case start, done, cancel, busy, pop, error }
     private let restricted: Bool
     var enabled: () -> Bool = { true }
     private var cache: [Cue: NSSound] = [:]
@@ -28,6 +28,9 @@ final class SoundEffects {
         case .cancel: duration = 0.115; notes = [(0, 225, 0.10), (0.059, 185, 0.08)]
         case .pop: duration = 0.110; notes = []
         case .busy: duration = 0.080; notes = [(0, 235, 0.08)]
+        // Fehlerton (Mikrofon nicht nutzbar): zwei tiefe Töne, eine Quinte abwärts (G3 -> C3), je mit leiser Oktave darüber,
+        // damit sie auch auf kleinen Lautsprechern hörbar bleiben. Tiefer, lauter und mit größerem Sprung als `cancel`.
+        case .error: duration = 0.116; notes = [(0, 196, 0.17), (0, 392, 0.045), (0.056, 131, 0.17), (0.056, 262, 0.045)]
         }
         let samples: [Int16] = (0..<Int(duration * Double(rate))).map { index in
             let t = Double(index) / Double(rate)

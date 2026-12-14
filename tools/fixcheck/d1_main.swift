@@ -333,7 +333,7 @@ for cue in SoundEffects.Cue.allCases {
     cues.insert(bytes)
     check("Deterministische Samples \(cue)", bytes == SoundEffects.wav(cue))
 }
-check("Fünf unterscheidbare Klänge", cues.count == 5)
+check("Sechs unterscheidbare Klänge (alle Cue-Fälle)", cues.count == 6 && SoundEffects.Cue.allCases.count == 6)
 let mic = MicrophoneDevice(id: 42, uid: "usb", name: "USB")
 var list = [mic], binds = 0, reads = 0, bindWorks = true
 func route(_ uid: String) -> MicrophoneDevice.Route {

@@ -369,7 +369,71 @@ final class FreeBubbleSim {
     }
 
     /// Zero-Idle: ausgeblendet und kein Diktat. Dann zeichnet der Renderer nichts mehr (der Aufrufer stoppt seinen Takt).
-    var isIdle: Bool { state == .idle && presence <= 0 }
+    var isIdle: Bool { state == .idle && presence <= 0 && !micWarningActive }
+
+    // MARK: Mikrofon-Warnung (großes rotes Kreuz)
+
+    /// Restdauer und Gesamtdauer der laufenden Warnung (s). Hält die Figur ohne Diktat sichtbar (ruhig, ohne Stimme).
+    private var warnLeft = 0.0, warnTotal = 0.0
+    var micWarningActive: Bool { warnLeft > 0 }
+    /// Halbe Breite des X: Samt-Blume in Radien der Gesichts-Kugel, sonst in Figur-Radien (Ausdehnung der sichtbaren Kugeln).
+    static let warnCrossHalfFace = 0.80
+    /// Je Stil so gewählt, dass das X ≈ 55–65 % der Figurbreite einnimmt (gemessen im `--mikrotest` an der Silhouette).
+    static func warnCrossHalfFigure(_ style: FigureStyle) -> Double {
+        switch style {
+        case .velvetStar: return 0.50
+        case .berryCluster: return 0.50
+        default: return 0.56
+        }
+    }
+    static let warnCrossStroke = 0.195
+
+    /// Startet die Warnung (bei verborgener Figur sanftes Einblenden aus der Mitte), nach `duration` Ausblenden in den Zero-Idle.
+    func startMicWarning(duration: Double) {
+        let d = duration.isFinite ? min(10, max(1.0, duration)) : 3.1
+        warnLeft = d
+        warnTotal = d
+    }
+
+    /// Sofort beenden (neues Diktat, sofortiges Verbergen).
+    func cancelMicWarning() { warnLeft = 0; warnTotal = 0 }
+
+    /// Deckkraft des Kreuzes 0..1: weich ein (0,22 s) und aus (letzte 0,4 s), nur bei eingeblendeter Figur.
+    var micWarningCrossAlpha: Double {
+        guard warnLeft > 0, warnTotal > 0 else { return 0 }
+        let t = warnTotal - warnLeft
+        return Self.smoothstep(0, 0.22, t) * Self.smoothstep(0, 0.4, warnLeft) * Self.smoothstep(0.35, 0.85, presence)
+    }
+
+    /// Sichtbare Ausdehnung (Radius in Punkten um die Figurmitte) bei voll eingeblendeter Figur, für die Lage des Labels.
+    var visibleExtentPoints: Double {
+        let z = Self.camZ
+        var ext = 0.0
+        for i in 0..<ballCount where ballR[i].max() > 0 {
+            let k = z / max(0.5, z - ballC[i].z)
+            ext = max(ext, (simd_length(SIMD2(ballC[i].x, ballC[i].y)) + ballR[i].max() * ballS[i]) * k)
+        }
+        let pop = presence * presence * (3 - 2 * presence)
+        return ext / max(pop, 0.25) * pointsPerUnit
+    }
+
+    /// Kreuz in Zielpixeln für ein Ziel mit Figurmitte `center` (Pixel, Ursprung oben links) und `pixelScale` Pixel je Punkt.
+    /// Samt-Blume: auf der projizierten Gesichts-Kugel; übrige Stile: auf der Figurmitte, Größe aus der sichtbaren Ausdehnung.
+    func warnCrossGeometry(center: (x: Double, y: Double), pixelScale: Double) -> (x: Double, y: Double, half: Double) {
+        let ppu = pointsPerUnit * (pixelScale.isFinite && pixelScale > 0 ? pixelScale : 1)
+        let z = Self.camZ
+        if style == .velvetFlower, Self.flowerFaceIndex < ballCount {
+            let c = ballC[Self.flowerFaceIndex], r = ballR[Self.flowerFaceIndex]
+            let k = z / max(0.5, z - c.z)
+            return (center.x + c.x * k * ppu, center.y - c.y * k * ppu, Self.warnCrossHalfFace * min(r.x, r.y) * k * ppu)
+        }
+        var ext = 0.0
+        for i in 0..<ballCount where ballR[i].max() > 0 {
+            let k = z / max(0.5, z - ballC[i].z)
+            ext = max(ext, (simd_length(SIMD2(ballC[i].x, ballC[i].y)) + min(ballR[i].x, ballR[i].y)) * k)
+        }
+        return (center.x, center.y, Self.warnCrossHalfFigure(style) * ext * ppu)
+    }
 
     /// Space-Duck (Etappe 2): kurz ausblenden, ohne den Diktat-Zustand zu verlieren (danach wieder einblenden).
     var ducking = false
@@ -379,6 +443,7 @@ final class FreeBubbleSim {
     /// Sofort ausgeblendet ohne Animation (Ruhezustand, Beenden, Stilwechsel). Danach `isIdle`.
     func forceHidden() {
         setState(.idle)
+        cancelMicWarning()
         ducking = false
         presence = 0
         dragVel = (0, 0)
@@ -397,6 +462,7 @@ final class FreeBubbleSim {
     /// Bestehender Signalfluss (BubbleSim.Drive): none -> ausblenden, speaking -> Aufnahme, thinking -> Nachdenken,
     /// holding (Bauch-Ablage, nur klassisch) -> ruhiges Zuhören.
     func setDrive(_ d: BubbleSim.Drive) {
+        if d == .speaking { cancelMicWarning() }   // neues Diktat bricht die Mikrofon-Warnung sofort ab
         switch d {
         case .none: setState(.idle)
         case .speaking: setState(.speaking)
@@ -517,8 +583,9 @@ final class FreeBubbleSim {
 
     private func substep(_ dt: Double) {
         time += dt
-        // Präsenz (sanftes Ein-/Ausblenden, Zero-Idle bei 0)
-        let presT = state == .idle || ducking ? 0.0 : 1.0
+        if warnLeft > 0 { warnLeft = max(0, warnLeft - dt) }
+        // Präsenz (sanftes Ein-/Ausblenden, Zero-Idle bei 0); die Mikrofon-Warnung hält die Figur ohne Diktat sichtbar
+        let presT = (state == .idle && warnLeft <= 0) || ducking ? 0.0 : 1.0
         presence += (presT - presence) * kf(dt, presT > presence ? 7 : 9)
         if presT == 0 && presence < 0.002 { presence = 0 }
         if presT == 1 && presence > 0.998 { presence = 1 }

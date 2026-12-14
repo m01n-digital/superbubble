@@ -30,6 +30,19 @@ enum RendererError: Error, CustomStringConvertible {
     }
 }
 
+/// Rotes Kreuz der Mikrofon-Warnung in Zielpixeln (Ursprung oben links). `half` = halbe Breite des X, `stroke` = halbe
+/// Strichstärke als Anteil von `half`, `angle` = Drehung im Bild (rad, im Uhrzeigersinn positiv), `pixelScale` = Pixel je Punkt.
+struct WarnCross: Equatable {
+    var center: SIMD2<Float>
+    var half: Float
+    var angle: Float
+    var alpha: Float
+    var stroke: Float
+    var pixelScale: Float
+    /// Ausgrauen der Figur 0..1 (an die Warn-Deckkraft gekoppelt; 0 = Figur bleibt farbig).
+    var gray: Float = 0
+}
+
 final class BubbleRenderer {
     struct Stats {
         var renderedFrames = 0          // vollständige Figur-Frames (Schatten + Körper + Abschluss)
@@ -47,6 +60,8 @@ final class BubbleRenderer {
         var jellyFrames = 0             // LAB Götterspeise: Frames im Götterspeise-Pfad
         var backdropFrames = 0          // davon mit echtem Hintergrund (Lichtbrechung)
         var optikFinalFrames = 0        // Abschluss über final_optik_fs (Götterspeise oder Hover-Durchblick)
+        var warnCrossFrames = 0         // Mikrofon-Warnung: Frames mit rotem Kreuz (klassisch und frei)
+        var warnGrayFrames = 0          // Mikrofon-Warnung: Frames mit ausgegrauter Figur (klassisch und frei)
         var ownColorFrames = 0          // Frames in eigener Farbe (Farb-ID 6) über deren eigene Pipelines
         var ownColorCompileMs = 0.0     // einmaliges Übersetzen der Shader für die eigene Farbe
         var ownColorFallbackFrames = 0  // Farb-ID 6, während ihre Shader noch übersetzt werden (nächste feste Farbe)
@@ -109,6 +124,12 @@ final class BubbleRenderer {
     private let indexCount: Int
     private var shadowTexture: MTLTexture?
     private var targets: Targets?
+    /// Mikrofon-Warnung: Pipeline des roten Kreuzes (eigene Mini-Einheit, erst bei der ersten Warnung übersetzt).
+    private var warnCrossState: MTLRenderPipelineState?
+    /// Mikrofon-Warnung: Pipeline des Ausgrauens (dieselbe Mini-Einheit, Framebuffer-Fetch).
+    private var warnGrayState: MTLRenderPipelineState?
+    private var warnPassBuilt = false
+    private let warnCrossLock = NSLock()
     /// BodyUniforms: Simulation (BubbleSim.uniformVec4Count) + LAB Optik (Licht 5 + Götterspeise 2 + Rahmen 1 float4)
     /// + eigene Farbe (`BodyUniforms.own`, nur von den Einstiegen für Farb-ID 6 gelesen).
     static let opticsVec4Count = 8
@@ -529,6 +550,8 @@ final class BubbleRenderer {
         var backdrop: RenderBackdrop?
         var optikFinal: Bool
         var peek: Float
+        /// Mikrofon-Warnung: rotes Kreuz auf dem Gesicht (nil = keine Warnung, der Abschluss bleibt exakt wie bisher).
+        var warnCross: WarnCross? = nil
     }
 
     /// Gibt den Lesezugriff des Frames auf den Hintergrund erst frei, wenn die GPU den Command-Buffer abgeschlossen hat.
@@ -585,7 +608,8 @@ final class BubbleRenderer {
             if u.count < uniforms.count { u += uniforms[u.count...] }
         }
         let peek = Float(min(1, max(0, o.hoverPeek.isFinite ? o.hoverPeek : 0)))
-        return FramePlan(uniforms: u, ownColor: own, jelly: jelly, backdrop: bd, optikFinal: finalOptikPipeline != nil && (jelly || peek > 0.0005), peek: peek)
+        return FramePlan(uniforms: u, ownColor: own, jelly: jelly, backdrop: bd, optikFinal: finalOptikPipeline != nil && (jelly || peek > 0.0005), peek: peek,
+                         warnCross: sim.micWarningCrossAlpha > 0.001 ? BubbleRenderer.warnCross(for: sim, width: width, height: height) : nil)
     }
 
     // MARK: Ressourcen
@@ -865,7 +889,96 @@ final class BubbleRenderer {
         enc.setFragmentTexture(tg.color, index: 0)
         enc.setFragmentTexture(tg.phase, index: 1)
         enc.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 3)
+        if let wc = plan.warnCross { encodeMicWarning(enc, wc) }
         enc.endEncoding()
+    }
+
+    // MARK: Mikrofon-Warnung (rotes Kreuz)
+
+    /// Kreuz auf dem Gesicht der klassischen Figur, in Zielpixeln (Ursprung oben links). Mitte = echte Gesichtsmitte
+    /// (Kopfmitte + gedrehter `faceOff`, wie im Shader), Größe aus dem sichtbaren Kopfradius, Drehung = Kopfneigung.
+    static func warnCross(for sim: BubbleSim, width: Int, height: Int) -> WarnCross {
+        let f = sim.warnFace
+        let hw = max(sim.halfWidth, 1e-6), hh = max(sim.halfHeight, 1e-6)
+        let px = (f.x / hw + 1) / 2 * Double(width), py = (0.5 - f.y / (2 * hh)) * Double(height)
+        let pxPerWorld = Double(height) / (2 * hh)
+        let pixelScale = Double(width) / max(sim.viewPoints.width, 1)
+        return WarnCross(center: SIMD2(Float(px), Float(py)), half: Float(BubbleSim.warnCrossHalf * f.radius * pxPerWorld),
+                         angle: Float(-f.tilt), alpha: Float(sim.micWarningCrossAlpha), stroke: Float(BubbleSim.warnCrossStroke),
+                         pixelScale: Float(pixelScale), gray: Float(sim.micWarningCrossAlpha))
+    }
+
+    /// Pipeline des Kreuzes: nur der markierte Block aus Shaders.metal (wenige Millisekunden), einmalig und threadsicher.
+    /// Fehlt der Block oder scheitert das Übersetzen, bleibt die Warnung ohne Kreuz (Label und Ton wirken weiter).
+    func warnCrossPipeline() -> MTLRenderPipelineState? { warnPipelines().cross }
+
+    /// Pipeline des Ausgrauens (Framebuffer-Fetch, ohne Mischen). Scheitert sie (GPU ohne Framebuffer-Fetch), bleibt die
+    /// Figur farbig und das Kreuz wird trotzdem gezeichnet.
+    func warnGrayPipeline() -> MTLRenderPipelineState? { warnPipelines().gray }
+
+    /// Übersetzt den Block SUPERBUBBLE_WARN einmal und baut daraus beide Pipelines (je mit eigenem Fehlerfall).
+    private func warnPipelines() -> (cross: MTLRenderPipelineState?, gray: MTLRenderPipelineState?) {
+        warnCrossLock.lock(); defer { warnCrossLock.unlock() }
+        if warnPassBuilt { return (warnCrossState, warnGrayState) }
+        warnPassBuilt = true
+        let lib: MTLLibrary
+        do {
+            guard let a = shaderSource.range(of: "\n// SUPERBUBBLE_WARN_BEGIN\n"),
+                  let b = shaderSource.range(of: "\n// SUPERBUBBLE_WARN_END", range: a.upperBound..<shaderSource.endIndex) else {
+                throw RendererError.shaderCompile("Block SUPERBUBBLE_WARN fehlt")
+            }
+            let src = "#include <metal_stdlib>\nusing namespace metal;\n" + shaderSource[a.upperBound..<b.lowerBound]
+            let options = MTLCompileOptions()
+            options.preprocessorMacros = ["SUPERBUBBLE_WARN_PASS": NSNumber(value: 1)]
+            lib = try device.makeLibrary(source: src, options: options)
+        } catch {
+            NSLog("Superbubble: Shader der Mikrofon-Warnung nicht verfügbar: \(error)")
+            return (nil, nil)
+        }
+        func pipeline(_ fragment: String, _ label: String, blend: Bool) -> MTLRenderPipelineState? {
+            do {
+                guard let vs = lib.makeFunction(name: "warn_quad_vs"), let fs = lib.makeFunction(name: fragment) else {
+                    throw RendererError.shaderCompile("warn_quad_vs/\(fragment) fehlen")
+                }
+                let d = MTLRenderPipelineDescriptor()
+                d.label = label
+                d.vertexFunction = vs
+                d.fragmentFunction = fs
+                let c = d.colorAttachments[0]!
+                c.pixelFormat = BubbleRenderer.drawableFormat
+                if blend {
+                    c.isBlendingEnabled = true
+                    c.rgbBlendOperation = .add; c.alphaBlendOperation = .add
+                    c.sourceRGBBlendFactor = .one; c.sourceAlphaBlendFactor = .one
+                    c.destinationRGBBlendFactor = .oneMinusSourceAlpha; c.destinationAlphaBlendFactor = .oneMinusSourceAlpha
+                }
+                return try device.makeRenderPipelineState(descriptor: d)
+            } catch {
+                NSLog("Superbubble: \(label) nicht verfügbar: \(error)")
+                return nil
+            }
+        }
+        warnCrossState = pipeline("warn_cross_fs", "Mikrofon-Warnung: Kreuz", blend: true)
+        warnGrayState = pipeline("warn_gray_fs", "Mikrofon-Warnung: Ausgrauen", blend: false)
+        return (warnCrossState, warnGrayState)
+    }
+
+    /// Mikrofon-Warnung im laufenden Abschluss-Encoder (Ziel: Drawable-Format, vormultipliziert): erst die fertige Figur
+    /// ausgrauen (`wc.gray`), dann das flache Kreuz darüber. Ohne Warnung ruft niemand diese Funktion auf.
+    func encodeMicWarning(_ enc: MTLRenderCommandEncoder, _ wc: WarnCross) {
+        if wc.gray > 0.001, let g = warnGrayPipeline() {
+            var u: [Float] = [min(1, wc.gray), 0, 0, 0]
+            enc.setRenderPipelineState(g)
+            enc.setFragmentBytes(&u, length: u.count * MemoryLayout<Float>.stride, index: 0)
+            enc.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 3)
+            mutateStats { $0.warnGrayFrames += 1 }
+        }
+        guard wc.alpha > 0.001, let p = warnCrossPipeline() else { return }
+        var u: [Float] = [wc.center.x, wc.center.y, wc.half, wc.angle, wc.alpha, wc.stroke, wc.pixelScale, 0]
+        enc.setRenderPipelineState(p)
+        enc.setFragmentBytes(&u, length: u.count * MemoryLayout<Float>.stride, index: 0)
+        enc.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 3)
+        mutateStats { $0.warnCrossFrames += 1 }
     }
 
     // MARK: Offscreen (Einstellungsfenster: Farbporträts, Fenstertest-Vorschau)

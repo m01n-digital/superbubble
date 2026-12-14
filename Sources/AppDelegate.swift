@@ -196,6 +196,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, Settin
     private var demoThinking: Bool { demoStyle == .denken }
 
     private var transcribingTimer: Timer?
+    /// Name des Wunsch-Mikrofons, das beim letzten Start fehlte (aus `onMicrophoneFallback`).
+    private var microphoneFallbackName: String?
+
+    /// Mikrofon-Hinweis fürs Menü und die Diagnose. Läuft die letzte Aufnahme über den Systemstandard, weil das Wunsch-Mikrofon
+    /// fehlte, wird es beim Namen genannt; sonst gilt der Hinweis der Aufnahme selbst (z. B. Gerät ließ sich nicht aktivieren).
+    /// Gebunden an die Route des letzten Starts: nimmt das Wunsch-Mikrofon wieder auf, verschwindet der Hinweis von selbst.
+    private var microphoneNotice: String? {
+        if dictation.audio.microphoneRoute == .missing, let name = microphoneFallbackName {
+            return L10n.f("Anderes Mikrofon aktiv: „%@“ ist nicht verfügbar.", name)
+        }
+        return dictation.audio.fallbackNotice
+    }
     private var signalSource: DispatchSourceSignal?
     private var workspaceObservers: [NSObjectProtocol] = []
     /// Einstellungen dieser Instanz: normal `UserDefaults.standard` (= `com.m01n.superbubble`), in jedem Testlauf rein im
@@ -341,6 +353,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, Settin
         dictation.sounds.enabled = { [weak self] in self?.settingsDefaults.object(forKey: "soundEffectsEnabled") as? Bool ?? true }
         dictation.fillerCleanupEnabled = { [weak self] in self?.settingsDefaults.bool(forKey: "removeFillerWords") == true }
         dictation.audio.microphoneUID = { [weak self] in self?.settingsDefaults.string(forKey: "microphoneUID") ?? "" }
+        // Gemerkter Name des Wunsch-Mikrofons: der Ersatz-Hinweis nennt es beim Namen, auch wenn es gerade fehlt.
+        dictation.audio.microphoneName = { [weak self] in self?.settingsDefaults.string(forKey: "microphoneName") ?? "" }
         dictation.restoreClipboardEnabled = { [weak self] in self?.restoreClipboardSetting.isEnabled ?? false }
         // Modell löschen: nie während eines Diktats; das gewählte Modell erst nach Beenden der eigenen Engine.
         models.deletionBlockedReason = { [weak self] in
@@ -350,10 +364,35 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, Settin
         models.onWillDeleteSelectedModel = { [weak self] in self?.whisper.shutdown() }
         // Kurze Reaktion der Figur auf das Ergebnis. Kommt nach dem Einfügen und vor dem Abtauchen; verzögert nichts.
         dictation.onOutcome = { [weak self] outcome in
+            // Eine laufende Mikrofon-Warnung (gerettetes Diktat) behält das Gesicht: kein „Aha!“ unter dem roten Kreuz.
+            guard self?.overlay?.microphoneWarningActive != true else { return }
             switch outcome {
             case .success: self?.overlay?.playReaction(.aha)
             case .empty, .failed: self?.overlay?.playReaction(.confused)
             }
+        }
+        // Mikrofon nicht nutzbar oder mitten im Diktat ausgefallen: tiefer Fehlerton (folgt dem Ton-Schalter), Figur grau mit
+        // flachem rotem Kreuz und kurzem Label. Reihenfolge laut DictationController:
+        // - ohne Rettung ist der Zustand schon `idle`, `applyPhase()` hat `setDrive(.none)` bereits gesetzt. Die Warnung startet
+        //   danach, hält die Figur selbst oben (verborgen taucht sie auf) und taucht nach ≈3,1 s in den Zero-Idle ab. Weitere
+        //   `setDrive(.none)` ändern nichts (gleicher Antrieb).
+        // - mit Rettung kommt der Aufruf noch in `recording`, direkt danach `transcribing` -> `setDrive(.thinking)`. Das lässt die
+        //   Warnung stehen; nur ein neues Diktat (`setDrive(.speaking)`) bricht sie ab.
+        // - vorläufig (digitale Stille mitten im Diktat, Gerät laut Prüfung nutzbar): Aufruf in `recording`, die Aufnahme läuft
+        //   weiter. Kommt wieder ein Signal, blendet `onMicrophoneWarningResolved` Kreuz und Label sofort aus.
+        dictation.onMicrophoneWarning = { [weak self] problem, savedSpeech in
+            guard let self = self else { return }
+            NSLog("Superbubble: Mikrofon-Warnung \(problem)\(savedSpeech ? " (Gesprochenes wird gerettet)" : "")")
+            self.dictation.sounds.play(.error)
+            self.overlay?.showMicrophoneWarning(text: problem.shortLabel)
+        }
+        dictation.onMicrophoneWarningResolved = { [weak self] in
+            NSLog("Superbubble: Mikrofon liefert wieder ein Signal, Warnung aufgehoben")
+            self?.overlay?.cancelMicrophoneWarning()
+        }
+        // Wunsch-Mikrofon fehlt, der Systemstandard nimmt normal auf: nur ein Hinweis im Menü, kein Kreuz, kein Ausgrauen.
+        dictation.onMicrophoneFallback = { [weak self] missingName in
+            self?.microphoneFallbackName = missingName
         }
         dictation.onNeedsSetup = { [weak self] in
             guard let self = self, !self.launchOptions.isTestRun else { return }
@@ -368,7 +407,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, Settin
         }
         // Rechtsklick (oder ⌃-Klick) auf die sichtbare Figur: ruhiges Kontextmenü mit den letzten Diktaten.
         overlay?.contextMenuProvider = { [weak self] in self?.figureContextMenu() }
-        hotkey.onPress = { [weak self] in self?.dictation.hotkeyPressed() }
+        // Einzelne Modifikatortaste: aus dem Druck kann noch ein Tastenkürzel (⌘C) werden. Blockiert das Mikrofon den Start,
+        // wartet die Warnung deshalb auf Kürzel (entfällt), Loslassen oder längeres Halten (kommt).
+        hotkey.onPress = { [weak self] in
+            guard let self = self else { return }
+            self.dictation.hotkeyPressed(modifierOnly: self.hotkey.isModifierOnly)
+        }
         hotkey.onRelease = { [weak self] held, chord in self?.dictation.hotkeyReleased(heldSeconds: held, chord: chord) }
         hotkey.onChord = { [weak self] in self?.dictation.hotkeyChord() }
         hotkey.onEscape = { [weak self] action in
@@ -390,7 +434,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, Settin
         overlay?.onOptionDrag = { [weak self] in
             guard let self = self else { return }
             self.hotkey.noteOptionUsedForMove()
-            if self.hotkey.custom == nil, HotkeyMonitor.doublesAsMoveModifier(self.hotkey.key), self.hotkey.isHeld { self.hotkey.absorbCurrentPress() }
+            if self.hotkey.custom == nil, HotkeyMonitor.doublesAsMoveModifier(self.hotkey.key), self.hotkey.isHeld,
+               self.hotkey.absorbCurrentPress() {
+                self.dictation.hotkeyPressAbsorbed()
+            }
         }
 
         // Menü „Bildschirm“ aktuell halten (Bildschirm angeschlossen/abgesteckt, MacBook auf-/zugeklappt).
@@ -1027,7 +1074,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, Settin
         if let e = dictation.lastError { st.notices.append("⚠️ " + L10n.display(e)) }
         if let i = dictation.lastInfo { st.notices.append("ℹ️ " + L10n.display(i)) }
         st.hasLastDictation = dictation.lastDictation != nil
-        if let notice = dictation.audio.fallbackNotice { st.notices.append(notice) }
+        if let notice = microphoneNotice { st.notices.append(notice) }
         st.hotkeyLine = hotkeyMenuLine
         st.needsSetup = needsSetup
         st.setupStepsOpen = onboardingStepsOpen
@@ -1683,7 +1730,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, Settin
             "updateNetworkOperations": updates.networkOperations
         ]
         if let pid = whisper.processID { d["whisperOwnPID"] = Int(pid) }
-        if let notice = dictation.audio.fallbackNotice { d["microphoneFallback"] = notice }
+        if let notice = microphoneNotice { d["microphoneFallback"] = notice }
         if let ms = dictation.lastStartLatencyMs { d["lastMicrophoneStartLatencyMs"] = ms }
         if let o = overlay { d["overlay"] = o.diagnostics } else { d["rendererError"] = rendererError ?? "unbekannt" }
         if let e = dictation.lastError { d["lastError"] = e }

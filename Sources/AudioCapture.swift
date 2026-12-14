@@ -3,6 +3,67 @@ import AVFoundation
 import Accelerate
 import CoreAudio
 import AudioToolbox
+import IOKit
+
+/// Lesend abgefragte Eigenschaften eines Eingabegeräts. Grundlage der Prüfung vor dem Aufnahmestart (`MicrophoneDevice.preflight`).
+struct InputDeviceFacts: Equatable {
+    let id: AudioDeviceID
+    let uid: String
+    let name: String
+    /// Eingangs-Kanäle (`kAudioDevicePropertyStreamConfiguration`, Eingangs-Scope).
+    let inputChannels: Int
+    /// `kAudioDevicePropertyDeviceIsAlive`.
+    let alive: Bool
+    /// Stummschaltung des Eingangs (`kAudioDevicePropertyMute`, Eingangs-Scope); nil = das Gerät hat die Eigenschaft nicht.
+    let inputMuted: Bool?
+    /// Eingebautes Gerät (`kAudioDevicePropertyTransportType == kAudioDeviceTransportTypeBuiltIn`).
+    let builtIn: Bool
+}
+
+/// Warum gerade kein Diktat möglich ist oder eine Aufnahme beendet wurde.
+enum MicrophoneProblem: Equatable {
+    /// Kein nutzbares Eingabegerät.
+    case noDevice
+    /// MacBook zugeklappt: macOS schaltet das eingebaute Mikrofon ab, ein anderes gibt es nicht.
+    case lidClosed
+    /// Das Zielgerät (Name) ist stumm geschaltet.
+    case muted(String)
+    /// Das Mikrofon liefert nur digitale Stille.
+    case noSignal
+    /// Das Mikrofon ist mitten in der Aufnahme weggefallen.
+    case lost
+
+    /// Kurzer Einzeiler für das Label neben der Bubble.
+    var shortLabel: String {
+        switch self {
+        case .noDevice: return L10n.t("Kein Mikrofon angeschlossen")
+        case .lidClosed: return L10n.t("Kein Mikrofon · MacBook zugeklappt")
+        case .muted: return L10n.t("Mikrofon stumm")
+        case .noSignal: return L10n.t("Kein Signal vom Mikrofon")
+        case .lost: return L10n.t("Mikrofon getrennt")
+        }
+    }
+
+    /// Ausführlicher Text für Menü und Status. `savedSpeech`: bereits Gesprochenes wird noch transkribiert und eingefügt.
+    func menuMessage(savedSpeech: Bool = false) -> String {
+        switch self {
+        case .noDevice: return L10n.t("Kein Mikrofon gefunden. Bitte ein Mikrofon anschließen.")
+        case .lidClosed:
+            return L10n.t("Das MacBook ist zugeklappt, das eingebaute Mikrofon ist aus. Bitte ein externes Mikrofon anschließen oder das MacBook aufklappen.")
+        case .muted(let name): return L10n.f("„%@“ ist stumm geschaltet.", name)
+        case .noSignal: return L10n.t("Das Mikrofon liefert kein Signal. Bitte das Mikrofon prüfen oder in den Einstellungen ein anderes wählen.")
+        case .lost:
+            return savedSpeech ? L10n.t("Mikrofon getrennt. Bereits Gesprochenes wird eingefügt.") : L10n.t("Mikrofon getrennt. Die Aufnahme wurde beendet.")
+        }
+    }
+}
+
+/// Ergebnis der Prüfung vor dem Aufnahmestart. `ok(fallbackFrom:)`: es kann aufgenommen werden; ist `fallbackFrom` gesetzt,
+/// nimmt der Systemstandard statt des gewählten Mikrofons (dieser Name) auf.
+enum MicrophonePreflight: Equatable {
+    case ok(fallbackFrom: String?)
+    case blocked(MicrophoneProblem)
+}
 
 struct MicrophoneDevice: Equatable {
     let id: AudioDeviceID
@@ -10,6 +71,11 @@ struct MicrophoneDevice: Equatable {
     let name: String
 
     static func inputs() -> [Self] {
+        inputEntries().map { Self(id: $0.id, uid: $0.uid, name: $0.name) }
+    }
+
+    /// Alle Geräte mit Eingangs-Streams (ID, UID, Name), nach Namen sortiert. Fragt nur Eigenschaften ab, öffnet kein Gerät.
+    private static func inputEntries() -> [(id: AudioDeviceID, uid: String, name: String)] {
         var devices = AudioObjectPropertyAddress(mSelector: kAudioHardwarePropertyDevices, mScope: kAudioObjectPropertyScopeGlobal, mElement: kAudioObjectPropertyElementMain)
         let system = AudioObjectID(kAudioObjectSystemObject)
         var bytes: UInt32 = 0
@@ -23,19 +89,117 @@ struct MicrophoneDevice: Equatable {
             guard AudioObjectGetPropertyData(id, &address, 0, nil, &size, &value) == noErr else { return nil }
             return value?.takeRetainedValue() as String?
         }
-        return ids.compactMap { id in
+        return ids.compactMap { id -> (id: AudioDeviceID, uid: String, name: String)? in
             var streams = AudioObjectPropertyAddress(mSelector: kAudioDevicePropertyStreams, mScope: kAudioDevicePropertyScopeInput, mElement: kAudioObjectPropertyElementMain)
             var size: UInt32 = 0
             guard AudioObjectGetPropertyDataSize(id, &streams, 0, nil, &size) == noErr, size > 0,
                   let uid = string(id, kAudioDevicePropertyDeviceUID), let name = string(id, kAudioObjectPropertyName) else { return nil }
-            return Self(id: id, uid: uid, name: name)
+            return (id, uid, name)
         }.sorted { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
+    }
+
+    // MARK: Prüfung vor dem Aufnahmestart
+
+    /// Dieselben Geräte wie `inputs()`, dazu Kanalzahl, Lebenszeichen, Stummschaltung und Bauart. Rein lesend.
+    static func probeInputs() -> [InputDeviceFacts] {
+        func uint32(_ id: AudioDeviceID, _ selector: AudioObjectPropertySelector, _ scope: AudioObjectPropertyScope) -> UInt32? {
+            var address = AudioObjectPropertyAddress(mSelector: selector, mScope: scope, mElement: kAudioObjectPropertyElementMain)
+            guard AudioObjectHasProperty(id, &address) else { return nil }
+            var value: UInt32 = 0
+            var size = UInt32(MemoryLayout<UInt32>.size)
+            guard AudioObjectGetPropertyData(id, &address, 0, nil, &size, &value) == noErr else { return nil }
+            return value
+        }
+        func inputChannels(_ id: AudioDeviceID) -> Int {
+            var address = AudioObjectPropertyAddress(mSelector: kAudioDevicePropertyStreamConfiguration, mScope: kAudioDevicePropertyScopeInput, mElement: kAudioObjectPropertyElementMain)
+            var size: UInt32 = 0
+            guard AudioObjectGetPropertyDataSize(id, &address, 0, nil, &size) == noErr, size >= UInt32(MemoryLayout<UInt32>.size) else { return 0 }
+            let raw = UnsafeMutableRawPointer.allocate(byteCount: Int(size), alignment: MemoryLayout<AudioBufferList>.alignment)
+            defer { raw.deallocate() }
+            guard AudioObjectGetPropertyData(id, &address, 0, nil, &size, raw) == noErr else { return 0 }
+            let list = UnsafeMutableAudioBufferListPointer(raw.assumingMemoryBound(to: AudioBufferList.self))
+            return list.reduce(0) { $0 + Int($1.mNumberChannels) }
+        }
+        return inputEntries().map { entry in
+            InputDeviceFacts(id: entry.id, uid: entry.uid, name: entry.name, inputChannels: inputChannels(entry.id),
+                             // Fehlt das Lebenszeichen als Eigenschaft, gilt das Gerät als vorhanden (es steht in der Geräteliste).
+                             alive: uint32(entry.id, kAudioDevicePropertyDeviceIsAlive, kAudioObjectPropertyScopeGlobal).map { $0 != 0 } ?? true,
+                             inputMuted: uint32(entry.id, kAudioDevicePropertyMute, kAudioDevicePropertyScopeInput).map { $0 != 0 },
+                             builtIn: uint32(entry.id, kAudioDevicePropertyTransportType, kAudioObjectPropertyScopeGlobal) == kAudioDeviceTransportTypeBuiltIn)
+        }
+    }
+
+    /// Standard-Eingang des Systems; nil, wenn es keinen gibt.
+    static func defaultInputDeviceID() -> AudioDeviceID? {
+        var address = AudioObjectPropertyAddress(mSelector: kAudioHardwarePropertyDefaultInputDevice, mScope: kAudioObjectPropertyScopeGlobal, mElement: kAudioObjectPropertyElementMain)
+        var id = AudioDeviceID(kAudioObjectUnknown)
+        var size = UInt32(MemoryLayout<AudioDeviceID>.size)
+        guard AudioObjectGetPropertyData(AudioObjectID(kAudioObjectSystemObject), &address, 0, nil, &size, &id) == noErr,
+              id != kAudioObjectUnknown else { return nil }
+        return id
+    }
+
+    /// Deckel-Zustand des MacBooks (`IOPMrootDomain` -> `AppleClamshellState`); nil auf Macs ohne Deckel. Rein lesend.
+    static func isClamshellClosed() -> Bool? {
+        let root = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("IOPMrootDomain"))
+        guard root != 0 else { return nil }
+        defer { IOObjectRelease(root) }
+        guard let value = IORegistryEntryCreateCFProperty(root, "AppleClamshellState" as CFString, kCFAllocatorDefault, 0)?.takeRetainedValue() else { return nil }
+        return value as? Bool
+    }
+
+    /// Prüfung vor dem Aufnahmestart am echten System: Geräteliste, Standard-Eingang und Deckel. Öffnet kein Gerät.
+    /// `selectedName`: gemerkter Name des gewählten Mikrofons für den Ersatz-Hinweis, falls es gerade nicht angeschlossen ist.
+    static func livePreflight(selectedUID: String, selectedName: String = "") -> MicrophonePreflight {
+        preflight(selectedUID: selectedUID, devices: probeInputs(), defaultInputID: defaultInputDeviceID(), lidClosed: isClamshellClosed(),
+                  selectedName: selectedName)
+    }
+
+    /// Bezeichnung im Ersatz-Hinweis, wenn weder die Geräteliste noch ein gemerkter Name das gewählte Mikrofon benennt
+    /// (wie in den Einstellungen: „Mikrofon (nicht angeschlossen · Systemstandard)“).
+    static var unknownSelectionName: String { L10n.t("Mikrofon") }
+
+    /// Entscheidet ohne Gerätezugriff, ob eine Aufnahme sinnvoll starten kann.
+    /// 1. Nutzbar ist ein Gerät mit Eingangs-Kanälen, das lebt.
+    /// 2. Ziel ist das gewählte Gerät, falls nutzbar, sonst der nutzbare Standard-Eingang (dann `fallbackFrom`).
+    /// 3. Ohne Ziel: `lidClosed` bei geschlossenem Deckel, sonst `noDevice`.
+    /// 4. Eingebautes Ziel bei geschlossenem Deckel: `lidClosed`. Ausnahme: das eingebaute Mikrofon war fest gewählt und
+    ///    der Standard-Eingang ist ein anderes nutzbares Gerät, dann nimmt dieses auf (`fallbackFrom`).
+    /// 5. Stumm geschaltetes Ziel: `muted`.
+    /// 6. Sonst `ok`.
+    /// `fallbackFrom` nennt das gewählte Mikrofon: Name aus der Geräteliste, sonst `selectedName`, sonst `unknownSelectionName`.
+    static func preflight(selectedUID: String, devices: [InputDeviceFacts], defaultInputID: AudioDeviceID?, lidClosed: Bool?,
+                          selectedName: String = "") -> MicrophonePreflight {
+        func usable(_ device: InputDeviceFacts) -> Bool { device.inputChannels > 0 && device.alive }
+        let closed = lidClosed == true
+        let selected = selectedUID.isEmpty ? nil : devices.first { $0.uid == selectedUID }
+        let standard = defaultInputID.flatMap { id in devices.first { $0.id == id && usable($0) } }
+        var target: InputDeviceFacts
+        var fallbackFrom: String?
+        if let selected, usable(selected) {
+            target = selected
+        } else if let standard {
+            target = standard
+            if !selectedUID.isEmpty { fallbackFrom = selected?.name ?? (selectedName.isEmpty ? unknownSelectionName : selectedName) }
+        } else {
+            return .blocked(closed ? .lidClosed : .noDevice)
+        }
+        if target.builtIn && closed {
+            guard let selected, selected.id == target.id, let standard, standard.id != target.id, !standard.builtIn else { return .blocked(.lidClosed) }
+            fallbackFrom = selected.name
+            target = standard
+        }
+        if target.inputMuted == true { return .blocked(.muted(target.name)) }
+        return .ok(fallbackFrom: fallbackFrom)
     }
 
     enum Route { case system, selected, missing, bindingFailed }
 
-    static func route(uid: String, devices: () -> [Self], bind: (Self) -> Bool) -> Route {
+    /// `preferSystemDefault`: die Prüfung vor dem Start hat entschieden, dass der Systemstandard statt des gewählten Geräts
+    /// aufnimmt (gewähltes Gerät vorhanden, aber nicht nutzbar). Dann wird nichts aufgelistet und nichts gebunden.
+    static func route(uid: String, preferSystemDefault: Bool = false, devices: () -> [Self], bind: (Self) -> Bool) -> Route {
         guard !uid.isEmpty else { return .system }
+        guard !preferSystemDefault else { return .missing }
         guard let device = devices().first(where: { $0.uid == uid }) else { return .missing }
         return bind(device) ? .selected : .bindingFailed
     }
@@ -114,6 +278,13 @@ final class AudioCapture {
     }
 
     static let maxRestarts = 3
+    /// Totes Signal: ein Puffer mit RMS bis zu diesem Wert (−120 dBFS) gilt als digitale Stille. Ein echtes Mikrofon rauscht
+    /// auch im stillen Raum um Größenordnungen darüber (Grundrauschen ab etwa 1e-4).
+    static let deadSignalRMSThreshold: Float = 1e-6
+    /// So lange muss die digitale Stille am Stück anhalten (Sekunden Audio), bevor `onSilentInput` meldet.
+    static let deadSignalHoldSeconds: Double = 1.5
+    /// Nur für Prüfwerkzeuge: Zahl der Stillemeldungen, die verworfen wurden, weil vor der Zustellung wieder Signal kam.
+    private(set) var staleSilentReports = 0
 
     private var engine: AVAudioEngine?
     private var configObserver: NSObjectProtocol?
@@ -133,6 +304,16 @@ final class AudioCapture {
     private var resampler: Resampler?
     private var lastBufferTime: CFTimeInterval = 0
     private var firstBufferLatencyMs: Double?
+    // Totes Signal (unter `lock`): digitale Stille am Stück in Sekunden Audio und die Nummer der Aufnahme (start()/stop()
+    // zählen weiter, damit eine verspätete Meldung nie die nächste Aufnahme trifft). Jede Stillephase wird höchstens
+    // einmal gemeldet: `deadSignalReported` gilt für die laufende Phase, `silentEpisode` zählt mit jedem Signal weiter, das
+    // eine gemeldete Phase beendet (eine Meldung, die noch auf den Main-Thread wartet, ist damit veraltet), und
+    // `silentReportDelivered` sagt, ob die Meldung der laufenden Phase zugestellt wurde (nur dann folgt die Entwarnung).
+    private var deadSignalSeconds = 0.0
+    private var deadSignalReported = false
+    private var silentEpisode = 0
+    private var silentReportDelivered = false
+    private var captureSession = 0
     // Schrei-Zeitachse (unter `lock`, Sekunden auf der 16-kHz-Achse).
     private var shoutTracker = ShoutTracker()
     // Freie 3D-Stile: eigener, additiver Stimm-Kanal (unter `lock`, siehe `FreeVoiceChannel`). Berührt keine bestehende Kennlinie.
@@ -148,6 +329,18 @@ final class AudioCapture {
     /// Wird einmal pro Aufnahme auf dem Main-Thread aufgerufen, sobald das Mikrofon wirklich Daten liefert.
     /// Erst dann signalisiert die App "bereit" – alles ab diesem Moment ist aufgenommen.
     var onFirstBuffer: (() -> Void)?
+    /// Wird je Stillephase höchstens einmal auf dem Main-Thread aufgerufen, sobald das Mikrofon `deadSignalHoldSeconds` am
+    /// Stück nur digitale Stille geliefert hat. Der Wert sagt, ob es davor in dieser Aufnahme schon ein Signal gab. Kam vor
+    /// der Zustellung wieder ein Signal, entfällt der Aufruf. Die Aufnahme läuft dabei unverändert weiter.
+    var onSilentInput: ((Bool) -> Void)?
+    /// Wird einmal auf dem Main-Thread aufgerufen, sobald nach einer zugestellten Stillemeldung wieder ein Signal kommt.
+    /// Danach kann eine neue Stillephase erneut gemeldet werden.
+    var onSignalRecovered: (() -> Void)?
+    /// Nur für Prüfwerkzeuge: ersetzt in `start()` das Öffnen der Audio-Engine (kein Gerät, kein Wächter). Im Betrieb nil.
+    var startOverrideForTest: (() throws -> Void)?
+    /// Für die nächste Aufnahme den Systemstandard statt des gewählten Mikrofons nehmen. Setzt der Diktier-Ablauf vor
+    /// jedem `start()` aus dem Ergebnis der Prüfung (`MicrophonePreflight.ok(fallbackFrom:)`).
+    var preferSystemDefault = false
 
     var isRunning: Bool { engine != nil }
     var watchdogActive: Bool { watchdog != nil }
@@ -231,9 +424,14 @@ final class AudioCapture {
         resampleAccum = 0
         lastBufferTime = 0
         firstBufferLatencyMs = nil
+        resetDeadSignal()
         lock.unlock()
         restarts = 0
         startRequested = CACurrentMediaTime()
+        if let startOverride = startOverrideForTest {
+            try startOverride()
+            return
+        }
         try startEngine()
 
         let timer = DispatchSource.makeTimerSource(queue: .main)
@@ -257,11 +455,20 @@ final class AudioCapture {
         fastEnv = 0; slowEnv = 0; pitchTilt = 0
         loudEnv = 0; loudHold = 0; angerEnv = 0; softHold = 0; whisperEnv = 0
         freeVoice.reset()
+        resetDeadSignal()
         lock.unlock()
         return result
     }
 
+    /// Stille-Überwachung für eine neue bzw. beendete Aufnahme zurücksetzen. Nur unter `lock` aufrufen.
+    private func resetDeadSignal() {
+        deadSignalSeconds = 0; deadSignalReported = false; silentReportDelivered = false
+        silentEpisode += 1; captureSession += 1
+    }
+
     var microphoneUID: () -> String = { "" }
+    /// Gemerkter Name des gewählten Mikrofons (leer = unbekannt). Nur für den Ersatz-Hinweis, wenn das Gerät fehlt.
+    var microphoneName: () -> String = { "" }
     private(set) var microphoneRoute = MicrophoneDevice.Route.system
 
     var fallbackNotice: String? {
@@ -274,7 +481,7 @@ final class AudioCapture {
 
     private func startEngine() throws {
         var engine = AVAudioEngine()
-        microphoneRoute = MicrophoneDevice.route(uid: microphoneUID(), devices: MicrophoneDevice.inputs) { device in
+        microphoneRoute = MicrophoneDevice.route(uid: microphoneUID(), preferSystemDefault: preferSystemDefault, devices: MicrophoneDevice.inputs) { device in
             guard let unit = engine.inputNode.audioUnit else { return false }
             var id = device.id
             return AudioUnitSetProperty(unit, kAudioOutputUnitProperty_CurrentDevice, kAudioUnitScope_Global, 0,
@@ -406,6 +613,26 @@ final class AudioCapture {
         updateExpression(rms: rms, hfRatio: hfRatio, dt: Float(Double(frameLength) / inSampleRate))
         // Letzte Sicherung: ein nicht endlicher Zustand darf nie stehen bleiben.
         if !(fastEnv.isFinite && slowEnv.isFinite && pitchTilt.isFinite) { fastEnv = 0; slowEnv = 0; pitchTilt = 0 }
+        // Totes Signal: digitale Stille am Stück über die Audio-Dauer zählen, jedes echte Signal setzt zurück und beendet
+        // die Stillephase (eine noch nicht zugestellte Meldung wird damit ungültig, eine zugestellte bekommt die Entwarnung).
+        var silentReport: Bool?
+        var signalRecovered = false
+        if rms <= AudioCapture.deadSignalRMSThreshold {
+            deadSignalSeconds += Double(frameLength) / inSampleRate
+            if !deadSignalReported, deadSignalSeconds >= AudioCapture.deadSignalHoldSeconds - 1e-9 {
+                deadSignalReported = true
+                silentReport = maxRMS > AudioCapture.deadSignalRMSThreshold
+            }
+        } else {
+            deadSignalSeconds = 0
+            if deadSignalReported {
+                deadSignalReported = false
+                silentEpisode += 1
+                signalRecovered = silentReportDelivered
+                silentReportDelivered = false
+            }
+        }
+        let session = captureSession, episode = silentEpisode
         if rms > maxRMS { maxRMS = rms }
         if let converted = resampler?.process(samples: channelData, frameCount: frameLength) {
             outChunk = converted
@@ -429,6 +656,28 @@ final class AudioCapture {
             DispatchQueue.main.async { [weak self] in
                 guard let self = self, self.engine != nil else { return }
                 self.onFirstBuffer?()
+            }
+        }
+        if let hadSignalBefore = silentReport {
+            DispatchQueue.main.async { [weak self] in
+                guard let self = self else { return }
+                self.lock.lock()
+                let current = self.captureSession == session   // sonst: Aufnahme inzwischen beendet oder neu gestartet
+                let stillSilent = current && self.silentEpisode == episode && self.deadSignalReported
+                if stillSilent { self.silentReportDelivered = true } else if current { self.staleSilentReports += 1 }
+                self.lock.unlock()
+                guard stillSilent else { return }   // veraltet: vor der Zustellung kam wieder ein Signal
+                self.onSilentInput?(hadSignalBefore)
+            }
+        }
+        if signalRecovered {
+            DispatchQueue.main.async { [weak self] in
+                guard let self = self else { return }
+                self.lock.lock()
+                let current = self.captureSession == session
+                self.lock.unlock()
+                guard current else { return }
+                self.onSignalRecovered?()
             }
         }
     }

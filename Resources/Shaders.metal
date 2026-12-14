@@ -2242,3 +2242,80 @@ fragment float4 free_final_fs(FreeQuadOut in [[stage_in]],
     return float4(col * a, a);
 }
 #endif
+
+// ---------------------------------------------------------------------------------------------
+// Mikrofon-Warnung: Figur ausgrauen und großes rotes Kreuz auf dem Gesicht (Klassisch, Samt-Blume) bzw. mittig auf der Figur
+// (übrige freie Stile).
+// Eigene, winzige Kompilationseinheit: der Renderer übersetzt NUR den Text zwischen den beiden Markierungszeilen unten
+// (Anfang/Ende, mit SUPERBUBBLE_WARN_PASS), erst bei der ersten Warnung. Kein anderer Pass und keine andere
+// Bibliothek sieht diese Einstiege; ohne Warnung wird nichts davon übersetzt oder gezeichnet (bitgleiche Bilder).
+// Zeichnet als zwei zusätzliche Draws im Abschluss-Encoder in Anzeigewerten: Ausgrauen (ersetzt das Zielpixel), dann Kreuz
+// (vormultipliziert, Quelle über Ziel).
+// ---------------------------------------------------------------------------------------------
+// SUPERBUBBLE_WARN_BEGIN
+#ifdef SUPERBUBBLE_WARN_PASS
+struct WarnCrossUniforms {
+    float4 geo;     // xy Kreuzmitte (Zielpixel, Ursprung oben links), z halbe Kreuzbreite (Pixel), w Drehung (rad)
+    float4 look;    // x Deckkraft 0..1, y halbe Strichstärke (Anteil von geo.z), z Pixel je Punkt, w frei
+};
+
+struct WarnQuadOut {
+    float4 position [[position]];
+};
+
+vertex WarnQuadOut warn_quad_vs(uint vid [[vertex_id]]) {
+    WarnQuadOut o;
+    float2 p = float2(float((vid << 1) & 2), float(vid & 2));
+    o.position = float4(p * 2. - 1., 0., 1.);
+    return o;
+}
+
+static float warnSegment(float2 p, float2 a, float2 b) {
+    float2 pa = p - a, ba = b - a;
+    float h = clamp(dot(pa, ba) / dot(ba, ba), 0., 1.);
+    return length(pa - ba * h);
+}
+
+/// Abstand (Pixel) zur Mittellinie des X (zwei Diagonalen mit runden Enden).
+static float warnCrossLine(float2 p, float h) {
+    return min(warnSegment(p, float2(-h, -h), float2(h, h)), warnSegment(p, float2(-h, h), float2(h, -h)));
+}
+
+fragment float4 warn_cross_fs(WarnQuadOut in [[stage_in]], constant WarnCrossUniforms &W [[buffer(0)]]) {
+    float alpha = clamp(W.look.x, 0., 1.);
+    float h = max(W.geo.z, 1.);
+    float px = max(W.look.z, 1.);
+    float th = h * clamp(W.look.y, 0.05, 0.6);
+    float2 d0 = in.position.xy - W.geo.xy;
+    float c = cos(W.geo.w), s = sin(W.geo.w);
+    float2 p = float2(d0.x * c + d0.y * s, -d0.x * s + d0.y * c);
+    if (alpha <= 0.001 || any(abs(p) > float2(h + th + 2. * px))) return float4(0.);
+    // komplett flaches X: eine einzige plane Signalrot-Fläche, runde Enden, 1-px-Antialiasing, sonst nichts
+    float a = clamp(0.5 - (warnCrossLine(p, h) - th), 0., 1.) * alpha;   // Abstand in Gerätepixeln: exakt 1 px Kante
+    return float4(float3(0.96, 0.14, 0.14) * a, a);
+}
+
+// Ausgrauen der Figur während der Warnung („stumm / aus“): liest das fertige Abschluss-Pixel direkt aus dem Ziel
+// (Framebuffer-Fetch, Apple-GPU) und ersetzt es, ohne Mischen. Läuft im Abschluss-Encoder VOR dem Kreuz, nur bei Warnung;
+// die Pipelines von Klassisch und freien Stilen bleiben unangetastet. Rechnet in Anzeigewerten, streng vormultipliziert:
+// Deckung (Alpha) und damit Silhouette, Glas-Transparenz und Kantenglättung bleiben exakt erhalten.
+struct WarnGrayUniforms {
+    float4 look;    // x Anteil 0..1 (an die Warn-Deckkraft gekoppelt), yzw frei
+};
+
+fragment float4 warn_gray_fs(WarnQuadOut in [[stage_in]], float4 dst [[color(0)]], constant WarnGrayUniforms &G [[buffer(0)]]) {
+    float a = dst.a;
+    float k = clamp(G.look.x, 0., 1.);
+    if (!(a > 0.002) || k <= 0.) return dst;                // außerhalb der Silhouette unverändert (0)
+    float3 c = clamp(dst.rgb / a, 0., 1.);
+    // Perzeptive Luminanz trägt die volle Schattierung (Form, Glanz, Lichtbrechung). Die flache Potenzkurve hebt dunkle
+    // Töne (Kobalt, Himbeere, Signalrot) stärker an als helle (Sonnengelb) und behält dabei gut die Hälfte des Kontrasts:
+    // tiefe Schatten ≈ 0,35, Körper ≈ 0,55 bis 0,8, Glanzlicht höchstens 0,9: nie schwarz, nie kreideweiß.
+    float L = dot(c, float3(0.2126, 0.7152, 0.0722));
+    float g = 0.28 + 0.62 * pow(L, 0.75);
+    // kühles Silber: winziger Blauhauch, kein Rest der Bubble-Farbe (das Rot des Kreuzes bleibt die einzige Farbe)
+    float3 gray = clamp(g * float3(0.975, 0.99, 1.02), 0., 1.);
+    return float4(mix(c, gray, k) * a, a);
+}
+#endif
+// SUPERBUBBLE_WARN_END

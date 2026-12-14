@@ -568,3 +568,17 @@
 "Live-Lichtbrechung braucht Apple Silicon mit 16 GB Arbeitsspeicher. Die Bubble zeigt hier den deckenden Kristall-Look." = "Live refraction needs Apple Silicon with 16 GB of memory. Here the bubble shows the opaque crystal look.";
 "Nicht genutzt · Dieser Mac zeigt den deckenden Kristall-Look" = "Not used · This Mac shows the opaque crystal look";
 "Erforderlich · Ohne Freigabe zeigt die Bubble den deckenden Kristall-Look" = "Required · Without permission the bubble shows the opaque crystal look";
+
+/* Mikrofon-Warnung: Label an der Bubble (kurz) und Menü-/Statusmeldungen (ausführlich) */
+"Kein Mikrofon angeschlossen" = "No microphone connected";
+"Kein Mikrofon · MacBook zugeklappt" = "No microphone · MacBook lid closed";
+"Mikrofon stumm" = "Microphone muted";
+"Kein Signal vom Mikrofon" = "No signal from microphone";
+"Mikrofon getrennt" = "Microphone disconnected";
+"Kein Mikrofon gefunden. Bitte ein Mikrofon anschließen." = "No microphone found. Please connect a microphone.";
+"Das MacBook ist zugeklappt, das eingebaute Mikrofon ist aus. Bitte ein externes Mikrofon anschließen oder das MacBook aufklappen." = "The MacBook lid is closed, so the built-in microphone is off. Connect an external microphone or open the lid.";
+"„%@“ ist stumm geschaltet." = "“%@” is muted.";
+"Das Mikrofon liefert kein Signal. Bitte das Mikrofon prüfen oder in den Einstellungen ein anderes wählen." = "The microphone is not delivering a signal. Check the microphone or choose another one in Settings.";
+"Mikrofon getrennt. Die Aufnahme wurde beendet." = "Microphone disconnected. Recording stopped.";
+"Mikrofon getrennt. Bereits Gesprochenes wird eingefügt." = "Microphone disconnected. What you already said is being inserted.";
+"Anderes Mikrofon aktiv: „%@“ ist nicht verfügbar." = "Using another microphone: “%@” is not available.";

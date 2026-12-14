@@ -568,3 +568,17 @@
 "Live-Lichtbrechung braucht Apple Silicon mit 16 GB Arbeitsspeicher. Die Bubble zeigt hier den deckenden Kristall-Look." = "Live-Lichtbrechung braucht Apple Silicon mit 16 GB Arbeitsspeicher. Die Bubble zeigt hier den deckenden Kristall-Look.";
 "Nicht genutzt · Dieser Mac zeigt den deckenden Kristall-Look" = "Nicht genutzt · Dieser Mac zeigt den deckenden Kristall-Look";
 "Erforderlich · Ohne Freigabe zeigt die Bubble den deckenden Kristall-Look" = "Erforderlich · Ohne Freigabe zeigt die Bubble den deckenden Kristall-Look";
+
+/* Mikrofon-Warnung: Label an der Bubble (kurz) und Menü-/Statusmeldungen (ausführlich) */
+"Kein Mikrofon angeschlossen" = "Kein Mikrofon angeschlossen";
+"Kein Mikrofon · MacBook zugeklappt" = "Kein Mikrofon · MacBook zugeklappt";
+"Mikrofon stumm" = "Mikrofon stumm";
+"Kein Signal vom Mikrofon" = "Kein Signal vom Mikrofon";
+"Mikrofon getrennt" = "Mikrofon getrennt";
+"Kein Mikrofon gefunden. Bitte ein Mikrofon anschließen." = "Kein Mikrofon gefunden. Bitte ein Mikrofon anschließen.";
+"Das MacBook ist zugeklappt, das eingebaute Mikrofon ist aus. Bitte ein externes Mikrofon anschließen oder das MacBook aufklappen." = "Das MacBook ist zugeklappt, das eingebaute Mikrofon ist aus. Bitte ein externes Mikrofon anschließen oder das MacBook aufklappen.";
+"„%@“ ist stumm geschaltet." = "„%@“ ist stumm geschaltet.";
+"Das Mikrofon liefert kein Signal. Bitte das Mikrofon prüfen oder in den Einstellungen ein anderes wählen." = "Das Mikrofon liefert kein Signal. Bitte das Mikrofon prüfen oder in den Einstellungen ein anderes wählen.";
+"Mikrofon getrennt. Die Aufnahme wurde beendet." = "Mikrofon getrennt. Die Aufnahme wurde beendet.";
+"Mikrofon getrennt. Bereits Gesprochenes wird eingefügt." = "Mikrofon getrennt. Bereits Gesprochenes wird eingefügt.";
+"Anderes Mikrofon aktiv: „%@“ ist nicht verfügbar." = "Anderes Mikrofon aktiv: „%@“ ist nicht verfügbar.";

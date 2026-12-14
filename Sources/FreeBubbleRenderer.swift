@@ -389,6 +389,14 @@ extension BubbleRenderer {
         enc.setFragmentTexture(tg.scene, index: 0)
         enc.setFragmentTexture(bloom ? tg.up[0] : tg.scene, index: 1)
         enc.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 3)
+        // Mikrofon-Warnung: Figur ausgrauen + rotes Kreuz im selben Encoder (ohne Warnung nichts davon, der Abschluss bleibt wie bisher)
+        let warnAlpha = sim.micWarningCrossAlpha
+        if warnAlpha > 0.001 {
+            let g = sim.warnCrossGeometry(center: (Double(w) / 2, Double(h) / 2), pixelScale: pixelScale)
+            encodeMicWarning(enc, WarnCross(center: SIMD2(Float(g.x), Float(g.y)), half: Float(g.half), angle: 0, alpha: Float(warnAlpha),
+                                            stroke: Float(FreeBubbleSim.warnCrossStroke), pixelScale: Float(pixelScale),
+                                            gray: Float(warnAlpha)))
+        }
         enc.endEncoding()
     }
 }

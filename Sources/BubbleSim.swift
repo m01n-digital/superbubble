@@ -509,7 +509,49 @@ final class BubbleSim {
     var pointerOverBody: Bool { ptr.overBody }
     /// Entspricht `shouldPopUp` im Original, erweitert um den Nachdenk-Zustand und die kurze Abschluss-Reaktion.
     /// LAB: während des Umziehens taucht die Figur ab (hat sich gelöst); nach dem Einrasten bleibt sie kurz oben (Ankunft).
-    var shouldPopUp: Bool { !moving && (drive != .none || ptr.down || reaction != nil || clockTime < arrivalUntil) }
+    var shouldPopUp: Bool { !moving && (drive != .none || ptr.down || reaction != nil || clockTime < arrivalUntil || clockTime < warnUntil) }
+
+    // MARK: Mikrofon-Warnung (großes rotes Kreuz auf dem Gesicht)
+
+    /// Standarddauer der Warnung (Kreuz sichtbar inkl. Ein-/Ausblenden), danach normales Abtauchen in den Ruhezustand.
+    static let micWarningDuration = 3.1
+    /// Halbe Breite des X in sichtbaren Kopfradien (Gesicht samt Augen und Mund deutlich durchgestrichen).
+    static let warnCrossHalf = 0.32
+    /// Halbe Strichstärke als Anteil der halben Kreuzbreite.
+    static let warnCrossStroke = 0.195
+    private var warnT0 = -99.0, warnUntil = -99.0
+    /// Läuft gerade eine Mikrofon-Warnung (hält die Figur oben, auch ohne Antrieb)?
+    var micWarningActive: Bool { clockTime < warnUntil }
+    /// Gesichtsmitte (Welt), sichtbarer Kopfradius und Kopfneigung für das Kreuz (in physics() nachgeführt).
+    private(set) var warnFace = (x: 0.0, y: 0.0, radius: BubbleSim.baseRadius, tilt: 0.0)
+    /// Deckkraft des Kreuzes 0..1: weich ein (0,22 s) und aus (0,4 s vor Ende), nur bei aufgetauchter Figur.
+    var micWarningCrossAlpha: Double {
+        guard warnUntil > warnT0, clockTime < warnUntil else { return 0 }
+        let fadeIn = smoothD(warnT0, warnT0 + 0.22, clockTime), fadeOut = 1 - smoothD(warnUntil - 0.4, warnUntil, clockTime)
+        return fadeIn * fadeOut * smoothD(0.30, 0.75, showAmount)
+    }
+    /// Ansicht in Punkten (für Pixel je Punkt beim Kreuz).
+    var viewPoints: (width: Double, height: Double) { (W, H) }
+
+    /// Startet die Warnung: ruhige Warn-Präsenz (erschrecktes Gesicht, kein Sprech-Wackeln, keine Reaktion), sichtbar ein leichtes
+    /// Zurückzucken. Verborgen taucht die Figur auf (`shouldPopUp`), nach `duration` taucht sie wie gewohnt ab.
+    func startMicWarning(duration: Double = BubbleSim.micWarningDuration) {
+        cancelReaction()
+        let d = duration.isFinite ? min(10, max(1.0, duration)) : BubbleSim.micWarningDuration
+        voice.level = 0; voice.syllable = 0; voice.speaking = false
+        if showAmount > 0.05 {
+            kick(0, 0.26, -0.55)
+            kick(1, 0.12, -0.28)
+        }
+        warnT0 = clockTime
+        warnUntil = clockTime + d
+    }
+
+    /// Warnung sofort beenden (neues Diktat, sofortiges Verbergen): das nächste Frame zeigt kein Kreuz mehr.
+    func cancelMicWarning() {
+        warnT0 = -99
+        warnUntil = -99
+    }
 
     // MARK: LAB: Space-Duck-and-Pop (Schreibtischwechsel)
 
@@ -637,11 +679,14 @@ final class BubbleSim {
         return (head.x + dir.x * s - dir.y * bend, head.y + dir.y * s + dir.x * bend)
     }
 
-    private func radiusAt(_ u: Double) -> Double {
+    private func radiusAt(_ u: Double) -> Double { radiusAt(u, radius: r) }
+
+    /// Körperradius bei `u` für einen Kopfradius `radius` (der laufende Wert `r` wächst mit der Wut).
+    private func radiusAt(_ u: Double, radius: Double) -> Double {
         let decay = 1.42 + shape[0] * 0.45
         let headSq = (2 * u + 2 * u * u + 0.482 * u * u * u) * exp(-decay * u)
         let bs = smoothD(shape[2], shape[2] + 5.2, u)
-        return r * sqrt(max(0, headSq + shape[1] * shape[1] * bs))
+        return radius * sqrt(max(0, headSq + shape[1] * shape[1] * bs))
     }
 
     private func spineAt(_ s: Double) -> (x: Double, y: Double, q: Double, z: Double) {
@@ -890,22 +935,37 @@ final class BubbleSim {
         if !force && !exprChanged && abs(s - lastRestPoseShow) < 0.0004 && !restNodes.isEmpty { return }
         lastRestPoseShow = s
         restPoseKey = key
+        head = restHead(show: s, anger: anger, whisper: whisper)
+        restNodes = (0..<BubbleSim.spineCount).map { spineRestAt(Double($0) * BubbleSim.spineStep / r) }
+    }
+
+    /// Ruhelage der Kopfmitte (Welt) für ein `showAmount` (0 = verborgen, 1 = ganz oben) samt Ausdruck.
+    private func restHead(show s: Double, anger: Double, whisper: Double) -> (x: Double, y: Double) {
         // LAB: Wut drängt die Figur aus der Ecke Richtung Bildmitte und nach oben, Flüstern beugt sie leicht vor.
         // Ohne Wut/Flüstern exakt die Original-Pose.
         if pose.identity {
             let hiddenX = halfW + 0.65, hiddenY = -4.25
             let activeX = halfW - 0.92 - 0.62 * anger - 0.22 * whisper, activeY = -1.56 + 0.30 * anger - 0.10 * whisper
-            head = (hiddenX + (activeX - hiddenX) * s, hiddenY + (activeY - hiddenY) * s)
-        } else {
-            // LAB: dieselbe Bahn relativ zum Ankerpunkt der gewählten Kante/Ecke: Basis klebt an der Kante, der Kopf wächst
-            // bzw. hängt Richtung Bildmitte heraus; Wut drängt weiter zur Bildmitte.
-            let p = pose, ax = Double(p.position.edgeX) * halfW, ay = Double(p.position.edgeY) * halfH
-            let hiddenX = ax + p.hiddenOff.x, hiddenY = ay + p.hiddenOff.y
-            let activeX = ax + p.activeOff.x + p.angerOff.x * anger + p.whisperOff.x * whisper
-            let activeY = ay + p.activeOff.y + p.angerOff.y * anger + p.whisperOff.y * whisper
-            head = (hiddenX + (activeX - hiddenX) * s, hiddenY + (activeY - hiddenY) * s)
+            return (hiddenX + (activeX - hiddenX) * s, hiddenY + (activeY - hiddenY) * s)
         }
-        restNodes = (0..<BubbleSim.spineCount).map { spineRestAt(Double($0) * BubbleSim.spineStep / r) }
+        // LAB: dieselbe Bahn relativ zum Ankerpunkt der gewählten Kante/Ecke: Basis klebt an der Kante, der Kopf wächst
+        // bzw. hängt Richtung Bildmitte heraus; Wut drängt weiter zur Bildmitte.
+        let p = pose, ax = Double(p.position.edgeX) * halfW, ay = Double(p.position.edgeY) * halfH
+        let hiddenX = ax + p.hiddenOff.x, hiddenY = ay + p.hiddenOff.y
+        let activeX = ax + p.activeOff.x + p.angerOff.x * anger + p.whisperOff.x * whisper
+        let activeY = ay + p.activeOff.y + p.angerOff.y * anger + p.whisperOff.y * whisper
+        return (hiddenX + (activeX - hiddenX) * s, hiddenY + (activeY - hiddenY) * s)
+    }
+
+    /// Kopf der voll aufgetauchten, ruhigen Figur (Zielpose: `showAmount` 1, ohne Wut, Flüstern, Atmung und Auslenkung) als
+    /// Mitte und sichtbarer Radius in Fenster-Punkten (Ursprung oben links). Unabhängig davon, wie weit die Figur gerade
+    /// aufgetaucht ist: daran richtet sich alles aus, was neben dem Kopf stehen bleibt, während die Figur noch auftaucht.
+    var surfacedHeadClient: (x: Double, y: Double, radius: Double) {
+        let h = restHead(show: 1, anger: 0, whisper: 0), r0 = BubbleSim.baseRadius
+        // Kopfmitte auf der Ruhe-Wirbelsäule bei u = 1 (wie `spineRestAt`) und Kopfradius dort (wie `radiusAt`).
+        let ub = 0.25, bend = r0 * spineCurve * (ub * ub * ub) / (1 + ub + 0.24 * ub * ub)
+        let c = toClient(h.x - dir.y * bend, h.y + dir.x * bend)
+        return (c.x, c.y, radiusAt(1, radius: r0) * H / max(2 * halfH, 1e-6))
     }
 
     func layout(width: Double, height: Double) {
@@ -1018,6 +1078,7 @@ final class BubbleSim {
     func setDrive(_ newDrive: Drive) {
         // LAB: ein neuer Antrieb (z. B. neues Diktat) bricht eine laufende Abschluss-Reaktion sofort ab.
         if newDrive == .speaking || newDrive == .thinking { cancelReaction() }
+        if newDrive == .speaking { cancelMicWarning() }   // neues Diktat bricht die Mikrofon-Warnung sofort ab
         if newDrive != .none && drive == .none {
             kick(0, -0.45, 0.75)
             kick(1, -0.30, 0.50)
@@ -1207,6 +1268,7 @@ final class BubbleSim {
         voice.level = 0; voice.syllable = 0; voice.speaking = false
         resetPointer()
         arrivalUntil = -99
+        cancelMicWarning()
         showAmount = 0
         showVel = 0
         spaceDucking = false
@@ -1454,6 +1516,10 @@ final class BubbleSim {
         if voice.speaking || drive != .none || reaction != nil {
             mood = .laechelnd
             phaseTime = 0
+        } else if clockTime < warnUntil {
+            // Mikrofon-Warnung: ruhig erschrocken, solange das Kreuz steht.
+            mood = .erschreckt
+            phaseTime = 0
         } else {
             if wake > 0.12 && (mood == .schlafend || mood == .muede) { setMood(.erschreckt) }
             else if mood == .erschreckt && phaseTime > 1.8 { setMood(.laechelnd) }
@@ -1512,6 +1578,12 @@ final class BubbleSim {
         symbolRadius = radiusAt(1) * (1 + n0.q) * persp(n0.z)
 
         let faceWorld = (x: headC.x + faceOff.x * r, y: headC.y + faceOff.y * r)
+        if warnUntil > -99 {
+            // Gesichtsmitte wie im Shader: faceOff plus die um die Kopfneigung gedrehte Augen-Mund-Mitte (0, -0,035).
+            let pz = persp(n0.z), oy = -0.035
+            let fx = faceOff.x - oy * sin(tilt), fy = faceOff.y + oy * cos(tilt)
+            warnFace = ((headC.x + fx * r) * pz, (headC.y + fy * r) * pz, symbolRadius, tilt)
+        }
         var tGx = 0.0, tGy = 0.0
         // LAB Kantenmitten oben/unten: Ausdrucks-Blicke ohne festen Seitenblick (die Bildmitte liegt geradeaus).
         let latGaze = pose.axial ? 0.0 : 1.0

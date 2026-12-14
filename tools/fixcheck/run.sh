@@ -13,6 +13,8 @@
 #              dazu Zweitlauf ohne verwertbaren Text, widersprüchliche Läufe und Auftragswechsel mit Wiedereintritt
 #   dienst   Abbruch während Modellladen / laufender Inferenz mit echter Engine: run.sh dienst <engine> <modell> <kurz.wav> <lang.wav> [port]
 #   controller  derselbe Abbruch über den Diktier-Controller (History/Aufnahme bleiben): run.sh controller <engine> <modell> <lang.wav> [port]
+#   mikro    Mikrofon-Erkennung vor dem Start (Deckel, Geräteliste, Stummschaltung), Überwachung auf totes Signal, Rettung bereits
+#            gesprochener Sprache bei Mikrofonausfall. Ohne echtes Mikrofon, ohne Ton, ohne Engine; liest Geräte-Eigenschaften nur.
 # dienst/controller brauchen seit der VAD-Einbindung das VAD-Modell: Umgebungsvariable BUBBLEHEAD_VADMODEL=<Pfad zu ggml-silero-v6.2.0.bin> (nur für diese Prüfungen).
 set -euo pipefail
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -25,12 +27,12 @@ prep() { mkdir -p "$WORK/src-$1"; cp "$HERE/$2" "$WORK/src-$1/main.swift"; echo 
 # Alle App-Quellen außer der App-main.swift (für Prüfungen, die viele Typen brauchen).
 APPFILES=(); for f in "$SRC"/*.swift; do [[ "$(basename "$f")" == "main.swift" ]] || APPFILES+=("$f"); done
 APPFW=(-framework Cocoa -framework Metal -framework MetalKit -framework QuartzCore -framework AVFoundation -framework Accelerate
-       -framework ApplicationServices -framework CryptoKit -framework ServiceManagement -framework Security)
+       -framework ApplicationServices -framework CryptoKit -framework ServiceManagement -framework Security -framework IOKit)
 case "${1:-}" in
   paste)
     "${SWIFTC[@]}" "$SRC/PasteService.swift" "$SRC/L10n.swift" "$SRC/DictationController.swift" "$SRC/MediaDucking.swift" "$SRC/SoundEffects.swift" "$SRC/HotkeyMonitor.swift" "$SRC/TextCleanup.swift" "$SRC/AudioCapture.swift" "$SRC/WhisperService.swift" \
       "$SRC/ShoutText.swift" "$SRC/ModelStore.swift" "$SRC/HistoryStore.swift" "$SRC/MemoryDefaults.swift" "$(prep paste paste_main.swift)" -o "$WORK/pastecheck" \
-      -framework Cocoa -framework ApplicationServices -framework AVFoundation -framework Accelerate -framework CryptoKit
+      -framework Cocoa -framework ApplicationServices -framework AVFoundation -framework Accelerate -framework CryptoKit -framework IOKit
     "$WORK/pastecheck" "$SRC" "$WORK" ;;
   modell)
     "${SWIFTC[@]}" "$SRC/ModelStore.swift" "$SRC/L10n.swift" "$SRC/MemoryDefaults.swift" "$(prep modell model_main.swift)" -o "$WORK/modelcheck" -framework Foundation -framework CryptoKit
@@ -71,6 +73,12 @@ case "${1:-}" in
     [[ -x "$APP/Contents/MacOS/Superbubble" ]] || { echo "Gebautes Bundle fehlt: $APP (erst build.sh)" >&2; exit 2; }
     "${SWIFTC[@]}" "${APPFILES[@]}" "$(prep update update_main.swift)" -o "$WORK/updatecheck" "${APPFW[@]}"
     "$WORK/updatecheck" "$WORK" "$APP" "$SRC" ;;
+  mikro)
+    case "$WORK" in /tmp/?*|/private/tmp/?*) ;; *) echo "Mikrofon-Prüfung benötigt einen temporären Arbeitsordner." >&2; exit 2 ;; esac
+    "${SWIFTC[@]}" "$SRC/DictationController.swift" "$SRC/MediaDucking.swift" "$SRC/SoundEffects.swift" "$SRC/HotkeyMonitor.swift" "$SRC/TextCleanup.swift" "$SRC/L10n.swift" "$SRC/AudioCapture.swift" "$SRC/WhisperService.swift" "$SRC/ShoutText.swift" "$SRC/ModelStore.swift" \
+      "$SRC/HistoryStore.swift" "$SRC/PasteService.swift" "$SRC/MemoryDefaults.swift" "$SRC/TranscriptGuard.swift" "$(prep mikro mikro_main.swift)" -o "$WORK/mikrocheck" \
+      -framework Cocoa -framework AVFoundation -framework Accelerate -framework ApplicationServices -framework CryptoKit -framework IOKit
+    "$WORK/mikrocheck" "$WORK" "$HERE/../../Resources" ;;
   schleife)
     "${SWIFTC[@]}" "$SRC/TranscriptGuard.swift" "$(prep schleife schleife_main.swift)" -o "$WORK/schleifecheck" -framework Foundation
     "$WORK/schleifecheck" ;;
@@ -88,7 +96,7 @@ case "${1:-}" in
     # Zweitlauf: derselbe Listener spielt die Engine nach Skript (WHISPER_TEST_SCRIPT), mit dem echten Schleifen-Wächter.
     "${SWIFTC[@]}" "$SRC/DictationController.swift" "$SRC/MediaDucking.swift" "$SRC/SoundEffects.swift" "$SRC/HotkeyMonitor.swift" "$SRC/TextCleanup.swift" "$SRC/L10n.swift" "$SRC/AudioCapture.swift" "$SRC/WhisperService.swift" "$SRC/ShoutText.swift" "$SRC/ModelStore.swift" \
       "$SRC/HistoryStore.swift" "$SRC/PasteService.swift" "$SRC/MemoryDefaults.swift" "$SRC/TranscriptGuard.swift" "$(prep zweitlauf zweitlauf_main.swift)" -o "$WORK/zweitlaufcheck" \
-      -framework Cocoa -framework AVFoundation -framework Accelerate -framework ApplicationServices -framework CryptoKit
+      -framework Cocoa -framework AVFoundation -framework Accelerate -framework ApplicationServices -framework CryptoKit -framework IOKit
     codesign --force --sign - --options runtime "$WORK/zweitlaufcheck"
     "$WORK/zweitlaufcheck" "$FIELD" "$HERE/../../Resources" ;;
   dienst)
@@ -101,7 +109,7 @@ case "${1:-}" in
     if lsof -nP -iTCP:"$PORT" -sTCP:LISTEN >/dev/null 2>&1; then echo "Port $PORT ist belegt – Prüfung wird nicht gestartet." >&2; exit 3; fi
     "${SWIFTC[@]}" "$SRC/DictationController.swift" "$SRC/MediaDucking.swift" "$SRC/SoundEffects.swift" "$SRC/HotkeyMonitor.swift" "$SRC/TextCleanup.swift" "$SRC/L10n.swift" "$SRC/AudioCapture.swift" "$SRC/WhisperService.swift" "$SRC/ShoutText.swift" "$SRC/ModelStore.swift" \
       "$SRC/HistoryStore.swift" "$SRC/PasteService.swift" "$SRC/MemoryDefaults.swift" "$SRC/TranscriptGuard.swift" "$(prep controller controller_main.swift)" -o "$WORK/controllercheck" \
-      -framework Cocoa -framework AVFoundation -framework Accelerate -framework ApplicationServices -framework CryptoKit
+      -framework Cocoa -framework AVFoundation -framework Accelerate -framework ApplicationServices -framework CryptoKit -framework IOKit
     "$WORK/controllercheck" "$2" "$3" "$4" "$WORK/controller-daten" "$PORT" ;;
-  *) echo "Aufruf: run.sh paste|modell|autostart|migration|belly|space|menu|update|d1|whisper|schleife|zweitlauf|dienst|controller …" >&2; exit 64 ;;
+  *) echo "Aufruf: run.sh paste|modell|autostart|migration|belly|space|menu|update|d1|mikro|whisper|schleife|zweitlauf|dienst|controller …" >&2; exit 64 ;;
 esac

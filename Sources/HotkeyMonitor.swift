@@ -123,6 +123,9 @@ final class HotkeyMonitor {
     var key: Key { didSet { if key != oldValue { reset() } } }
     var custom: CustomShortcut? { didSet { reset(); reconcileTap() } }
     var label: String { custom?.label ?? key.label }
+    /// Die Diktier-Taste ist eine einzelne Modifikatortaste (⌘/⌥/⌃ rechts, Fn): darauf kann ein Tastenkürzel wie ⌘C folgen
+    /// (`onChord`). Eine eigene Taste oder Kombination (`custom`) meldet nie ein Kürzel.
+    var isModifierOnly: Bool { custom == nil }
 
     /// Diktier-Taste gedrückt.
     var onPress: (() -> Void)?

@@ -753,6 +753,7 @@ final class OverlayController: NSObject, MTKViewDelegate {
         var ids: [CGWindowID] = []
         if window.windowNumber > 0 { ids.append(CGWindowID(window.windowNumber)) }
         if let m = moveMarker?.windowNumber, m > 0 { ids.append(CGWindowID(m)) }
+        if let l = micLabel?.windowNumber, l > 0 { ids.append(CGWindowID(l)) }   // Mikrofon-Warnung: Label nie mitbrechen
         return ids
     }
     /// Bildschirm, auf dem das Panel gerade sitzt (Aufnahme-Quelle).
@@ -857,6 +858,7 @@ final class OverlayController: NSObject, MTKViewDelegate {
             consumeDragPasteboard()
         }
         drive = newDrive
+        if micWarningRunning && OverlayController.driveEndsMicWarning(newDrive) { cancelMicrophoneWarning() }
         if newDrive != .none {
             if presence == .hidden {
                 wake()
@@ -897,6 +899,108 @@ final class OverlayController: NSObject, MTKViewDelegate {
     /// LAB: laufende Reaktion sofort beenden (z. B. sobald ein neues Diktat das Mikrofon anfordert).
     func cancelReaction() {
         sim.cancelReaction()
+    }
+
+    // MARK: Mikrofon-Warnung
+
+    private var micLabel: MicrophoneWarningOverlay?
+    /// Label für die laufende Warnung schon gesetzt (einmal je Warnung, an die Zielpose der Figur).
+    private var micLabelPlaced = false
+    private var micWarningRunning = false
+    private(set) var micWarningCount = 0
+    private(set) var micWarningCancels = 0
+    /// Nur Prüfungen: das Label-Panel der Warnung (nil, solange nie gewarnt wurde).
+    var testOnlyMicLabel: MicrophoneWarningOverlay? { micLabel }
+
+    /// Welcher neue Antrieb eine laufende Mikrofon-Warnung beendet: nur ein neues Diktat (`speaking`). `thinking` (gerettete
+    /// Sprache wird transkribiert), `holding` und `none` (Diktat vorbei, blockierter Start) lassen sie bis zum Ablauf stehen;
+    /// die Warnung hält die Figur dafür selbst oben und lässt sie danach normal abtauchen.
+    static func driveEndsMicWarning(_ drive: BubbleSim.Drive) -> Bool { drive == .speaking }
+
+    /// Läuft gerade eine Mikrofon-Warnung (Kreuz bzw. Label noch zu sehen)?
+    var microphoneWarningActive: Bool { micWarningRunning }
+
+    /// Zeigt kurz (`duration`, Standard ≈ 3,1 s) die Mikrofon-Warnung: großes rotes Kreuz auf dem Gesicht (Klassisch, Samt-Blume)
+    /// bzw. mittig auf der Figur (übrige freie Stile) und ein kleines, nicht klickbares Label mit `text` direkt an der Bubble.
+    /// Verborgen taucht die Figur dafür auf, danach taucht sie wie gewohnt ab (Zero-Idle: pausierte Ansicht, Label per orderOut,
+    /// kein Timer). Kein Fokus-Klau. Ein neues Diktat (`setDrive(.speaking)`) bricht die Warnung sofort ab.
+    func showMicrophoneWarning(text: String, duration: TimeInterval = BubbleSim.micWarningDuration) {
+        let label = micLabel ?? MicrophoneWarningOverlay()
+        micLabel = label
+        if label.prepare() { onOwnWindowsChanged?() }   // neue Fensternummer: vor dem Aufwachen in den Aufnahme-Ausschluss
+        label.hide()
+        label.setText(text)
+        micLabelPlaced = false
+        micWarningRunning = true
+        micWarningCount += 1
+        if presence == .hidden {
+            wake()
+        } else {
+            presence = .visible
+        }
+        sim.startMicWarning(duration: duration)
+        if isFreeFloating { ensureFreeSim().startMicWarning(duration: duration) }
+        forceInputTick = true
+    }
+
+    /// Warnung sofort beenden (neues Diktat): Kreuz weg, Label per orderOut weg; die Figur folgt dem aktuellen Antrieb.
+    func cancelMicrophoneWarning() {
+        guard micWarningRunning else { return }
+        micWarningCancels += 1
+        endMicWarning()
+        sim.cancelMicWarning()
+        freeSim?.cancelMicWarning()
+    }
+
+    private func endMicWarning() {
+        micWarningRunning = false
+        micLabelPlaced = false
+        micLabel?.hide()
+    }
+
+    /// Ab dieser Kreuz-Deckkraft wird das Label gesetzt. Die Figur taucht dann noch auf (Klassisch) bzw. wächst noch aus
+    /// der Mitte (freie Stile); die Lage richtet sich deshalb nach der Zielpose, nie nach dem Stand dieses Frames.
+    static let micLabelPlaceAlpha = 0.02
+
+    /// Kopf der klassischen Figur in ihrer voll aufgetauchten Zielpose als Hüllrechteck in Bildschirm-Punkten
+    /// (`panel` = Rahmen der Ansicht). Das Label bleibt dort stehen, wo der Kopf nach dem Auftauchen ist.
+    static func micWarningFigureRect(classic sim: BubbleSim, panel f: NSRect) -> NSRect {
+        let h = sim.surfacedHeadClient
+        let r = CGFloat(h.radius * 1.02)
+        let cx = f.minX + CGFloat(h.x), cy = f.maxY - CGFloat(h.y)
+        return NSRect(x: cx - r, y: cy - r, width: 2 * r, height: 2 * r)
+    }
+
+    /// Voll eingeblendete freie Figur als Hüllrechteck in Bildschirm-Punkten (`panel` = Rahmen der Ansicht).
+    static func micWarningFigureRect(free fs: FreeBubbleSim, panel f: NSRect) -> NSRect {
+        let r = CGFloat(max(24, fs.visibleExtentPoints))
+        return NSRect(x: f.midX - r, y: f.midY - r, width: 2 * r, height: 2 * r)
+    }
+
+    /// Im draw()-Takt (kein eigener Timer): Label einmal an die Zielpose der Figur setzen, Deckkraft mit dem Kreuz führen,
+    /// nach dem Ausblenden per orderOut verbergen.
+    private func updateMicWarningLabel(crossAlpha: Double, active: Bool) {
+        guard micWarningRunning, let label = micLabel else { return }
+        if !active {
+            endMicWarning()
+            return
+        }
+        if !micLabelPlaced {
+            guard crossAlpha > OverlayController.micLabelPlaceAlpha else { return }
+            let visible = (window.screen ?? panelScreen)?.visibleFrame ?? contentFrame
+            let figure: NSRect, sides: [MicrophoneWarningPlacement.Side]
+            if isFreeFloating, let fs = freeSim {
+                figure = OverlayController.micWarningFigureRect(free: fs, panel: contentFrame)
+                sides = MicrophoneWarningPlacement.freeSides
+            } else {
+                figure = OverlayController.micWarningFigureRect(classic: sim, panel: contentFrame)
+                sides = MicrophoneWarningPlacement.sides(for: position)
+            }
+            label.place(figure: figure, sides: sides, visible: visible, alpha: CGFloat(crossAlpha))
+            micLabelPlaced = true
+            return
+        }
+        label.setAlpha(CGFloat(crossAlpha))
     }
 
     /// Panelrahmen an der gewählten Kante/Ecke des Bildschirms (ganzer Bildschirmrahmen, wie bisher für unten rechts).
@@ -1314,6 +1418,7 @@ final class OverlayController: NSObject, MTKViewDelegate {
     }
 
     private func enterHidden() {
+        endMicWarning()
         if !leavingWakeZone { consumeDragPasteboard() }
         if belly?.count == 0 { renderer.setBellyTiles([]) }
         endMoveFeedback()
@@ -1745,6 +1850,7 @@ final class OverlayController: NSObject, MTKViewDelegate {
             return
         }
         let capture = pendingCaptures.isEmpty ? nil : pendingCaptures.removeFirst()
+        if micWarningRunning { updateMicWarningLabel(crossAlpha: sim.micWarningCrossAlpha, active: sim.micWarningActive) }
         renderer.render(in: view, sim: sim, colorId: colorId, customColor: customColor, captureURL: capture)
     }
 
@@ -1782,6 +1888,7 @@ final class OverlayController: NSObject, MTKViewDelegate {
             return
         }
         pendingCaptures.removeAll()   // Grafiktest-PNGs gibt es nur für den klassischen Pfad
+        if micWarningRunning { updateMicWarningLabel(crossAlpha: fs.micWarningCrossAlpha, active: fs.micWarningActive) }
         let backdrop = figureStyle.usesBackdropCapture ? renderer.acquireBackdropForFrame() : nil
         renderer.renderFreeBubble(in: view, sim: fs, style: figureStyle, colorIndex: colorId, customColor: customColor,
                                   size: figureSize, backdrop: backdrop)
@@ -2032,6 +2139,10 @@ final class OverlayController: NSObject, MTKViewDelegate {
             "spaceDucks": stats.spaceDucks,
             "spaceDuckActive": spaceDuckActive,
             "spaceDuckAtBottom": isFreeFloating ? freeSim?.duckAtBottom == true : sim.spaceDuckAtBottom,
+            "micWarningActive": micWarningRunning,
+            "micWarnings": micWarningCount,
+            "micWarningCancels": micWarningCancels,
+            "micLabelVisible": micLabel?.isVisible == true,
             "spaceDuckRestarts": stats.spaceDuckRestarts,
             "spaceDuckSkips": stats.spaceDuckSkips,
             "spaceDuckPopsFresh": stats.spaceDuckPopsFresh,

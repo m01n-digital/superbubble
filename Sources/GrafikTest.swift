@@ -48,6 +48,9 @@ struct LaunchOptions {
     /// Nur Test: freie 3D-Stile offscreen mit dem echten Metal-Renderer rendern, maschinell prüfen und Belegbögen nach
     /// `--ausgabe` schreiben (`--freistiltest`). Kein Fenster, keine Engine, keine Einstellungen.
     var freeStyleTest = false
+    /// Nur Test: Mikrofon-Warnung (rotes Kreuz + Label) offscreen mit dem echten Renderer als Retina-PNGs nach `--ausgabe`
+    /// (`--mikrotest`). Kein Fenster, kein Fokus, kein Mikrofon, keine Engine, keine Einstellungen.
+    var microphoneWarningTest = false
 
     var isDictationTest: Bool { transcribeFile != nil || testRecordSeconds != nil }
 
@@ -57,6 +60,7 @@ struct LaunchOptions {
         if grafikTest { m.append("--grafiktest") }
         if windowTest { m.append("--fenstertest") }
         if freeStyleTest { m.append("--freistiltest") }
+        if microphoneWarningTest { m.append("--mikrotest") }
         if modelTestCancelAfter != nil { m.append("--modelltest") }
         if transcribeFile != nil { m.append("--transkribiere") }
         if testRecordSeconds != nil { m.append("--testaufnahme") }
@@ -66,14 +70,15 @@ struct LaunchOptions {
     /// Darf neben einer laufenden Superbubble starten: GENAU ein reiner Grafik- oder Fenstertest (kein weiterer Testmodus)
     /// mit eigenem, getrenntem Datenordner. Keine Diktier-Taste, kein Mikrofon, keine Engine, kein Download.
     var isIsolatedParallelTest: Bool {
-        (exclusiveTestModes == ["--grafiktest"] || exclusiveTestModes == ["--fenstertest"] || exclusiveTestModes == ["--freistiltest"])
+        (exclusiveTestModes == ["--grafiktest"] || exclusiveTestModes == ["--fenstertest"] || exclusiveTestModes == ["--freistiltest"]
+            || exclusiveTestModes == ["--mikrotest"])
             && LabIdentity.isSeparateDataDir(dataDir)
     }
     /// Jeder Testlauf des Bundles (siehe `TestRunIsolation`): eigene Zwischenablage, keine echten Einstellungen/Autostart.
     var isTestRun: Bool {
         TestRunIsolation.isTestRun(grafikTest: grafikTest, dictationTest: isDictationTest, windowTest: windowTest,
                                    modelTest: modelTestCancelAfter != nil, onlyTarget: testOnlyTargetBundleID != nil, dataDir: dataDir != nil)
-            || freeStyleTest
+            || freeStyleTest || microphoneWarningTest
     }
 
     /// Ordner-Isolation, geprüft in main.swift VOR jedem Lese-/Schreibzugriff und vor dem Anlegen der Stores:
@@ -127,6 +132,7 @@ struct LaunchOptions {
             case "--nur-ziel": if let v = value() { o.testOnlyTargetBundleID = v; i += 1 }
             case "--fenstertest": o.windowTest = true
             case "--freistiltest": o.freeStyleTest = true
+            case "--mikrotest": o.microphoneWarningTest = true
             case "--modelltest": if let v = value(), let d = Double(v) { o.modelTestCancelAfter = max(0, d); i += 1 }
             case "--daten": if let v = value() { o.dataDir = URL(fileURLWithPath: v, isDirectory: true); i += 1 }
             case "--kein-setup": o.noSetup = true
@@ -1422,9 +1428,9 @@ enum FreeStyleTest {
 
     // MARK: Hintergründe
 
-    private enum Backdrop { case studioDark, studioLight, codeDark, windowLight, splitContrast, neutralLight }
+    fileprivate enum Backdrop { case studioDark, studioLight, codeDark, windowLight, splitContrast, neutralLight }
 
-    private static func drawBackdrop(_ ctx: CGContext, _ kind: Backdrop, _ rect: CGRect) {
+    fileprivate static func drawBackdrop(_ ctx: CGContext, _ kind: Backdrop, _ rect: CGRect) {
         ctx.saveGState()
         ctx.clip(to: rect)
         let cs = CGColorSpace(name: CGColorSpace.sRGB)!
@@ -3266,5 +3272,765 @@ extension FreeStyleTest {
             writeSheet(cells, title: "Sprachfluss-Filmstreifen · echte Aufnahmen → AudioCapture (FFT) → Simulation → Metal · alle ~83 ms · c = Schwerpunkt, sib = Zischen, flx = Anschlag · Zeilen: " + rowNames.joined(separator: " | "),
                        cellPx: cellPx, to: out.appendingPathComponent("sprachfluss-filmstreifen.png"))
         }
+    }
+}
+
+// MARK: - Mikrofon-Warnung: stumme Offscreen-Vorschau (`--mikrotest`)
+
+/// Rendert die Mikrofon-Warnung mit dem ECHTEN Metal-Renderer (Kreuz im Abschluss-Pass) und dem echten Label-Zeichencode
+/// offscreen, setzt beides mit der echten Positionslogik auf einen nachgestellten Bildschirm und schreibt Retina-PNGs nach
+/// `--ausgabe`. Kein Fenster, kein Fokus, kein Mikrofon, keine Engine, keine Einstellungen; prüft dabei Lage, Kontrast,
+/// Lebenszyklus und dass der normale Abschluss ohne Warnung bitgleich bleibt.
+enum MicrophoneWarningTest {
+    private static var checks: [[String: Any]] = []
+    private static var failed = 0
+    private static var images: [String] = []
+    private typealias Backdrop = FreeStyleTest.Backdrop
+
+    private static func check(_ name: String, _ ok: Bool, _ detail: String = "") {
+        checks.append(["name": name, "ok": ok, "detail": detail])
+        if !ok { failed += 1 }
+        print("\(ok ? "OK  " : "FEHLER") \(name)\(detail.isEmpty ? "" : " — \(detail)")")
+    }
+
+    /// Nachgestellter Bildschirm (MacBook Pro 14", Standardauflösung): Menüleiste oben, Dock unten.
+    static let screen = NSRect(x: 0, y: 0, width: 1512, height: 982)
+    static let visible = NSRect(x: 0, y: 64, width: 1512, height: 982 - 64 - 33)
+    static let scale: CGFloat = 2
+    static let lidText = "Kein Mikrofon · MacBook zugeklappt"
+
+    static func run(_ options: LaunchOptions) -> Int32 {
+        guard let out = options.outputDir else {
+            FileHandle.standardError.write("--mikrotest braucht --ausgabe <ordner>\n".data(using: .utf8)!)
+            return 64
+        }
+        do { try FileManager.default.createDirectory(at: out, withIntermediateDirectories: true) } catch {
+            FileHandle.standardError.write("Ausgabeordner nicht anlegbar: \(error)\n".data(using: .utf8)!)
+            return 66
+        }
+        guard let device = MTLCreateSystemDefaultDevice(),
+              let url = Bundle.main.url(forResource: "Shaders", withExtension: "metal"),
+              let source = try? String(contentsOf: url, encoding: .utf8),
+              let renderer = try? BubbleRenderer(device: device, shaderSource: source) else {
+            FileHandle.standardError.write("Kein Metal-Gerät oder Renderer nicht anlegbar\n".data(using: .utf8)!)
+            return 69
+        }
+        print("MIKROTEST: \(device.name), Retina \(Int(scale))×, nachgestellter Bildschirm \(Int(screen.width))×\(Int(screen.height)) pt")
+        checkNullRegression(renderer)
+        let t0 = CFAbsoluteTimeGetCurrent()
+        check("Kreuz- und Grau-Pipeline übersetzt (eigene Mini-Einheit, nur bei Warnung)",
+              renderer.warnCrossPipeline() != nil && renderer.warnGrayPipeline() != nil,
+              String(format: "%.0f ms", (CFAbsoluteTimeGetCurrent() - t0) * 1000))
+        checkLocalization()
+        checkPlacement()
+        checkPlacementWhileSurfacing()
+        checkLifecycle()
+        sheetClassic(renderer, out)
+        _ = renderer.waitForFreeStyles()
+        sheetStyles(renderer, out)
+        sheetLabels(out)
+        let report: [String: Any] = ["ok": failed == 0, "failed": failed, "checks": checks, "images": images,
+                                     "time": ISO8601DateFormatter().string(from: Date())]
+        if let data = try? JSONSerialization.data(withJSONObject: report, options: [.prettyPrinted, .sortedKeys]) {
+            try? data.write(to: out.appendingPathComponent("mikrotest-bericht.json"))
+        }
+        print("mikrotest: \(failed == 0 ? "OK" : "FEHLGESCHLAGEN") (\(checks.count - failed)/\(checks.count))")
+        return failed == 0 ? 0 : 1
+    }
+
+    // MARK: Simulationen
+
+    /// Klassische Figur an `position`, verborgen gestartet, dann Warnung: nach `seconds` voll aufgetaucht mit Kreuz.
+    private static func classicSim(_ position: OverlayPosition, seconds: Double = 1.4, warn: Bool = true) -> BubbleSim {
+        let s = BubbleSim()
+        s.position = position
+        let panel = position.panelSize
+        s.layout(width: panel.width, height: panel.height)
+        if warn { s.startMicWarning() } else { s.setDrive(.speaking) }
+        FigurePreviewController.settle(s, seconds: seconds)
+        return s
+    }
+
+    private static func freeSim(_ style: FigureStyle, seconds: Double = 1.2) -> FreeBubbleSim {
+        let s = FreeBubbleSim(style: style, seed: 7)
+        s.startMicWarning(duration: BubbleSim.micWarningDuration)
+        var t = 0.0
+        while t < seconds { s.step(1.0 / 60); t += 1.0 / 60 }
+        return s
+    }
+
+    // MARK: Prüfungen
+
+    private static func bytes(_ img: CGImage?) -> [UInt8] {
+        guard let img, let d = img.dataProvider?.data else { return [] }
+        return [UInt8](UnsafeBufferPointer(start: CFDataGetBytePtr(d), count: CFDataGetLength(d)))
+    }
+
+    /// Ohne Warnung exakt dieselben Bytes wie vor dem Übersetzen der Kreuz-Pipeline (Klassisch und alle 5 freien Stile).
+    private static func checkNullRegression(_ r: BubbleRenderer) {
+        let s = classicSim(.untenRechts, warn: false)
+        let panel = OverlayPosition.untenRechts.panelSize
+        let a = bytes(r.renderOffscreen(sim: s, colorId: 3, width: Int(panel.width * 2), height: Int(panel.height * 2), optics: .standard))
+        _ = r.waitForFreeStyles()
+        var freeA: [FigureStyle: [UInt8]] = [:], sims: [FigureStyle: FreeBubbleSim] = [:]
+        for st in FigureStyle.freeStyles {
+            let f = FreeBubbleSim(style: st, seed: 7)
+            f.setState(.speaking)
+            for _ in 0..<90 { f.setInput(level: 0.5, syllable: 0.4); f.step(1.0 / 60) }
+            sims[st] = f
+            freeA[st] = bytes(r.renderFreeOffscreen(sim: f, style: st, colorIndex: 3, customColor: nil, size: .medium, backdrop: nil))
+        }
+        _ = r.warnCrossPipeline()
+        _ = r.warnGrayPipeline()
+        let before = r.stats.warnCrossFrames, grayBefore = r.stats.warnGrayFrames
+        let b = bytes(r.renderOffscreen(sim: s, colorId: 3, width: Int(panel.width * 2), height: Int(panel.height * 2), optics: .standard))
+        var same = 0
+        for st in FigureStyle.freeStyles {
+            let img = bytes(r.renderFreeOffscreen(sim: sims[st]!, style: st, colorIndex: 3, customColor: nil, size: .medium, backdrop: nil))
+            if !img.isEmpty && img == freeA[st] { same += 1 }
+        }
+        check("Null-Regression: ohne Warnung bitgleicher Abschluss (Klassisch + 5 freie Stile, vor/nach Kreuz- und Grau-Pipeline), kein Kreuz- und kein Grau-Draw",
+              !a.isEmpty && a == b && same == FigureStyle.freeStyles.count && r.stats.warnCrossFrames == before
+                && r.stats.warnGrayFrames == grayBefore && s.micWarningCrossAlpha == 0,
+              "Klassisch \(a == b ? "gleich" : "VERSCHIEDEN") (\(a.count) B), frei gleich \(same)/\(FigureStyle.freeStyles.count)")
+    }
+
+    private static func checkLocalization() {
+        let keys = ["Kein Mikrofon angeschlossen", lidText, "Mikrofon stumm", "Kein Signal vom Mikrofon", "Mikrofon getrennt",
+                    "Kein Mikrofon gefunden. Bitte ein Mikrofon anschließen.",
+                    "Das MacBook ist zugeklappt, das eingebaute Mikrofon ist aus. Bitte ein externes Mikrofon anschließen oder das MacBook aufklappen.",
+                    "„%@“ ist stumm geschaltet.",
+                    "Das Mikrofon liefert kein Signal. Bitte das Mikrofon prüfen oder in den Einstellungen ein anderes wählen.",
+                    "Mikrofon getrennt. Die Aufnahme wurde beendet.", "Mikrofon getrennt. Bereits Gesprochenes wird eingefügt.",
+                    "Anderes Mikrofon aktiv: „%@“ ist nicht verfügbar."]
+        var missing: [String] = []
+        for k in keys {
+            let de = L10n.t(k, in: .de), en = L10n.t(k, in: .en)
+            if de != k || en == k || en.isEmpty || (k.contains("%@") != en.contains("%@")) { missing.append(k) }
+            if de.contains("—") || de.contains("–") || en.contains("—") || en.contains("–") { missing.append("Gedankenstrich: " + k) }
+        }
+        check("Lokalisierung: 12 neue Schlüssel in DE und EN (übersetzt, Platzhalter erhalten, ohne Gedankenstriche)", missing.isEmpty,
+              missing.isEmpty ? "EN Label: \(L10n.t(lidText, in: .en))" : "\(missing)")
+    }
+
+    /// Tatsächliches Kopf-Hüllrechteck der klassischen Figur in ihrer AKTUELLEN Pose (Bildschirm-Punkte). Die App setzt das
+    /// Label nicht danach, sondern nach der Zielpose (`OverlayController.micWarningFigureRect`); hieran wird gemessen, ob
+    /// der wirklich gezeichnete Kopf frei bleibt.
+    private static func headRect(_ s: BubbleSim, panel: NSRect) -> NSRect {
+        let c = s.toClient(s.symbolAnchor.x, s.symbolAnchor.y)
+        let ptsPerWorld = s.viewPoints.height / (2 * s.halfHeight)
+        let r = CGFloat(max(0.2, s.symbolRadius) * ptsPerWorld * 1.02)
+        let cx = panel.minX + CGFloat(c.x), cy = panel.maxY - CGFloat(c.y)
+        return NSRect(x: cx - r, y: cy - r, width: 2 * r, height: 2 * r)
+    }
+
+    private static func checkPlacement() {
+        let size = MicrophoneWarningLabel.size(for: lidText)
+        let inner = visible.insetBy(dx: MicrophoneWarningPlacement.screenMargin - 0.5, dy: MicrophoneWarningPlacement.screenMargin - 0.5)
+        var bad: [String] = [], sides: [String] = []
+        for p in OverlayPosition.allCases {
+            let s = classicSim(p)
+            let panel = OverlayController.targetFrame(in: screen, position: p)
+            let head = headRect(s, panel: panel)
+            let r = MicrophoneWarningPlacement.frame(labelSize: size, figure: OverlayController.micWarningFigureRect(classic: s, panel: panel),
+                                                     sides: MicrophoneWarningPlacement.sides(for: p), visible: visible)
+            let pill = r.frame.insetBy(dx: MicrophoneWarningLabel.shadowMargin, dy: MicrophoneWarningLabel.shadowMargin)
+            sides.append("\(p.rawValue):\(r.side.rawValue)")
+            if !inner.contains(r.frame) { bad.append("\(p.rawValue) außerhalb") }
+            if pill.intersects(head.insetBy(dx: 2, dy: 2)) { bad.append("\(p.rawValue) überdeckt den Kopf") }
+        }
+        check("Label Klassisch: alle 8 Randpositionen innerhalb des sichtbaren Bereichs (12 pt Rand), Kopf frei", bad.isEmpty,
+              bad.isEmpty ? sides.joined(separator: " ") : bad.joined(separator: ", "))
+        var badFree: [String] = []
+        let positions: [FreePosition] = [.standard, FreePosition(x: 0, y: 0), FreePosition(x: 1, y: 0), FreePosition(x: 0, y: 1),
+                                         FreePosition(x: 1, y: 1), FreePosition(x: 0.5, y: 0.5), FreePosition(x: 0.5, y: 0.02)]
+        for st in FigureStyle.freeStyles {
+            let f = freeSim(st)
+            for fp in positions {
+                let panel = OverlayController.freePanelFrame(visible: visible, position: fp, figureSize: .medium)
+                let fig = OverlayController.micWarningFigureRect(free: f, panel: panel)
+                let r = MicrophoneWarningPlacement.frame(labelSize: size, figure: fig, sides: MicrophoneWarningPlacement.freeSides, visible: visible)
+                if !inner.contains(r.frame) { badFree.append("\(st.rawValue)@\(fp.x),\(fp.y)") }
+            }
+        }
+        check("Label freie Stile: 5 Stile × 7 freie Positionen (Ecken, Mitte, Rand) innerhalb des sichtbaren Bereichs", badFree.isEmpty,
+              badFree.isEmpty ? "unten, sonst oben" : badFree.joined(separator: ", "))
+    }
+
+    /// Der echte Ablauf ab Frame 0, wie ihn die App im Zeichentakt durchläuft: Figur verborgen, Warnung startet, je Frame
+    /// erst die Simulation, dann die Label-Regel aus `OverlayController.updateMicWarningLabel` (einmal setzen, sobald das
+    /// Kreuz sichtbar wird, mit `micWarningFigureRect` und `MicrophoneWarningPlacement.frame`; danach nur noch Deckkraft).
+    /// Das Label wird also gesetzt, während die Figur noch auftaucht. Gemessen wird am tatsächlich gezeichneten Kopf.
+    private static func checkPlacementWhileSurfacing() {
+        let size = MicrophoneWarningLabel.size(for: lidText), m = MicrophoneWarningLabel.shadowMargin
+        let inner = visible.insetBy(dx: MicrophoneWarningPlacement.screenMargin - 0.5, dy: MicrophoneWarningPlacement.screenMargin - 0.5)
+        /// Wie tief ragt die Kapsel in ein Rechteck (Punkte, 0 = berührt nicht).
+        func depth(_ pill: NSRect, _ figure: NSRect) -> CGFloat {
+            let i = pill.intersection(figure)
+            return i.isNull || i.isEmpty ? 0 : min(i.width, i.height)
+        }
+        var bad: [String] = [], notes: [String] = [], oldOverlaps: [String] = [], poseOff: CGFloat = 0, transient: CGFloat = 0
+        var placedEarly = true
+        for hz in [60.0, 120.0] {
+            let dt = 1 / hz, at14 = Int((1.4 * hz).rounded()), frames = Int((BubbleSim.micWarningDuration * hz).rounded())
+            for p in OverlayPosition.allCases {
+                let s = BubbleSim()
+                s.position = p
+                let ps = p.panelSize
+                s.layout(width: ps.width, height: ps.height)
+                let panel = OverlayController.targetFrame(in: screen, position: p), sides = MicrophoneWarningPlacement.sides(for: p)
+                s.startMicWarning()
+                var label: NSRect?, before: NSRect?, placedAt = -1, showAtPlace = 0.0
+                for frame in 1...frames {
+                    s.advanceClock(by: dt)
+                    _ = s.physics(dt)
+                    if label == nil, s.micWarningCrossAlpha > OverlayController.micLabelPlaceAlpha {
+                        label = MicrophoneWarningPlacement.frame(labelSize: size, figure: OverlayController.micWarningFigureRect(classic: s, panel: panel),
+                                                                 sides: sides, visible: visible).frame
+                        // Gegenprobe: die Regel vor der Korrektur nahm den Kopf in der Pose dieses Frames.
+                        before = MicrophoneWarningPlacement.frame(labelSize: size, figure: headRect(s, panel: panel), sides: sides, visible: visible).frame
+                        placedAt = frame; showAtPlace = s.showAmount
+                    }
+                    guard let label, s.micWarningCrossAlpha > 0 else { continue }
+                    let head = headRect(s, panel: panel), pill = label.insetBy(dx: m, dy: m)
+                    transient = max(transient, depth(pill, head))
+                    if frame == at14 {
+                        let tag = "\(p.rawValue)@\(Int(hz))Hz"
+                        if !inner.contains(label) { bad.append("\(tag) außerhalb") }
+                        if pill.intersects(head.insetBy(dx: 2, dy: 2)) { bad.append("\(tag) überdeckt den Kopf um \(Int(depth(pill, head))) pt") }
+                        if let before, before.insetBy(dx: m, dy: m).intersects(head.insetBy(dx: 2, dy: 2)) {
+                            oldOverlaps.append("\(tag) \(Int(depth(before.insetBy(dx: m, dy: m), head))) pt")
+                        }
+                        let goal = OverlayController.micWarningFigureRect(classic: s, panel: panel)
+                        poseOff = max(poseOff, hypot(goal.midX - head.midX, goal.midY - head.midY), abs(goal.width - head.width) / 2)
+                    }
+                }
+                if label == nil { bad.append("\(p.rawValue)@\(Int(hz))Hz nie gesetzt") }
+                if showAtPlace > 0.6 { placedEarly = false }
+                if p == .untenMitte || p == .untenRechts {
+                    notes.append(String(format: "%@@%dHz gesetzt in Frame %d (%.2f s, aufgetaucht %.2f)", p.rawValue, Int(hz), placedAt, Double(placedAt) * dt, showAtPlace))
+                }
+            }
+        }
+        check("Label Klassisch im echten Ablauf ab Frame 0 (8 Randpositionen, 60 und 120 Hz): gesetzt, während die Figur noch auftaucht; bei 1,4 s im sichtbaren Bereich und der voll aufgetauchte Kopf frei",
+              bad.isEmpty && placedEarly, bad.isEmpty ? notes.joined(separator: "; ") : bad.joined(separator: ", "))
+        check("Label Klassisch: Zielpose der Platzierung trifft den tatsächlich aufgetauchten Kopf bei 1,4 s (Abweichung höchstens 4 pt: Atmung)",
+              poseOff <= 4, String(format: "größte Abweichung %.1f pt", poseOff))
+        check("Label Klassisch: über die ganze Warnung (Auftauchen samt Überschwingen bis zum Ausblenden) ragt die Kapsel nie mehr als 2 pt in die Kopf-Hülle",
+              transient <= 2, String(format: "größte Überlappung %.1f pt", transient))
+        let proof = [OverlayPosition.untenMitte, .untenRechts].flatMap { p in [60, 120].map { "\(p.rawValue)@\($0)Hz " } }
+        check("Gegenprobe: mit der Lage aus der Pose des Platzierungs-Frames (Stand vor der Korrektur) läge das Label unten Mitte und unten rechts auf dem aufgetauchten Kopf",
+              proof.allSatisfy { tag in oldOverlaps.contains { $0.hasPrefix(tag) } },
+              oldOverlaps.isEmpty ? "keine Überdeckung gefunden" : oldOverlaps.joined(separator: ", "))
+
+        // Freie Stile: dieselbe Regel, die Figur wächst beim Setzen noch aus der Mitte.
+        var badFree: [String] = [], freeEarly = true, freeNotes: [String] = []
+        let positions: [FreePosition] = [.standard, FreePosition(x: 0.5, y: 0.02), FreePosition(x: 1, y: 0), FreePosition(x: 0.5, y: 0.5)]
+        for hz in [60.0, 120.0] {
+            let dt = 1 / hz, at14 = Int((1.4 * hz).rounded())
+            for st in FigureStyle.freeStyles {
+                let f = FreeBubbleSim(style: st, seed: 7)
+                f.startMicWarning(duration: BubbleSim.micWarningDuration)
+                var placedExtent: NSRect?, placedAt = -1, presenceAtPlace = 0.0
+                let unit = NSRect(x: -1, y: -1, width: 2, height: 2)   // Panel-Mitte im Ursprung: die Hülle gilt für jede Position
+                for frame in 1...at14 {
+                    f.step(dt)
+                    if placedExtent == nil, f.micWarningCrossAlpha > OverlayController.micLabelPlaceAlpha {
+                        placedExtent = OverlayController.micWarningFigureRect(free: f, panel: unit)
+                        placedAt = frame; presenceAtPlace = f.presence
+                    }
+                }
+                guard let placedExtent else { badFree.append("\(st.rawValue)@\(Int(hz))Hz nie gesetzt"); continue }
+                if presenceAtPlace > 0.6 { freeEarly = false }
+                let full = OverlayController.micWarningFigureRect(free: f, panel: unit)   // tatsächliche Hülle bei 1,4 s
+                if hz == 60 { freeNotes.append(String(format: "%@ Frame %d (eingeblendet %.2f, Hülle %.0f statt %.0f pt)", st.rawValue, placedAt, presenceAtPlace, placedExtent.width / 2, full.width / 2)) }
+                for fp in positions {
+                    let panel = OverlayController.freePanelFrame(visible: visible, position: fp, figureSize: .medium)
+                    let placed = placedExtent.offsetBy(dx: panel.midX, dy: panel.midY), actual = full.offsetBy(dx: panel.midX, dy: panel.midY)
+                    let label = MicrophoneWarningPlacement.frame(labelSize: size, figure: placed, sides: MicrophoneWarningPlacement.freeSides, visible: visible).frame
+                    let tag = "\(st.rawValue)@\(fp.x),\(fp.y)@\(Int(hz))Hz"
+                    if !inner.contains(label) { badFree.append("\(tag) außerhalb") }
+                    if label.insetBy(dx: m, dy: m).intersects(actual.insetBy(dx: 2, dy: 2)) { badFree.append("\(tag) überdeckt die Figur") }
+                }
+            }
+        }
+        check("Label freie Stile im echten Ablauf ab Frame 0 (5 Stile × 4 Positionen, 60 und 120 Hz): gesetzt, während die Figur noch wächst; bei 1,4 s im sichtbaren Bereich und die voll eingeblendete Figur frei",
+              badFree.isEmpty && freeEarly, badFree.isEmpty ? freeNotes.joined(separator: "; ") : badFree.joined(separator: ", "))
+    }
+
+    private static func checkLifecycle() {
+        // Klassisch: verborgen -> Warnung -> oben mit Kreuz -> nach der Dauer abgetaucht (physics meldet Ruhe)
+        let s = BubbleSim()
+        s.position = .untenRechts
+        s.layout(width: 640, height: 520)
+        s.startMicWarning()
+        FigurePreviewController.settle(s, seconds: 1.2)
+        let up = s.showAmount, a = s.micWarningCrossAlpha
+        var settled = false, t = 1.2
+        while t < 8 && !settled { s.advanceClock(by: 1.0 / 60); settled = s.physics(1.0 / 60); t += 1.0 / 60 }
+        check("Lebenszyklus Klassisch: taucht auf (Kreuz voll), nach ≈3,1 s ab in den Ruhezustand", up > 0.9 && a > 0.95 && settled && !s.micWarningActive,
+              String(format: "oben %.2f, Kreuz %.2f, abgetaucht nach %.2f s", up, a, t))
+        let c = BubbleSim()
+        c.layout(width: 640, height: 520)
+        c.startMicWarning()
+        FigurePreviewController.settle(c, seconds: 1.0)
+        c.setDrive(.speaking)
+        check("Neues Diktat bricht die Warnung sofort ab (Klassisch)", c.micWarningCrossAlpha == 0 && !c.micWarningActive)
+        // Frei: Präsenz hoch, danach Zero-Idle
+        let f = FreeBubbleSim(style: .neonGel, seed: 7)
+        f.startMicWarning(duration: BubbleSim.micWarningDuration)
+        var idleAt = -1.0, peak = 0.0
+        for i in 1...600 {
+            f.step(1.0 / 60)
+            peak = max(peak, f.micWarningCrossAlpha)
+            if f.isIdle { idleAt = Double(i) / 60; break }
+        }
+        let g = FreeBubbleSim(style: .velvetFlower, seed: 7)
+        g.startMicWarning(duration: 3.1)
+        for _ in 0..<60 { g.step(1.0 / 60) }
+        g.setDrive(.speaking)
+        check("Lebenszyklus frei: Kreuz voll, danach Zero-Idle; neues Diktat bricht ab", peak > 0.95 && idleAt > 3.0 && idleAt < 4.6 && g.micWarningCrossAlpha == 0,
+              String(format: "Kreuz max %.2f, Zero-Idle nach %.2f s", peak, idleAt))
+        checkAppSequences()
+    }
+
+    /// Reihenfolge wie in der App (AppDelegate + DictationController): welche Antriebe nach dem Warnaufruf kommen.
+    /// Fall A (ohne Rettung): Diktat endet -> `setDrive(.none)`, DANACH Warnung. Fall B (Rettung): Warnung während `speaking`,
+    /// direkt danach `setDrive(.thinking)`, später `setDrive(.none)` (Transkription fertig, auch noch während der Warnung).
+    private static func checkAppSequences() {
+        let ends = [BubbleSim.Drive.none, .speaking, .thinking, .holding].filter { OverlayController.driveEndsMicWarning($0) }
+        check("Overlay: nur ein neues Diktat (speaking) beendet die Warnung; thinking/holding/none lassen sie stehen", ends == [.speaking])
+
+        func classicSettled(_ s: BubbleSim, from t0: Double) -> Double {
+            var t = t0
+            while t < t0 + 8 { s.advanceClock(by: 1.0 / 60); t += 1.0 / 60; if s.physics(1.0 / 60) { return t } }
+            return -1
+        }
+        // Fall A, Klassisch: Figur war oben (Diktat), Diktat endet ohne Rettung, dann Warnung.
+        let a = BubbleSim()
+        a.layout(width: 640, height: 520)
+        a.setDrive(.speaking)
+        FigurePreviewController.settle(a, seconds: 1.0)
+        a.setDrive(.none)
+        a.startMicWarning()
+        a.setDrive(.none)   // weiteres applyPhase() mit gleichem Antrieb
+        FigurePreviewController.settle(a, seconds: 1.2)
+        let aUp = a.showAmount, aAlpha = a.micWarningCrossAlpha
+        let aDown = classicSettled(a, from: 1.2)
+        check("Fall A Klassisch: Ende ohne Rettung, dann Warnung: bleibt oben mit Kreuz, taucht nach Ablauf ab",
+              aUp > 0.9 && aAlpha > 0.95 && aDown > 2.5 && aDown < 5.0 && !a.micWarningActive,
+              String(format: "oben %.2f, Kreuz %.2f, abgetaucht nach %.2f s", aUp, aAlpha, aDown))
+
+        // Fall B, Klassisch: Warnung während speaking, dann thinking (Rettung), Transkription endet nach 1,5 s (none).
+        let b = BubbleSim()
+        b.layout(width: 640, height: 520)
+        b.setDrive(.speaking)
+        FigurePreviewController.settle(b, seconds: 1.0)
+        b.startMicWarning()
+        b.setDrive(.thinking)
+        FigurePreviewController.settle(b, seconds: 1.0)
+        let bThinkAlpha = b.micWarningCrossAlpha, bThinkActive = b.micWarningActive
+        FigurePreviewController.settle(b, seconds: 0.5)
+        b.setDrive(.none)
+        FigurePreviewController.settle(b, seconds: 1.0)
+        let bAfterIdleAlpha = b.micWarningCrossAlpha, bAfterIdleUp = b.showAmount
+        let bDown = classicSettled(b, from: 2.5)
+        check("Fall B Klassisch: thinking nach der Warnung bricht sie nicht ab, Kreuz bleibt auch nach Ende der Transkription bis zum Ablauf",
+              bThinkActive && bThinkAlpha > 0.95 && bAfterIdleAlpha > 0.5 && bAfterIdleUp > 0.9 && bDown > 2.5 && !b.micWarningActive,
+              String(format: "Kreuz bei thinking %.2f, nach Ende %.2f (oben %.2f), abgetaucht nach %.2f s", bThinkAlpha, bAfterIdleAlpha, bAfterIdleUp, bDown))
+        let b2 = BubbleSim()
+        b2.layout(width: 640, height: 520)
+        b2.setDrive(.speaking)
+        FigurePreviewController.settle(b2, seconds: 0.5)
+        b2.startMicWarning()
+        b2.setDrive(.thinking)
+        FigurePreviewController.settle(b2, seconds: 0.5)
+        b2.setDrive(.none)
+        b2.setDrive(.speaking)
+        check("Fall B Klassisch: erst ein neues Diktat (speaking) beendet die Warnung", b2.micWarningCrossAlpha == 0 && !b2.micWarningActive)
+
+        // Fall A und B, frei (alle 5 Stile).
+        var badFree: [String] = []
+        for st in FigureStyle.freeStyles {
+            let fa = FreeBubbleSim(style: st, seed: 7)
+            fa.setDrive(.speaking)
+            for _ in 0..<60 { fa.step(1.0 / 60) }
+            fa.setDrive(.none)
+            fa.startMicWarning(duration: BubbleSim.micWarningDuration)
+            fa.setDrive(.none)
+            var aPeak = 0.0, aIdle = -1.0
+            for i in 1...600 { fa.step(1.0 / 60); aPeak = max(aPeak, fa.micWarningCrossAlpha); if fa.isIdle { aIdle = Double(i) / 60; break } }
+            if !(aPeak > 0.95 && aIdle > 3.0 && aIdle < 4.6) { badFree.append(String(format: "%@ A: Kreuz %.2f, Zero-Idle %.2f s", st.rawValue, aPeak, aIdle)) }
+
+            let fb = FreeBubbleSim(style: st, seed: 7)
+            fb.setDrive(.speaking)
+            for _ in 0..<60 { fb.step(1.0 / 60) }
+            fb.startMicWarning(duration: BubbleSim.micWarningDuration)
+            fb.setDrive(.thinking)
+            for _ in 0..<60 { fb.step(1.0 / 60) }
+            let think = fb.micWarningCrossAlpha
+            for _ in 0..<30 { fb.step(1.0 / 60) }
+            fb.setDrive(.none)
+            for _ in 0..<30 { fb.step(1.0 / 60) }
+            let afterIdle = fb.micWarningCrossAlpha, notIdle = !fb.isIdle
+            var bIdle = -1.0
+            for i in 1...600 { fb.step(1.0 / 60); if fb.isIdle { bIdle = 2.0 + Double(i) / 60; break } }
+            if !(think > 0.95 && afterIdle > 0.5 && notIdle && bIdle > 3.0 && bIdle < 4.6) {
+                badFree.append(String(format: "%@ B: thinking %.2f, nach Ende %.2f, Zero-Idle %.2f s", st.rawValue, think, afterIdle, bIdle))
+            }
+        }
+        check("Fall A/B frei (5 Stile): Warnung übersteht none bzw. thinking und Transkriptionsende, danach Zero-Idle", badFree.isEmpty,
+              badFree.joined(separator: "; "))
+    }
+
+    // MARK: Bilder
+
+    /// Rote Pixel (Signalrot des Kreuzes) im Umkreis `radius` um `center` (Bildpixel, Ursprung oben links) und deren Schwerpunkt.
+    private static func redStats(_ img: CGImage, center: CGPoint, radius: CGFloat) -> (count: Int, centroid: CGPoint) {
+        let b = bytes(img), w = img.width, h = img.height, row = img.bytesPerRow
+        var n = 0, sx = 0.0, sy = 0.0
+        let x0 = max(0, Int(center.x - radius)), x1 = min(w - 1, Int(center.x + radius))
+        let y0 = max(0, Int(center.y - radius)), y1 = min(h - 1, Int(center.y + radius))
+        guard x1 > x0, y1 > y0, !b.isEmpty else { return (0, .zero) }
+        for y in y0...y1 {
+            for x in x0...x1 {
+                let o = y * row + x * 4
+                let bb = Int(b[o]), g = Int(b[o + 1]), r = Int(b[o + 2]), a = Int(b[o + 3])
+                if a > 240 && r > 175 && g < 85 && bb < 85 && r - g > 120 { n += 1; sx += Double(x); sy += Double(y) }
+            }
+        }
+        return (n, n > 0 ? CGPoint(x: sx / Double(n), y: sy / Double(n)) : .zero)
+    }
+
+    /// Wie viele der 4 Kreuzspitzen liegen auf der Figur: direkt hinter dem runden Strichende (samt Antialiasing-Pixel) muss
+    /// die Figur selbst deckend sein (Alpha > 240), sonst ragt das Kreuz über die Silhouette.
+    private static func tipsOnFigure(_ img: CGImage, _ wc: WarnCross) -> Int {
+        let b = bytes(img), row = img.bytesPerRow
+        let h = Double(wc.half), reach = h * 1.4142 + h * Double(wc.stroke) + Double(wc.pixelScale) + 1
+        var n = 0
+        for k in 0..<4 {
+            let a = Double(wc.angle) + Double.pi / 4 + Double(k) * Double.pi / 2
+            let x = Int((Double(wc.center.x) + cos(a) * reach).rounded()), y = Int((Double(wc.center.y) + sin(a) * reach).rounded())
+            guard x >= 0, y >= 0, x < img.width, y < img.height, !b.isEmpty else { continue }
+            if b[y * row + x * 4 + 3] > 240 { n += 1 }
+        }
+        return n
+    }
+
+    /// Breite der gedeckten Silhouette (Alpha > 128) in einer Bildzeile.
+    private static func coveredWidth(_ img: CGImage, row y: Int) -> Int {
+        let b = bytes(img), row = img.bytesPerRow
+        guard y >= 0, y < img.height, !b.isEmpty else { return 0 }
+        var lo = Int.max, hi = -1
+        for x in 0..<img.width where b[y * row + x * 4 + 3] > 128 { lo = min(lo, x); hi = max(hi, x) }
+        return hi >= lo ? hi - lo + 1 : 0
+    }
+
+    /// Farbwirkung der Figur: deckende Pixel (Alpha > 250) außerhalb des Kreuzes (Abstand zum Strich > 3 Gerätepixel),
+    /// in Anzeigewerten 0..1. `chroma` = mittlere Buntheit (max − min der Kanäle), `spread` = Luminanz-Spanne p5..p95
+    /// (Schattierung/Plastizität), `lab` = CIELAB der mittleren Farbe.
+    private struct BodyTone { var n = 0; var chroma = 0.0; var luma = 0.0; var spread = 0.0; var lab = SIMD3<Double>(0, 0, 0) }
+
+    private static func bodyTone(_ img: CGImage, cross wc: WarnCross?) -> BodyTone {
+        let b = bytes(img), row = img.bytesPerRow
+        guard !b.isEmpty else { return BodyTone() }
+        var t = BodyTone(), sr = 0.0, sg = 0.0, sb = 0.0
+        var hist = [Int](repeating: 0, count: 256)
+        let c = Double(cos(wc?.angle ?? 0)), s = Double(sin(wc?.angle ?? 0))
+        let h = Double(wc?.half ?? 0), keep = h * Double(wc?.stroke ?? 0) + 3 * Double(wc?.pixelScale ?? 1)
+        func seg(_ px: Double, _ py: Double, _ ax: Double, _ ay: Double, _ bx: Double, _ by: Double) -> Double {
+            let pax = px - ax, pay = py - ay, bax = bx - ax, bay = by - ay
+            let k = min(1, max(0, (pax * bax + pay * bay) / (bax * bax + bay * bay)))
+            return hypot(pax - bax * k, pay - bay * k)
+        }
+        for y in 0..<img.height {
+            for x in 0..<img.width {
+                let o = y * row + x * 4
+                guard b[o + 3] > 250 else { continue }
+                if let wc {
+                    let dx = Double(x) + 0.5 - Double(wc.center.x), dy = Double(y) + 0.5 - Double(wc.center.y)
+                    let px = dx * c + dy * s, py = -dx * s + dy * c
+                    if min(seg(px, py, -h, -h, h, h), seg(px, py, -h, h, h, -h)) < keep { continue }
+                }
+                let a = Double(b[o + 3]) / 255
+                let bl = Double(b[o]) / 255 / a, gr = Double(b[o + 1]) / 255 / a, rd = Double(b[o + 2]) / 255 / a
+                let l = 0.2126 * rd + 0.7152 * gr + 0.0722 * bl
+                t.n += 1; sr += rd; sg += gr; sb += bl
+                // Buntheit ohne den gewollten kühlen Silberhauch des Ausgrauens (Tönung 0,975/0,99/1,02 herausgerechnet)
+                let tr = rd / 0.975, tg = gr / 0.99, tb = bl / 1.02
+                t.chroma += max(tr, tg, tb) - min(tr, tg, tb)
+                t.luma += l
+                hist[min(255, max(0, Int(l * 255)))] += 1
+            }
+        }
+        guard t.n > 0 else { return t }
+        let n = Double(t.n)
+        t.chroma /= n; t.luma /= n
+        func pct(_ q: Double) -> Double {
+            var acc = 0
+            for (i, v) in hist.enumerated() { acc += v; if Double(acc) >= q * n { return Double(i) / 255 } }
+            return 1
+        }
+        t.spread = pct(0.95) - pct(0.05)
+        t.lab = lab(sr / n, sg / n, sb / n)
+        return t
+    }
+
+    /// sRGB (Anzeigewerte 0..1) nach CIELAB (D65).
+    private static func lab(_ r: Double, _ g: Double, _ b: Double) -> SIMD3<Double> {
+        func lin(_ v: Double) -> Double { v <= 0.04045 ? v / 12.92 : pow((v + 0.055) / 1.055, 2.4) }
+        let R = lin(r), G = lin(g), B = lin(b)
+        let X = (0.4124 * R + 0.3576 * G + 0.1805 * B) / 0.95047
+        let Y = 0.2126 * R + 0.7152 * G + 0.0722 * B
+        let Z = (0.0193 * R + 0.1192 * G + 0.9505 * B) / 1.08883
+        func f(_ t: Double) -> Double { t > 0.008856 ? cbrt(t) : 7.787 * t + 16.0 / 116 }
+        return SIMD3(116 * f(Y) - 16, 500 * (f(X) - f(Y)), 200 * (f(Y) - f(Z)))
+    }
+
+    /// Farbe des flachen Kreuzes (warn_cross_fs) in CIELAB.
+    private static let crossLab = lab(0.96, 0.14, 0.14)
+
+    /// Ausgrauen messen: Figur mit Warnung gegen dieselbe Figur ohne Warnung (gleiche Farbe, gleicher Hintergrund).
+    /// Gefordert: kein Rest der Bubble-Farbe (Buntheit ohne Silberhauch ≤ 0,02 und ≤ ein Viertel des Normalzustands),
+    /// ruhiges Silbergrau (mittlere Luminanz 0,45..0,88: weder abgesoffen noch kreideweiß), Schattierung erhalten
+    /// (Luminanz-Spanne ≥ 35 % des Normalzustands und ≥ 0,05) und klarer Abstand zum Rot des Kreuzes (ΔE ≥ 70).
+    private static func checkGray(_ tag: String, warn: CGImage, cross wc: WarnCross, plain: CGImage?) {
+        let g = bodyTone(warn, cross: wc)
+        let p = plain.map { bodyTone($0, cross: nil) } ?? BodyTone()
+        let dE = simd_length(g.lab - crossLab), dE0 = simd_length(p.lab - crossLab)
+        check("Ausgrauen \(tag): entsättigt, Silbergrau, plastisch, Kreuz hebt sich ab",
+              g.n > 500 && p.n > 500 && g.chroma <= 0.02 && g.chroma <= p.chroma * 0.25 && g.luma >= 0.45 && g.luma <= 0.88
+                && g.spread >= max(0.05, p.spread * 0.35) && dE >= 70,
+              String(format: "Buntheit %.3f (ohne Warnung %.3f), Luminanz %.2f, Spanne %.2f (ohne Warnung %.2f), ΔE zum Kreuz %.0f (ohne Warnung %.0f)",
+                     g.chroma, p.chroma, g.luma, g.spread, p.spread, dE, dE0))
+    }
+
+    private struct Scene {
+        var figure: CGImage
+        var figureRect: NSRect        // Bildschirm-Punkte
+        var labelFrame: NSRect
+        var focus: NSRect             // Kopf bzw. Figur
+        var backdrop: Backdrop
+    }
+
+    /// Ausschnitt `crop` (Bildschirm-Punkte) des nachgestellten Bildschirms mit Hintergrund, Figur und Label, Retina 2×.
+    private static func compose(_ sc: Scene, crop: NSRect, label: CGImage?) -> CGImage? {
+        let w = Int(crop.width * scale), h = Int(crop.height * scale)
+        guard let ctx = CGContext(data: nil, width: w, height: h, bitsPerComponent: 8, bytesPerRow: 0, space: CGColorSpace(name: CGColorSpace.sRGB)!,
+                                  bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue) else { return nil }
+        ctx.scaleBy(x: scale, y: scale)
+        ctx.translateBy(x: -crop.minX, y: -crop.minY)
+        FreeStyleTest.drawBackdrop(ctx, sc.backdrop, screen)
+        // Menüleiste und Dock andeuten (zeigt, wo der sichtbare Bereich endet)
+        ctx.setFillColor(CGColor(gray: sc.backdrop == .codeDark || sc.backdrop == .studioDark ? 0.0 : 1.0, alpha: 0.55))
+        ctx.fill(CGRect(x: screen.minX, y: visible.maxY, width: screen.width, height: screen.maxY - visible.maxY))
+        ctx.setFillColor(CGColor(gray: 0.5, alpha: 0.28))
+        ctx.fill(CGRect(x: screen.midX - 330, y: 6, width: 660, height: visible.minY - 12))
+        ctx.interpolationQuality = .none
+        ctx.draw(sc.figure, in: sc.figureRect)
+        if let label { ctx.draw(label, in: sc.labelFrame) }
+        return ctx.makeImage()
+    }
+
+    private static func cropAround(_ r: NSRect, size: NSSize) -> NSRect {
+        var c = NSRect(x: (r.midX - size.width / 2).rounded(), y: (r.midY - size.height / 2).rounded(), width: size.width, height: size.height)
+        c.origin.x = min(max(c.minX, screen.minX), screen.maxX - c.width)
+        c.origin.y = min(max(c.minY, screen.minY), screen.maxY - c.height)
+        return c
+    }
+
+    private static func classicScene(_ r: BubbleRenderer, _ p: OverlayPosition, color: Int, custom: CustomBubbleColor = .standard,
+                                     backdrop: Backdrop, text: String, tag: String, gray: Bool = true) -> (Scene, CGImage?)? {
+        let s = classicSim(p)
+        let ps = p.panelSize
+        guard let fig = r.renderOffscreen(sim: s, colorId: color, customColor: custom, width: Int(ps.width * scale), height: Int(ps.height * scale),
+                                          optics: .standard) else {
+            check("Klassisch \(tag) gerendert", false)
+            return nil
+        }
+        let panel = OverlayController.targetFrame(in: screen, position: p)
+        let head = headRect(s, panel: panel)
+        let size = MicrophoneWarningLabel.size(for: text)
+        // Lage wie in der App: nach der Zielpose des Kopfes (das Label steht schon, während die Figur auftaucht).
+        let lf = MicrophoneWarningPlacement.frame(labelSize: size, figure: OverlayController.micWarningFigureRect(classic: s, panel: panel),
+                                                  sides: MicrophoneWarningPlacement.sides(for: p), visible: visible).frame
+        // Kreuz exakt auf der Gesichtsmitte: Schwerpunkt der roten Pixel gegen die erwartete Mitte
+        let wc = BubbleRenderer.warnCross(for: s, width: fig.width, height: fig.height)
+        let st = redStats(fig, center: CGPoint(x: CGFloat(wc.center.x), y: CGFloat(wc.center.y)), radius: CGFloat(wc.half) * 1.6)
+        let off = hypot(st.centroid.x - CGFloat(wc.center.x), st.centroid.y - CGFloat(wc.center.y))
+        let headPx = CGFloat(s.symbolRadius * Double(fig.height) / (2 * s.halfHeight))
+        let tips = tipsOnFigure(fig, wc)
+        // Die Figur ist bei Warnung grau: auch auf Signalrot zählen nur die Pixel des Kreuzes als rot (Schwerpunkt messbar).
+        check("Kreuz Klassisch \(tag): sichtbar, zentriert auf dem Gesicht, Spitzen auf der Figur",
+              st.count > Int(CGFloat(wc.half * wc.half) * 0.25) && off < max(3, CGFloat(wc.half) * 0.06) && tips == 4,
+              String(format: "rote Pixel %d, Abweichung %.1f px, Kreuzbreite %.0f%% des Kopfdurchmessers, Spitzen auf der Figur %d/4",
+                     st.count, off, Double(2 * CGFloat(wc.half) / (2 * headPx) * 100), tips))
+        if gray {
+            let plain = r.renderOffscreen(sim: classicSim(p, warn: false), colorId: color, customColor: custom, width: fig.width, height: fig.height,
+                                          optics: .standard)
+            checkGray("Klassisch \(tag)", warn: fig, cross: wc, plain: plain)
+        }
+        return (Scene(figure: fig, figureRect: panel, labelFrame: lf, focus: head, backdrop: backdrop), MicrophoneWarningLabel.render(text: text, scale: scale))
+    }
+
+    private static func freeScene(_ r: BubbleRenderer, _ style: FigureStyle, backdrop: Backdrop, text: String) -> (Scene, CGImage?)? {
+        let f = freeSim(style)
+        var bd: RenderBackdrop?
+        let panel = OverlayController.freePanelFrame(visible: visible, position: .standard, figureSize: .medium)
+        if style.usesBackdropCapture {
+            // Lichtbrechung: der echte Hintergrund hinter dem Panel (aus dem nachgestellten Bildschirm, ohne Label: Ausschluss)
+            let side = Int(panel.width * scale)
+            if let ctx = CGContext(data: nil, width: side, height: side, bitsPerComponent: 8, bytesPerRow: 0, space: CGColorSpace(name: CGColorSpace.sRGB)!,
+                                   bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue) {
+                ctx.scaleBy(x: scale, y: scale)
+                ctx.translateBy(x: -panel.minX, y: -panel.minY)
+                FreeStyleTest.drawBackdrop(ctx, backdrop, screen)
+                bd = ctx.makeImage().flatMap { RenderBackdrop.fromImage($0, queue: r.queue) }
+            }
+        }
+        guard let fig = r.renderFreeOffscreen(sim: f, style: style, colorIndex: 3, customColor: nil, size: .medium, backdrop: bd, pixelScale: Double(scale)) else {
+            check("Frei \(style.rawValue) gerendert", false)
+            return nil
+        }
+        let figRect = OverlayController.micWarningFigureRect(free: f, panel: panel)
+        let size = MicrophoneWarningLabel.size(for: text)
+        let lf = MicrophoneWarningPlacement.frame(labelSize: size, figure: figRect, sides: MicrophoneWarningPlacement.freeSides, visible: visible).frame
+        let g = f.warnCrossGeometry(center: (Double(fig.width) / 2, Double(fig.height) / 2), pixelScale: Double(scale))
+        let st = redStats(fig, center: CGPoint(x: g.x, y: g.y), radius: CGFloat(g.half) * 1.6)
+        let off = hypot(st.centroid.x - g.x, st.centroid.y - g.y)
+        let wc = WarnCross(center: SIMD2(Float(g.x), Float(g.y)), half: Float(g.half), angle: 0, alpha: 1, stroke: Float(FreeBubbleSim.warnCrossStroke), pixelScale: Float(scale))
+        let tips = tipsOnFigure(fig, wc)
+        let width = Double(coveredWidth(fig, row: Int(g.y)))
+        check("Kreuz \(style.rawValue) (\(backdrop)): sichtbar, zentriert, Spitzen auf der Figur",
+              st.count > Int(g.half * g.half * 0.25) && off < max(3, g.half * 0.06) && tips == 4,
+              String(format: "rote Pixel %d, Abweichung %.1f px, Kreuzbreite %.0f%% der Figurbreite (Mittelzeile %.0f px), Spitzen auf der Figur %d/4",
+                     st.count, off, 2 * g.half / max(width, 1) * 100, width, tips))
+        let calm = FreeBubbleSim(style: style, seed: 7)
+        calm.setState(.speaking)
+        for _ in 0..<72 { calm.setInput(level: 0.3, syllable: 0.2); calm.step(1.0 / 60) }
+        let plain = r.renderFreeOffscreen(sim: calm, style: style, colorIndex: 3, customColor: nil, size: .medium, backdrop: bd, pixelScale: Double(scale))
+        checkGray("\(style.rawValue) (\(backdrop))", warn: fig, cross: wc, plain: plain)
+        return (Scene(figure: fig, figureRect: panel, labelFrame: lf, focus: figRect, backdrop: backdrop), MicrophoneWarningLabel.render(text: text, scale: scale))
+    }
+
+    // MARK: Bögen
+
+    private static func writeSheet(_ cells: [[(CGImage?, String)]], title: String, subtitle: String, to url: URL) {
+        let pad = 32, labelH = 52, titleH = 120
+        let cw = cells.flatMap { $0 }.compactMap { $0.0?.width }.max() ?? 400
+        let ch = cells.flatMap { $0 }.compactMap { $0.0?.height }.max() ?? 400
+        let cols = cells.map(\.count).max() ?? 1, rows = cells.count
+        let W = pad + cols * (cw + pad), H = titleH + rows * (ch + labelH + pad) + pad
+        guard let ctx = CGContext(data: nil, width: W, height: H, bitsPerComponent: 8, bytesPerRow: 0, space: CGColorSpace(name: CGColorSpace.sRGB)!,
+                                  bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue) else { return }
+        ctx.setFillColor(CGColor(srgbRed: 0.965, green: 0.96, blue: 0.95, alpha: 1))
+        ctx.fill(CGRect(x: 0, y: 0, width: W, height: H))
+        text(ctx, title, at: CGPoint(x: pad, y: H - 62), size: 40, bold: true)
+        text(ctx, subtitle, at: CGPoint(x: pad, y: H - 104), size: 26, bold: false)
+        for (ri, row) in cells.enumerated() {
+            for (ci, cell) in row.enumerated() {
+                let x = pad + ci * (cw + pad), y = H - titleH - (ri + 1) * (ch + labelH + pad) + labelH
+                if let img = cell.0 {
+                    ctx.draw(img, in: CGRect(x: x + (cw - img.width) / 2, y: y + (ch - img.height) / 2, width: img.width, height: img.height))
+                    ctx.setStrokeColor(CGColor(srgbRed: 0.5, green: 0.5, blue: 0.55, alpha: 0.5)); ctx.setLineWidth(2)
+                    ctx.stroke(CGRect(x: x + (cw - img.width) / 2, y: y + (ch - img.height) / 2, width: img.width, height: img.height).insetBy(dx: 1, dy: 1))
+                }
+                text(ctx, cell.1, at: CGPoint(x: x + 4, y: y - 38), size: 26, bold: false)
+            }
+        }
+        guard let img = ctx.makeImage(), let dest = CGImageDestinationCreateWithURL(url as CFURL, "public.png" as CFString, 1, nil) else { return }
+        CGImageDestinationAddImage(dest, img, nil)
+        let ok = CGImageDestinationFinalize(dest)
+        if ok { images.append(url.lastPathComponent) }
+        check("Vorschau \(url.lastPathComponent) geschrieben", ok, "\(W)×\(H) px")
+    }
+
+    private static func text(_ ctx: CGContext, _ s: String, at p: CGPoint, size: CGFloat, bold: Bool) {
+        let font = CTFontCreateWithName((bold ? "HelveticaNeue-Bold" : "HelveticaNeue") as CFString, size, nil)
+        let attr = NSAttributedString(string: s, attributes: [NSAttributedString.Key(kCTFontAttributeName as String): font,
+                                                               NSAttributedString.Key(kCTForegroundColorAttributeName as String): CGColor(srgbRed: 0.17, green: 0.17, blue: 0.19, alpha: 1)])
+        ctx.textPosition = p
+        CTLineDraw(CTLineCreateWithAttributedString(attr), ctx)
+    }
+
+    private static func sheetClassic(_ r: BubbleRenderer, _ out: URL) {
+        let signal = CustomBubbleColor(hex: "#E8322B") ?? .standard
+        r.prepareOwnColor()
+        check("Pipelines der eigenen Farbe übersetzt (Signalrot-Kontrastprobe)", r.waitForOwnColor())
+        let specs: [(OverlayPosition, Int, CustomBubbleColor, Backdrop, String)] = [
+            (.untenRechts, 3, .standard, .windowLight, "Unten rechts · Lava · heller Schreibtisch"),
+            (.untenRechts, 3, .standard, .codeDark, "Unten rechts · Lava · dunkler Schreibtisch"),
+            (.untenRechts, CustomBubbleColor.colorId, signal, .studioLight, "Unten rechts · Signalrot #E8322B (Kontrast)"),
+            (.obenMitte, 1, .standard, .windowLight, "Oben Mitte · Kobalt · hell"),
+            (.linksMitte, 2, .standard, .codeDark, "Links Mitte · Sonnengelb · dunkel"),
+            (.obenRechts, 5, .standard, .studioDark, "Oben rechts · Himbeere · dunkel")
+        ]
+        var cells: [(CGImage?, String)] = []
+        for (p, c, custom, bd, caption) in specs {
+            guard let (sc, label) = classicScene(r, p, color: c, custom: custom, backdrop: bd, text: lidText, tag: caption) else { continue }
+            let crop = cropAround(sc.focus.union(sc.labelFrame).insetBy(dx: -40, dy: -40), size: NSSize(width: 600, height: 400))
+            cells.append((compose(sc, crop: crop, label: label), caption))
+        }
+        writeSheet([Array(cells.prefix(3)), Array(cells.dropFirst(3))], title: "Mikrofon-Warnung · Klassisch · Kreuz auf dem Gesicht + Label",
+                   subtitle: "Echter Metal-Renderer, Retina 2×, Ausschnitt 600×400 pt eines nachgestellten 1512×982-pt-Bildschirms (Menüleiste und Dock angedeutet)",
+                   to: out.appendingPathComponent("01-klassisch-kreuz-label.png"))
+    }
+
+    private static func sheetStyles(_ r: BubbleRenderer, _ out: URL) {
+        var rows: [[(CGImage?, String)]] = []
+        for bd in [Backdrop.codeDark, .windowLight] {
+            var row: [(CGImage?, String)] = []
+            if let (sc, label) = classicScene(r, .untenRechts, color: 3, backdrop: bd, text: lidText, tag: "Stilbogen \(bd)", gray: false) {
+                let crop = cropAround(sc.focus.union(sc.labelFrame).insetBy(dx: -24, dy: -24), size: NSSize(width: 440, height: 440))
+                row.append((compose(sc, crop: crop, label: label), "Klassisch"))
+            }
+            for st in FigureStyle.freeStyles {
+                guard let (sc, label) = freeScene(r, st, backdrop: bd, text: lidText) else { continue }
+                let crop = cropAround(sc.focus.union(sc.labelFrame).insetBy(dx: -24, dy: -24), size: NSSize(width: 440, height: 440))
+                row.append((compose(sc, crop: crop, label: label), st.names.de))
+            }
+            rows.append(row)
+        }
+        writeSheet(rows, title: "Mikrofon-Warnung · alle 6 Stile · großes rotes Kreuz + Label",
+                   subtitle: "Oben dunkler, unten heller Schreibtisch · Lava · Klassisch und Samt-Blume auf dem Gesicht, übrige Stile mittig auf der Figur",
+                   to: out.appendingPathComponent("02-alle-6-stile-kreuz.png"))
+    }
+
+    private static func sheetLabels(_ out: URL) {
+        let keys = ["Kein Mikrofon angeschlossen", lidText, "Mikrofon stumm", "Kein Signal vom Mikrofon", "Mikrofon getrennt"]
+        let colW: CGFloat = 330, rowH: CGFloat = 52, top: CGFloat = 70
+        let size = NSSize(width: 4 * colW + 40, height: top + CGFloat(keys.count) * rowH + 30)
+        let w = Int(size.width * 2), h = Int(size.height * 2)
+        guard let ctx = CGContext(data: nil, width: w, height: h, bitsPerComponent: 8, bytesPerRow: 0, space: CGColorSpace(name: CGColorSpace.sRGB)!,
+                                  bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue) else { return }
+        ctx.scaleBy(x: 2, y: 2)
+        let columns: [(L10n.Language, Backdrop, String)] = [(.de, .windowLight, "DE · hell"), (.de, .codeDark, "DE · dunkel"),
+                                                             (.en, .windowLight, "EN · hell"), (.en, .codeDark, "EN · dunkel")]
+        for (ci, col) in columns.enumerated() {
+            let x = 20 + CGFloat(ci) * colW
+            let area = CGRect(x: x, y: 20, width: colW - 10, height: size.height - 40)
+            FreeStyleTest.drawBackdrop(ctx, col.1, area)
+            let dark = col.1 == .codeDark
+            let font = CTFontCreateWithName("HelveticaNeue-Bold" as CFString, 15, nil)
+            let attr = NSAttributedString(string: col.2, attributes: [NSAttributedString.Key(kCTFontAttributeName as String): font,
+                                                                      NSAttributedString.Key(kCTForegroundColorAttributeName as String): CGColor(gray: dark ? 1 : 0.1, alpha: 1)])
+            ctx.setFillColor(CGColor(gray: dark ? 0 : 1, alpha: 0.6))
+            ctx.fill(CGRect(x: x, y: size.height - 20 - 34, width: colW - 10, height: 34))
+            ctx.textPosition = CGPoint(x: x + 10, y: size.height - 20 - 23)
+            CTLineDraw(CTLineCreateWithAttributedString(attr), ctx)
+            for (ri, k) in keys.enumerated() {
+                let t = L10n.t(k, in: col.0)
+                guard let img = MicrophoneWarningLabel.render(text: t, scale: 2) else { continue }
+                let s = MicrophoneWarningLabel.size(for: t)
+                ctx.draw(img, in: CGRect(x: x + 6, y: size.height - top - CGFloat(ri + 1) * rowH, width: s.width, height: s.height))
+            }
+        }
+        guard let img = ctx.makeImage() else { return }
+        let url = out.appendingPathComponent("03-label-de-en.png")
+        guard let dest = CGImageDestinationCreateWithURL(url as CFURL, "public.png" as CFString, 1, nil) else { return }
+        CGImageDestinationAddImage(dest, img, nil)
+        let ok = CGImageDestinationFinalize(dest)
+        if ok { images.append(url.lastPathComponent) }
+        check("Vorschau 03-label-de-en.png geschrieben (5 Kurztexte × DE/EN × hell/dunkel)", ok, "\(w)×\(h) px")
     }
 }
