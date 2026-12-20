@@ -521,8 +521,10 @@ final class AudioCapture {
         if let o = configObserver { NotificationCenter.default.removeObserver(o) }
         configObserver = nil
         if let e = engine {
-            e.inputNode.removeTap(onBus: 0)
+            // Reihenfolge ist Pflicht: erst stoppen, dann den Tap entfernen. removeTap löscht bei laufender Engine den
+            // AUHAL-Input-Callback, während der CoreAudio-IO-Thread noch läuft (Absturz in AUHAL::AUIOProc).
             e.stop()
+            e.inputNode.removeTap(onBus: 0)
         }
         engine = nil
         lock.lock()

@@ -950,6 +950,28 @@ do {
           && app.contains("self?.overlay?.cancelMicrophoneWarning()"))
 }
 
+do {
+    // Regression Absturz beim Stoppen (20.12.2026, EXC_BAD_ACCESS in AUHAL::AUIOProc): `removeTap` auf einer noch laufenden
+    // Engine löscht den Input-Callback, während der IO-Thread läuft. In `stopEngine()` muss `stop()` deshalb vor `removeTap` stehen.
+    // Geprüft am Quelltext, weil dafür weder Mikrofon noch Engine laufen dürfen. Nur der Rumpf von `stopEngine()` zählt.
+    let sources = URL(fileURLWithPath: arguments[2]).deletingLastPathComponent().appendingPathComponent("Sources")
+    let capture = (try? String(contentsOf: sources.appendingPathComponent("AudioCapture.swift"), encoding: .utf8)) ?? ""
+    var body = ""
+    if let start = capture.range(of: "private func stopEngine() {") {
+        var depth = 1, idx = start.upperBound
+        while idx < capture.endIndex && depth > 0 {
+            if capture[idx] == "{" { depth += 1 } else if capture[idx] == "}" { depth -= 1 }
+            idx = capture.index(after: idx)
+        }
+        body = String(capture[start.upperBound..<idx])
+    }
+    let stopAt = body.range(of: "e.stop()"), tapAt = body.range(of: "removeTap(onBus: 0)")
+    check("AudioCapture.stopEngine: Rumpf gefunden, genau ein stop() und ein removeTap",
+          !body.isEmpty && body.components(separatedBy: "e.stop()").count == 2 && body.components(separatedBy: "removeTap(onBus: 0)").count == 2)
+    check("AudioCapture.stopEngine: stop() steht vor removeTap (sonst Absturz im CoreAudio-IO-Thread)",
+          stopAt != nil && tapAt != nil && stopAt!.lowerBound < tapAt!.lowerBound)
+}
+
 print("Mikro: \(checks) Prüfungen, \(failures) Fehler")
 try? FileManager.default.removeItem(at: root)
 exit(failures == 0 ? 0 : 1)
