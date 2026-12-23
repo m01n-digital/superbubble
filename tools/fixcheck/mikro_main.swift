@@ -307,7 +307,10 @@ final class Rig {
     var states: [DictationController.State] = []
     private(set) var ctrl: DictationController!
 
-    init(_ name: String) {
+    var events: [String] = []
+
+    // Bestehende Prüfungen werten den Stopp synchron aus. Nachlauf separat mit laufender Main Queue prüfen.
+    init(_ name: String, stopTailDelay: TimeInterval = 0) {
         dir = root.appendingPathComponent(name, isDirectory: true)
         try! FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         let model = dir.appendingPathComponent("attrappe.bin")
@@ -321,7 +324,9 @@ final class Rig {
                                    media: MediaDucking(restricted: false, backend: out), pasteboard: board, mediaDuckDelay: 0,
                                    playStartSound: { [unowned self] in self.startTones += 1; return true },
                                    microphonePreflight: { [unowned self] in self.preflightCalls += 1; return self.preflight },
-                                   microphoneAuthorization: { [unowned self] in self.authorization })
+                                   microphoneAuthorization: { [unowned self] in self.authorization },
+                                   stopTailDelay: stopTailDelay, playDoneSound: { [unowned self] in self.events.append("done") })
+        ctrl.audio.onStopForTest = { [unowned self] in self.events.append("stop") }
         ctrl.muteMediaEnabled = { true }
         ctrl.shoutUppercaseEnabled = { false }
         ctrl.audio.startOverrideForTest = { [unowned self] in
@@ -356,6 +361,11 @@ final class Rig {
     }
     var warningList: String { warnings.map { "\($0.problem) gerettet=\($0.saved) Zustand=\($0.state.rawValue)" }.joined(separator: "; ") }
     func close() { ctrl.shutdown(); board.releaseGlobally() }
+}
+
+/// Exakte Dauer des Nutzsignals plus 250 ms digitale Endstille.
+func hasEndSilence(_ pcm: [Int16], recordedSeconds: Double) -> Bool {
+    pcm.count == Int((recordedSeconds * 16000).rounded()) + 4000 && pcm.suffix(4000).allSatisfy { $0 == 0 }
 }
 
 /// Höchster Betrag in einem Zeitfenster (Sekunden) einer 16-kHz-Aufnahme.
@@ -640,7 +650,7 @@ do {
     r.ctrl.toggleFromMenu()
     let pcm = r.savedPCM
     check("Stopp: Transkription startet ohne weitere Warnung, die Aufnahme (5,8 s) enthält die Sprache nach der Stille",
-          r.states.contains(.transcribing) && r.warnings.count == 1 && abs(pcm.count - Int(5.8 * 16000)) < 800
+          r.states.contains(.transcribing) && r.warnings.count == 1 && hasEndSilence(pcm, recordedSeconds: 5.8)
           && peak(pcm, 0.2, 4.4) <= 2 && peak(pcm, 4.7, 5.7) > 4000 && r.out.muted == 0,
           "\(pcm.count) Samples, Spitze Stille \(peak(pcm, 0.2, 4.4)), Spitze Sprache \(peak(pcm, 4.7, 5.7))")
     r.close()
@@ -679,7 +689,7 @@ do {
     r.ctrl.toggleFromMenu()
     let pcm = r.savedPCM
     check("Stopp: genau eine Aufnahme von 4,0 s, beide Sprachabschnitte vollständig darin (verstärkt), dazwischen die Stille",
-          r.states.contains(.transcribing) && r.warnings.count == 1 && abs(pcm.count - Int(4.0 * 16000)) < 800
+          r.states.contains(.transcribing) && r.warnings.count == 1 && hasEndSilence(pcm, recordedSeconds: 4.0)
           && peak(pcm, 0.1, 1.1) > 4000 && peak(pcm, 1.4, 2.6) <= 2 && peak(pcm, 2.9, 3.9) > 4000 && r.out.muted == 0,
           "\(pcm.count) Samples, Spitzen \(peak(pcm, 0.1, 1.1)) / \(peak(pcm, 1.4, 2.6)) / \(peak(pcm, 2.9, 3.9))")
     r.close()
@@ -716,7 +726,7 @@ do {
     let pcm = r.savedPCM
     check("Ersatz-Mikrofon mit Nullpause: Hinweis einmal, vorläufige Warnung und Entwarnung, kein Abbruch, beide Sprachabschnitte in einer Aufnahme (4,0 s)",
           during && r.fallbacks == ["Studio-Mikrofon"] && r.resolved == 1 && r.audioStarts == 1 && r.states.contains(.transcribing)
-          && r.warnings.count == 1 && abs(pcm.count - Int(4.0 * 16000)) < 800 && peak(pcm, 0.1, 1.1) > 4000 && peak(pcm, 2.9, 3.9) > 4000
+          && r.warnings.count == 1 && hasEndSilence(pcm, recordedSeconds: 4.0) && peak(pcm, 0.1, 1.1) > 4000 && peak(pcm, 2.9, 3.9) > 4000
           && r.ctrl.audio.preferSystemDefault,
           "\(r.warningList) | \(pcm.count) Samples, Spitzen \(peak(pcm, 0.1, 1.1)) / \(peak(pcm, 2.9, 3.9))")
     r.close()
@@ -760,7 +770,7 @@ do {
     let pcm = r.savedPCM
     // Das Testsignal erreicht roh etwa 2.080 von 32.767; die Speicherung verstärkt leise Sprache bis zum Faktor 5.
     check("Rettung: genau eine Aufnahme gespeichert, 2,8 s lang, Sprache darin (verstärkt)",
-          r.recordings.count == 1 && abs(pcm.count - Int(2.8 * 16000)) < 800 && (8000...16000).contains(peak(pcm, 0, 2.8)) && peak(pcm, 0.1, 1.1) > 4000,
+          r.recordings.count == 1 && hasEndSilence(pcm, recordedSeconds: 2.8) && (8000...16000).contains(peak(pcm, 0, 2.8)) && peak(pcm, 0.1, 1.1) > 4000,
           "\(pcm.count) Samples, Spitze \(peak(pcm, 0, 2.8))")
     // Die Engine dieser Prüfung startet absichtlich nicht: die Aufnahme muss dann erneut transkribierbar in der History liegen.
     let idle = wait(2.0) { r.ctrl.state == .idle }
@@ -785,7 +795,7 @@ do {
     let pcm = r.savedPCM
     check("Stille, Sprache, dann bestätigter Ausfall: Rettung anhand der endgültigen Samples, die Sprache (4,4 s Aufnahme) wird transkribiert",
           r.warnings.count == 2 && r.warnings[1].problem == .lidClosed && r.warnings[1].saved == true && r.states.contains(.transcribing)
-          && abs(pcm.count - Int(4.4 * 16000)) < 800 && peak(pcm, 1.7, 2.7) > 4000, "\(r.warningList) | \(pcm.count) Samples")
+          && hasEndSilence(pcm, recordedSeconds: 4.4) && peak(pcm, 1.7, 2.7) > 4000, "\(r.warningList) | \(pcm.count) Samples")
     r.close()
 }
 do {
@@ -841,6 +851,230 @@ do {
     r.close()
 }
 
+// MARK: Nachlauf, Filterende und digitale Endstille
+print("== Aufnahmestopp ==")
+
+do {
+    // Unabhängige Referenz: dieselben Daten in einem Aufruf, sofort mit Stream-Ende.
+    let g = Generator()
+    let input = (0..<48000).map { _ in g.sample(.speech) }
+    let source = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: 48000)!
+    source.frameLength = 48000
+    source.floatChannelData![0].update(from: input, count: input.count)
+    let output = AVAudioFormat(commonFormat: .pcmFormatInt16, sampleRate: 16000, channels: 1, interleaved: true)!
+    let converter = AVAudioConverter(from: format, to: output)!
+    converter.sampleRateConverterQuality = AVAudioQuality.max.rawValue
+    let buffer = AVAudioPCMBuffer(pcmFormat: output, frameCapacity: 17000)!
+    var sent = false
+    var error: NSError?
+    let status = converter.convert(to: buffer, error: &error) { _, flag in
+        if sent { flag.pointee = .endOfStream; return nil }
+        sent = true
+        flag.pointee = .haveData
+        return source
+    }
+    let reference = Array(UnsafeBufferPointer(start: buffer.int16ChannelData![0], count: Int(buffer.frameLength)))
+    check("Einblock-Referenz: genau 16000 Samples", error == nil && status != .error && reference.count == 16000)
+    let resampler = AudioCapture.Resampler(inputSampleRate: sampleRate)!
+    var pcm: [Int16] = []
+    input.withUnsafeBufferPointer { data in
+        for offset in stride(from: 0, to: input.count, by: chunk) {
+            pcm += resampler.process(samples: data.baseAddress! + offset, frameCount: min(chunk, input.count - offset))!
+        }
+    }
+    let tail = resampler.flush()
+    check("Flush liefert den fehlenden Filterrest samplegleich zur Einblock-Referenz",
+          tail.contains { $0 != 0 } && pcm + tail == reference && resampler.flush().isEmpty, "\(tail.count) Samples")
+    let audio = AudioCapture()
+    audio.prepareResamplerForTest(inputSampleRate: sampleRate)
+    feed(audio, .speech, seconds: 1)
+    check("stopEngine übernimmt den Filterrest genau einmal", audio.stop().samples16k == reference && audio.stop().samples16k.isEmpty)
+}
+
+do {
+    let r = Rig("standard")
+    let ctrl = DictationController(whisper: r.ctrl.whisper, models: r.ctrl.models, history: r.history, restricted: true, pasteboard: r.board)
+    check("Standard: 150 ms Nachlauf, 250 ms Endstille", ctrl.stopTailDelay == 0.15 && DictationController.trailingSilenceSamples == 4000)
+    r.close()
+}
+
+do {
+    let r = Rig("stopp-vor-erstem-puffer", stopTailDelay: 0.08)
+    r.ctrl.toggleFromMenu()
+    r.ctrl.toggleFromMenu()
+    r.ctrl.audio.onFirstBuffer?()
+    check("Stopp vor dem ersten Puffer: sofort beendet, später Startton ausgeschlossen",
+          r.events == ["stop"] && r.ctrl.state == .idle && r.startTones == 0 && r.out.muted == 0 && r.recordings.isEmpty)
+    r.close()
+}
+
+do {
+    let r = Rig("automatik-kurztipp", stopTailDelay: 0.08)
+    r.ctrl.hotkeyPressed()
+    r.ctrl.audio.onFirstBuffer?()
+    r.ctrl.hotkeyReleased(heldSeconds: 0.1, chord: false)
+    spin(0.12)
+    check("Automatik: ein Kurztipp lässt die Aufnahme laufen", r.ctrl.state == .recording && r.events.isEmpty)
+    r.ctrl.hotkeyPressed()
+    r.ctrl.hotkeyReleased(heldSeconds: 0.1, chord: false)
+    r.ctrl.hotkeyPressed()
+    check("Zweiter Tipp löst nur einen Nachlauf aus", r.events.isEmpty && wait(1) { r.ctrl.state == .idle } && r.events == ["stop"])
+    r.ctrl.toggleFromMenu()
+    r.ctrl.audio.onFirstBuffer?()
+    r.ctrl.hotkeyReleased(heldSeconds: 0.5, chord: false)
+    spin(0.12)
+    check("Verspätetes Loslassen beendet keine neue Menüaufnahme",
+          r.ctrl.state == .recording && r.audioStarts == 2 && r.events == ["stop"])
+    r.close()
+}
+
+for mode in [DictationMode.holdOnly, .automatic, .toggleOnly] {
+    let r = Rig("nachlauf-\(mode)", stopTailDelay: 0.08)
+    r.ctrl.mode = mode
+    r.ctrl.hotkeyPressed()
+    r.ctrl.audio.prepareResamplerForTest(inputSampleRate: sampleRate)
+    r.ctrl.audio.onFirstBuffer?()
+    spin(0.3)
+    let g = Generator()
+    feed(r.ctrl.audio, .speech, seconds: 0.45, generator: g)
+    if mode == .toggleOnly {
+        r.ctrl.hotkeyReleased(heldSeconds: 0.1, chord: false)
+        r.ctrl.hotkeyPressed()
+    }
+    let start = CACurrentMediaTime()
+    r.ctrl.hotkeyReleased(heldSeconds: 0.5, chord: false)
+    r.ctrl.hotkeyPressed()
+    r.ctrl.hotkeyReleased(heldSeconds: 0.5, chord: false)
+    r.ctrl.toggleFromMenu()
+    spin(0.02)
+    check("\(mode): zweiter Druck und Menü während des Nachlaufs bleiben lautlos und starten nichts",
+          r.ctrl.state == .recording && r.audioStarts == 1 && r.events.isEmpty && r.out.muted == 1 && r.recordings.isEmpty)
+    feed(r.ctrl.audio, .speech, seconds: 0.05, generator: g)
+    let stopped = wait(1) { !r.events.isEmpty }
+    let elapsed = CACurrentMediaTime() - start
+    spin(0.12)
+    check("\(mode): erst Stopp, dann genau ein Abschlusston, Medien wieder an",
+          stopped && elapsed >= 0.075 && r.events == ["stop", "done"] && r.out.muted == 0 && r.audioStarts == 1
+          && r.states.contains(.transcribing) && r.ctrl.state == .idle, "\(r.events), \(elapsed) s")
+    let reference = AudioCapture()
+    reference.prepareResamplerForTest(inputSampleRate: sampleRate)
+    feed(reference, .speech, seconds: 0.5)
+    let amplified = reference.stop().samples16k.map { Int16(Int($0) * 5) }
+    check("\(mode): alle Samples einschließlich Nachlauf unverändert nach Verstärkung, exakt 4000 Nullen nur hinten",
+          amplified.count == 8000 && r.savedPCM == amplified + [Int16](repeating: 0, count: 4000), "\(r.savedPCM.count) Samples")
+    r.close()
+}
+
+do {
+    let r = Rig("zu-kurz-trotz-endstille", stopTailDelay: 0.08)
+    r.goLive()
+    feed(r.ctrl.audio, .speech, seconds: 0.24)
+    r.ctrl.toggleFromMenu()
+    check("3840 echte Sprachsamples bleiben trotz ausreichender Laufzeit zu kurz",
+          wait(1) { r.ctrl.state == .idle } && r.ctrl.lastInfo == "Zu kurz. Nichts transkribiert."
+          && r.events == ["stop"] && r.recordings.isEmpty && !r.states.contains(.transcribing))
+    r.close()
+}
+
+// In „Nur tippen“ löst schon das Drücken den Stopp aus. Das Kürzel kommt noch vor dem Loslassen.
+// In den anderen Modi gehört es zum nächsten Tastendruck nach dem Stopp.
+for mode in [DictationMode.holdOnly, .automatic, .toggleOnly] {
+    let r = Rig("nachlauf-kuerzel-\(mode)", stopTailDelay: 0.15)
+    r.ctrl.mode = mode
+    let hk = HotkeyMonitor(key: .rightCommand)
+    var chords = 0
+    hk.onPress = { [unowned r, unowned hk] in r.ctrl.hotkeyPressed(modifierOnly: hk.isModifierOnly) }
+    hk.onRelease = { [unowned r] held, chord in r.ctrl.hotkeyReleased(heldSeconds: held, chord: chord) }
+    hk.onChord = { [unowned r] in chords += 1; r.ctrl.hotkeyChord() }
+    let rightCommand: UInt = 0x100000 | 0x10
+    func command(_ down: Bool) {
+        hk.handle(isFlagsChanged: true, keyCode: 54, flagsRaw: down ? rightCommand : 0, isRepeat: false, now: CACurrentMediaTime())
+    }
+    command(true)
+    r.ctrl.audio.prepareResamplerForTest(inputSampleRate: sampleRate)
+    r.ctrl.audio.onFirstBuffer?()
+    if mode == .toggleOnly { command(false) }
+    spin(0.5)
+    feed(r.ctrl.audio, .speech, seconds: 0.5)
+    if mode != .toggleOnly { command(false) }
+    command(true)
+    spin(0.05)
+    check("\(mode): vor Kürzel im Nachlauf noch kein Stopp", r.events.isEmpty && r.ctrl.state == .recording && r.out.muted == 1)
+    hk.handle(isFlagsChanged: false, keyCode: 9, flagsRaw: rightCommand, isRepeat: false, now: CACurrentMediaTime()) // V
+    command(false)
+    check("\(mode): Kürzel im Nachlauf lässt Aufnahme und Medien unverändert",
+          chords == 1 && r.audioStarts == 1 && r.events.isEmpty && r.ctrl.state == .recording && r.out.muted == 1)
+    let finished = wait(1) { r.ctrl.state == .idle }
+    check("\(mode): trotz Kürzel genau ein Stopp mit Abschlusston, Transkription und vollständiger WAV",
+          finished && r.events == ["stop", "done"] && r.out.muted == 0 && r.states.contains(.transcribing)
+          && r.recordings.count == 1 && r.history.entries.count == 1 && hasEndSilence(r.savedPCM, recordedSeconds: 0.5)
+          && peak(r.savedPCM, 0.1, 0.5) > 4000, "\(r.events), \(r.recordings.count) WAV")
+    r.close()
+}
+
+do {
+    // Der Startton hat das Ducking für den nächsten Durchlauf der Main Queue vorgemerkt.
+    let r = Rig("nachlauf-ohne-spaetes-ducking", stopTailDelay: 0.08)
+    r.ctrl.toggleFromMenu()
+    r.ctrl.audio.onFirstBuffer?()
+    r.ctrl.toggleFromMenu()
+    let finished = wait(1) { r.ctrl.state == .idle }
+    check("Früher Stopp: während des Nachlaufs keine neue Stummschaltung",
+          finished && r.events == ["stop"] && r.out.calls.isEmpty, "\(r.out.calls)")
+    r.close()
+}
+
+for path in ["cancel", "escape", "menu", "sleep", "shutdown", "failure", "silent", "blocked"] {
+    let r = Rig("nachlauf-abbruch-" + path, stopTailDelay: 0.08)
+    r.goLive()
+    let failure = ["failure", "silent", "blocked"].contains(path)
+    feed(r.ctrl.audio, failure ? .zero : .speech, seconds: 0.5)
+    r.ctrl.toggleFromMenu()
+    check("\(path): Nachlauf aktiv", r.events.isEmpty && r.ctrl.state == .recording && r.out.muted == 1)
+    switch path {
+    case "cancel": r.ctrl.cancelRecording(silent: false)
+    case "escape": r.ctrl.escapePressed()
+    case "menu": r.ctrl.cancelFromMenu()
+    case "sleep": r.ctrl.systemInterrupted()
+    case "shutdown": r.ctrl.shutdown()
+    case "failure": r.ctrl.audio.onFailure?("Prüfung")
+    case "silent": r.ctrl.audio.onSilentInput?(false)
+    case "blocked": r.preflight = .blocked(.lidClosed); r.ctrl.audio.onSilentInput?(false)
+    default: fatalError()
+    }
+    check("\(path): sofort gestoppt und Medien freigegeben", r.ctrl.state == .idle && r.events == ["stop"] && r.out.muted == 0
+          && r.warnings.count == (failure ? 1 : 0))
+    if path == "escape" {
+        r.ctrl.hotkeyPressed()
+        r.ctrl.audio.onFirstBuffer?()
+        spin(0.12)
+        check("Alter Timer lässt die nächste Aufnahme laufen", r.ctrl.state == .recording && r.events == ["stop"] && r.out.muted == 1)
+        r.ctrl.cancelRecording(silent: true)
+    }
+    spin(0.12)
+    check("\(path): kein später Stopp, keine Transkription", r.events == (path == "escape" ? ["stop", "stop"] : ["stop"])
+          && r.ctrl.state == .idle && r.recordings.isEmpty && r.history.entries.isEmpty && !r.states.contains(.transcribing))
+    r.close()
+}
+
+for path in ["failure", "silent", "blocked"] {
+    let r = Rig("nachlauf-rettung-" + path, stopTailDelay: 0.08)
+    r.goLive()
+    feed(r.ctrl.audio, .speech, seconds: 0.5)
+    r.ctrl.toggleFromMenu()
+    if path == "failure" { r.ctrl.audio.onFailure?("Prüfung") }
+    else {
+        if path == "blocked" { r.preflight = .blocked(.lidClosed) }
+        r.ctrl.audio.onSilentInput?(true)
+    }
+    check("\(path): sofortige Rettung im Nachlauf ohne Abschlusston", r.events == ["stop"] && r.out.muted == 0
+          && r.warnings.count == 1 && r.warnings.first?.saved == true && r.states.contains(.transcribing))
+    spin(0.12)
+    check("\(path): nur eine Rettung mit Endstille", r.events == ["stop"] && hasEndSilence(r.savedPCM, recordedSeconds: 0.5)
+          && peak(r.savedPCM, 0.1, 0.5) > 4000)
+    r.close()
+}
+
 // MARK: E. Abbruch mitten im Diktat (Mikrofon weg)
 print("== E. Diktier-Controller: Abbruch mitten im Diktat ==")
 
@@ -856,7 +1090,7 @@ do {
           r.infoAtWarning.count == 1 && r.infoAtWarning[0] == "Mikrofon getrennt. Bereits Gesprochenes wird eingefügt.", "\(r.infoAtWarning)")
     let pcm = r.recordings.first.flatMap { AudioCapture.readWAV16(r.history.recordingsDir.appendingPathComponent($0)) } ?? []
     check("Kein Datenverlust: Transkription gestartet, Aufnahme (1,2 s) gespeichert, Medien wieder an",
-          r.states.contains(.transcribing) && r.recordings.count == 1 && abs(pcm.count - Int(1.2 * 16000)) < 800 && r.out.muted == 0,
+          r.states.contains(.transcribing) && r.recordings.count == 1 && hasEndSilence(pcm, recordedSeconds: 1.2) && r.out.muted == 0,
           "\(pcm.count) Samples, Zustände \(r.states.map(\.rawValue).joined(separator: " → "))")
     check("Ohne Engine bleibt die gerettete Aufnahme erneut transkribierbar in der History",
           wait(2.0) { r.ctrl.state == .idle } && r.history.entries.count == 1 && r.history.entries.first?.status == .failed

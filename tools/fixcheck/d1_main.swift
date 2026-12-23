@@ -252,7 +252,7 @@ for path in ["stop", "cancel", "failure", "sleep", "shutdown", "deinit", "toggle
     let duck = MediaDucking(restricted: false, backend: out)
     var dc: DictationController? = DictationController(whisper: WhisperService(modelPathProvider: { nil }, engineOverride: nil),
         models: ModelStore(labSupportDir: root, devOverridePath: nil, defaults: MemoryDefaults()), history: HistoryStore(supportDir: root),
-        restricted: true, media: duck, pasteboard: board)
+        restricted: true, media: duck, pasteboard: board, stopTailDelay: 0)
     dc!.muteMediaEnabled = { path != "off" }
     dc!.recordingDidStart()
     check("Vor erstem Puffer keine Stummschaltung", out.calls.isEmpty)
@@ -277,7 +277,7 @@ for path in ["recording", "cancel", "stop", "failure", "sleep", "shutdown", "dei
     var dc: DictationController? = DictationController(whisper: WhisperService(modelPathProvider: { nil }, engineOverride: nil),
         models: ModelStore(labSupportDir: root, devOverridePath: nil, defaults: MemoryDefaults()), history: HistoryStore(supportDir: root),
         restricted: true, media: MediaDucking(restricted: false, backend: out), pasteboard: board,
-        mediaDuckDelay: 0, playStartSound: { out.calls.append("start"); return true })
+        mediaDuckDelay: 0, playStartSound: { out.calls.append("start"); return true }, stopTailDelay: 0)
     dc!.muteMediaEnabled = { enabled }
     dc!.recordingDidStart()
     dc!.audio.onFirstBuffer?()

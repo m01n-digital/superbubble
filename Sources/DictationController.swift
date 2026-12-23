@@ -45,6 +45,11 @@ final class DictationController {
 
     let sounds: SoundEffects
     private let playStartSound: () -> Bool
+    private let playDoneSound: () -> Void
+    static let trailingSilenceSamples = 4000   // 250 ms bei 16 kHz
+    let stopTailDelay: TimeInterval
+    /// Während des Nachlaufs bleibt der Zustand recording. Auch ein fehlendes Einfügeziel ist endgültig.
+    private var pendingStop: (timer: DispatchWorkItem, target: PasteService.Target?)?
     private let microphonePreflight: () -> MicrophonePreflight
     private let microphoneAuthorization: () -> AVAuthorizationStatus
     private let mediaDuckDelay: TimeInterval
@@ -84,12 +89,15 @@ final class DictationController {
     init(whisper: WhisperService, models: ModelStore, history: HistoryStore, textTransform: ((String) -> String)? = nil,
          restricted: Bool = false, media: MediaDucking? = nil, pasteboard: NSPasteboard = .general,
          mediaDuckDelay: TimeInterval = SoundEffects.startDuration + 0.010, playStartSound: (() -> Bool)? = nil,
-         microphonePreflight: (() -> MicrophonePreflight)? = nil, microphoneAuthorization: (() -> AVAuthorizationStatus)? = nil) {
+         microphonePreflight: (() -> MicrophonePreflight)? = nil, microphoneAuthorization: (() -> AVAuthorizationStatus)? = nil,
+         stopTailDelay: TimeInterval = 0.15, playDoneSound: (() -> Void)? = nil) {
         self.restricted = restricted
         self.media = media ?? MediaDucking(restricted: restricted)
         let sounds = SoundEffects(restricted: restricted)
         self.sounds = sounds
         self.playStartSound = playStartSound ?? { sounds.play(.start) }
+        self.playDoneSound = playDoneSound ?? { sounds.play(.done) }
+        self.stopTailDelay = stopTailDelay
         self.mediaDuckDelay = mediaDuckDelay
         let capture = audio
         self.microphonePreflight = microphonePreflight ?? {
@@ -137,6 +145,7 @@ final class DictationController {
         hotkeyPressCount += 1
         pressStartedRecording = false
         pressShouldStop = false
+        guard pendingStop == nil else { return }   // auch keinen Ton ins laufende Mikrofon spielen
         switch state {
         case .idle:
             startRecording(deferBlockedWarning: modifierOnly)
@@ -151,6 +160,7 @@ final class DictationController {
 
     func hotkeyReleased(heldSeconds: Double, chord: Bool) {
         defer { pressStartedRecording = false; pressShouldStop = false }
+        guard pendingStop == nil else { return }
         // Blockierter Start: ohne Kürzel war es ein Diktat-Versuch (Kurztipp), die Warnung kommt jetzt.
         resolveDeferredBlockedStart(warn: !chord)
         if pressStartedRecording {
@@ -167,6 +177,8 @@ final class DictationController {
 
     /// Andere Taste während des Haltens: war die Aufnahme gerade erst durch diesen Druck gestartet, ist es ein Tastenkürzel.
     func hotkeyChord() {
+        // Ein Kürzel nach dem Stopp-Wunsch darf das fertige Diktat nicht verwerfen.
+        guard pendingStop == nil else { return }
         resolveDeferredBlockedStart(warn: false)   // Tastenkürzel statt Diktat: der blockierte Start bleibt still
         if mode != .toggleOnly, pressStartedRecording, state == .starting || state == .recording,
            CACurrentMediaTime() - startRequested < Self.chordWindow {
@@ -326,18 +338,33 @@ final class DictationController {
         pendingDuck = nil
     }
 
+    private func stopAudio() -> AudioCapture.Result {
+        pendingStop?.timer.cancel()
+        pendingStop = nil
+        pressStartedRecording = false
+        pressShouldStop = false
+        cancelPendingDuck()
+        let result = audio.stop()
+        media.restore()
+        return result
+    }
+
+    private func recordingTarget() -> PasteService.Target? {
+        if let pendingStop { return pendingStop.target }
+        return restricted ? nil : PasteService.captureTarget()
+    }
+
     /// Die Aufnahme ist nicht mehr zu retten (Mikrofon abgezogen, Engine startet nicht neu, Wächter gibt auf). Was bis
     /// dahin gesprochen wurde, geht nicht verloren: es wird wie beim normalen Stopp geprüft und transkribiert.
     private func recordingFailed(_ message: String) {
-        cancelPendingDuck()
         guard state == .starting || state == .recording else { return }
         let wasLive = state == .recording
-        let result = audio.stop()
-        media.restore()
+        let target = recordingTarget()
+        let result = stopAudio()
         NSLog("Superbubble: Aufnahme abgebrochen: \(message)")
         // Kam nie ein Audiopuffer an, war das Mikrofon nicht getrennt, sondern von Anfang an ohne Signal.
         let problem = wasLive ? MicrophoneProblem.lost : deadSignalProblem()
-        if wasLive, rescueSpeech(result, problem: problem) { return }
+        if wasLive, rescueSpeech(result, problem: problem, target: target) { return }
         setIdle(error: problem.menuMessage())
         onMicrophoneWarning?(problem, false)
     }
@@ -350,7 +377,13 @@ final class DictationController {
     ///   nur vorläufig warnen. Kommt wieder ein Signal, hebt `microphoneSignalRecovered()` die Warnung auf.
     private func microphoneWentSilent() {
         guard state == .starting || state == .recording else { return }
-        guard case .blocked(let problem) = microphonePreflight() else {
+        let problem: MicrophoneProblem
+        if case .blocked(let blocked) = microphonePreflight() {
+            problem = blocked
+        } else if pendingStop != nil {
+            // Der Stopp ist schon angefordert. Keine vorläufige Warnung mehr abwarten.
+            problem = .noSignal
+        } else {
             guard !silenceWarningActive else { return }
             silenceWarningActive = true
             if lastError == nil { lastError = MicrophoneProblem.noSignal.menuMessage() }   // ein Engine-Fehler bleibt stehen
@@ -358,11 +391,10 @@ final class DictationController {
             changed()
             return
         }
-        cancelPendingDuck()
         let wasLive = state == .recording
-        let result = audio.stop()
-        media.restore()
-        if wasLive, rescueSpeech(result, problem: problem) { return }
+        let target = recordingTarget()
+        let result = stopAudio()
+        if wasLive, rescueSpeech(result, problem: problem, target: target) { return }
         setIdle(error: problem.menuMessage())
         onMicrophoneWarning?(problem, false)
     }
@@ -385,12 +417,12 @@ final class DictationController {
 
     /// Rettet bereits Gesprochenes nach einem Mikrofonausfall mit derselben Sprach-Prüfung wie beim normalen Stopp.
     /// true = erledigt (Transkription läuft oder das Speichern ist gescheitert und gemeldet), false = keine verwertbare Sprache.
-    private func rescueSpeech(_ result: AudioCapture.Result, problem: MicrophoneProblem) -> Bool {
+    private func rescueSpeech(_ result: AudioCapture.Result, problem: MicrophoneProblem, target: PasteService.Target?) -> Bool {
         lastStartLatencyMs = result.startLatencyMs
         let duration = CACurrentMediaTime() - recordingStart
         guard case .speech(let midPeak) = Self.speechCheck(samples: result.samples16k, duration: duration) else { return false }
         let message = problem.menuMessage(savedSpeech: true)
-        let started = saveAndTranscribe(result, midPeak: midPeak, duration: duration) {
+        let started = saveAndTranscribe(result, midPeak: midPeak, duration: duration, target: target) {
             self.lastInfo = message
             self.onMicrophoneWarning?(problem, true)
         }
@@ -399,30 +431,41 @@ final class DictationController {
     }
 
     func cancelRecording(silent: Bool) {
-        cancelPendingDuck()
         guard state == .starting || state == .recording else { return }
-        _ = audio.stop()
-        media.restore()
+        _ = stopAudio()
         if !silent { sounds.play(.cancel) }
         setIdle(info: silent ? nil : L10n.t("Aufnahme abgebrochen"))
     }
 
     /// Rechner geht schlafen o. Ä.: laufende Aufnahme verwerfen, laufende Transkription weiterlaufen lassen.
     func systemInterrupted() {
-        cancelPendingDuck()
-        defer { media.restore() }
         if state == .starting || state == .recording {
-            _ = audio.stop()
+            _ = stopAudio()
             setIdle(info: L10n.t("Aufnahme wegen Ruhezustand verworfen"))
+        } else {
+            media.restore()
         }
     }
 
     private func stopRecordingAndTranscribe() {
-        cancelPendingDuck()
-        guard state == .starting || state == .recording else { return }
+        guard pendingStop == nil, state == .starting || state == .recording else { return }
+        cancelPendingDuck()   // Aktives Ducking bleibt bis zum Audiostopp bestehen.
+        let target = recordingTarget()
+        guard state == .recording, stopTailDelay > 0 else {
+            finishRecording(target: target)
+            return
+        }
+        let timer = DispatchWorkItem { [weak self] in
+            guard let self, let stop = self.pendingStop, self.state == .recording else { return }
+            self.finishRecording(target: stop.target)
+        }
+        pendingStop = (timer, target)
+        DispatchQueue.main.asyncAfter(deadline: .now() + stopTailDelay, execute: timer)
+    }
+
+    private func finishRecording(target: PasteService.Target?) {
         let wasLive = state == .recording
-        let result = audio.stop()
-        media.restore()
+        let result = stopAudio()
         lastStartLatencyMs = result.startLatencyMs
         guard wasLive else {
             setIdle(info: L10n.t("Das Mikrofon war noch nicht bereit. Nichts aufgenommen."))
@@ -447,8 +490,8 @@ final class DictationController {
             setIdle(info: L10n.t("Keine Sprache erkannt. Nichts transkribiert."))
             return
         }
-        sounds.play(.done)
-        saveAndTranscribe(result, midPeak: midPeak, duration: duration)
+        playDoneSound()
+        saveAndTranscribe(result, midPeak: midPeak, duration: duration, target: target)
     }
 
     /// Ergebnis der Sprach-Prüfung einer Aufnahme (Schwellen wie im Original).
@@ -484,7 +527,8 @@ final class DictationController {
     /// Aufnahme sicher auf der Platte liegt, unmittelbar vor dem Wechsel nach `transcribing`.
     /// false = die Aufnahme konnte nicht gespeichert werden (Zustand `idle`, `lastError` gesetzt).
     @discardableResult
-    private func saveAndTranscribe(_ result: AudioCapture.Result, midPeak: Int32, duration: Double, announce: (() -> Void)? = nil) -> Bool {
+    private func saveAndTranscribe(_ result: AudioCapture.Result, midPeak: Int32, duration: Double, target: PasteService.Target?,
+                                   announce: (() -> Void)? = nil) -> Bool {
         var samples = result.samples16k
         if midPeak < 12000 {
             let gain = min(5.0, 16000.0 / Double(midPeak))
@@ -494,15 +538,14 @@ final class DictationController {
         }
         let id = "\(Int(Date().timeIntervalSince1970 * 1000))"
         let wavURL = history.newRecordingURL(id: id)
+        // Sprachprüfung und Schrei-Fenster beziehen sich ausschließlich auf die Aufnahme.
+        let shout = shoutUppercaseEnabled() ? result.shoutIntervals : []
+        samples.append(contentsOf: repeatElement(0, count: Self.trailingSilenceSamples))
         guard AudioCapture.writeWAV(samples: samples, sampleRate: 16000, to: wavURL) else {
             setIdle(error: L10n.t("Die Aufnahme konnte nicht gespeichert werden"))
             return false
         }
         announce?()
-        // Ziel JETZT merken: dort war der Nutzer, als er fertig gesprochen hat. Gesperrte Testläufe haben nie ein Ziel.
-        let target = restricted ? nil : PasteService.captureTarget()
-        // Schrei-Fenster aus der Live-Aufnahme (vor der Verstärkung der WAV gemessen, wie die Figur sie gesehen hat).
-        let shout = shoutUppercaseEnabled() ? result.shoutIntervals : []
         transcribe(wavURL: wavURL, id: id, duration: duration, midPeak: midPeak, target: target, existingEntry: false, shout: shout)
         return true
     }
@@ -662,14 +705,19 @@ final class DictationController {
     }
 
     deinit {
+        pendingStop?.timer.cancel()
         cancelPendingDuck()
         media.restore()
     }
 
     func shutdown() {
-        cancelPendingDuck()
-        media.restore()
-        if audio.isRunning { _ = audio.stop() }
+        resolveDeferredBlockedStart(warn: false)
+        if state == .starting || state == .recording {
+            cancelRecording(silent: true)
+        } else {
+            media.restore()
+            if audio.isRunning { _ = audio.stop() }
+        }
         whisper.shutdown()
     }
 }

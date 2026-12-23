@@ -275,6 +275,26 @@ final class AudioCapture {
             guard count > 0, let outPtr = outBuf.int16ChannelData?[0] else { return [] }
             return Array(UnsafeBufferPointer(start: outPtr, count: count))
         }
+
+        /// Erst am Ende des Streams darf der Filter seine gepufferten Samples ausgeben.
+        func flush() -> [Int16] {
+            guard let buffer = AVAudioPCMBuffer(pcmFormat: outputFormat, frameCapacity: 4096) else { return [] }
+            var tail: [Int16] = []
+            // Auch bei unerwartet fortlaufender Ausgabe die Sperre nur begrenzt halten.
+            for _ in 0..<8 {
+                buffer.frameLength = 0
+                var error: NSError?
+                let status = converter.convert(to: buffer, error: &error) { _, inputStatus in
+                    inputStatus.pointee = .endOfStream
+                    return nil
+                }
+                guard error == nil, status != .error, buffer.frameLength > 0,
+                      let data = buffer.int16ChannelData?[0] else { break }
+                tail.append(contentsOf: UnsafeBufferPointer(start: data, count: Int(buffer.frameLength)))
+                if status == .endOfStream { break }
+            }
+            return tail
+        }
     }
 
     static let maxRestarts = 3
@@ -338,6 +358,8 @@ final class AudioCapture {
     var onSignalRecovered: (() -> Void)?
     /// Nur für Prüfwerkzeuge: ersetzt in `start()` das Öffnen der Audio-Engine (kein Gerät, kein Wächter). Im Betrieb nil.
     var startOverrideForTest: (() throws -> Void)?
+    /// Beobachtet im gerätelosen Test den abgeschlossenen Stopp.
+    var onStopForTest: (() -> Void)?
     /// Für die nächste Aufnahme den Systemstandard statt des gewählten Mikrofons nehmen. Setzt der Diktier-Ablauf vor
     /// jedem `start()` aus dem Ergebnis der Prüfung (`MicrophonePreflight.ok(fallbackFrom:)`).
     var preferSystemDefault = false
@@ -457,6 +479,7 @@ final class AudioCapture {
         freeVoice.reset()
         resetDeadSignal()
         lock.unlock()
+        onStopForTest?()
         return result
     }
 
@@ -528,6 +551,7 @@ final class AudioCapture {
         }
         engine = nil
         lock.lock()
+        if let tail = resampler?.flush() { samples.append(contentsOf: tail) }
         resampler = nil
         lock.unlock()
     }
