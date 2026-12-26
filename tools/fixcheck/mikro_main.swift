@@ -928,6 +928,74 @@ do {
     r.close()
 }
 
+// Das Ereignispaar trägt die echte Tastendauer. Der Main-Thread verarbeitet das Loslassen erst später.
+for custom in [false, true] {
+    let name = custom ? "F5" : "⌘ rechts"
+    let r = Rig("automatik-main-thread-\(custom)")
+    defer { r.close() }
+    r.ctrl.mode = .automatic
+    let hk = HotkeyMonitor(key: .rightCommand)
+    let keyCode: UInt16 = custom ? 96 : UInt16(hk.key.rawValue)
+    if custom { hk.custom = CustomShortcut(keyCode: keyCode, modifiers: 0) }
+
+    var releases: [Double] = []
+    hk.onPress = { [unowned hk] in r.ctrl.hotkeyPressed(modifierOnly: hk.isModifierOnly) }
+    hk.onRelease = { held, chord in
+        releases.append(held)
+        r.ctrl.hotkeyReleased(heldSeconds: held, chord: chord)
+    }
+
+    let t0 = CACurrentMediaTime()
+    let expected = custom ? 0.110 : 0.104
+    let downFlags: NSEvent.ModifierFlags = custom ? [] : [.command, .init(rawValue: hk.key.deviceMask)]
+    let down = NSEvent.keyEvent(with: custom ? .keyDown : .flagsChanged, location: .zero, modifierFlags: downFlags,
+                                timestamp: t0, windowNumber: 0, context: nil,
+                                characters: "", charactersIgnoringModifiers: "", isARepeat: false, keyCode: keyCode)!
+    let up = NSEvent.keyEvent(with: custom ? .keyUp : .flagsChanged, location: .zero, modifierFlags: [],
+                              timestamp: t0 + expected, windowNumber: 0, context: nil,
+                              characters: "", charactersIgnoringModifiers: "", isARepeat: false, keyCode: keyCode)!
+    _ = hk.handle(down)
+    let started = r.ctrl.state == .starting && r.audioStarts == 1
+    let beforeSleep = CACurrentMediaTime()
+    Thread.sleep(forTimeInterval: 0.50)
+    let blocked = CACurrentMediaTime() - beforeSleep
+    _ = hk.handle(up)
+    let held = releases.first ?? -1
+    let detail = String(format: "Haltedauer %.3f s, Main-Thread-Pause %.3f s", held, blocked)
+    check("\(name): Kurztipp behält seine Ereignisdauer trotz Main-Thread-Pause",
+          Thread.isMainThread && blocked >= 0.50 && releases.count == 1 && abs(held - expected) < 0.001, detail)
+    r.ctrl.audio.onFirstBuffer?()
+    check("\(name): Kurztipp löst im Automatikmodus keinen Aufnahmestopp aus",
+          started && releases.count == 1 && !DictationMode.automatic.stopsOnRelease(duration: held)
+          && r.ctrl.state == .recording && r.events.isEmpty, "Zustand: \(r.ctrl.state.rawValue)")
+}
+
+do {
+    let base: CGEventTimestamp = 80_000_000_000
+    let down = HotkeyMonitor.cgEventTimestamp(base)
+    let up104 = HotkeyMonitor.cgEventTimestamp(base + 104_000_000)
+    let up149 = HotkeyMonitor.cgEventTimestamp(base + 149_000_000)
+    check("CGEvent: Nanosekunden ergeben 104 und 149 ms Haltedauer",
+          abs(up104 - down - 0.104) < 1e-9 && abs(up149 - down - 0.149) < 1e-9)
+    check("CGEvent: Zeitstempel null nutzt die Ausweichuhr",
+          HotkeyMonitor.cgEventTimestamp(0, fallback: { 42 }) == 42)
+    check("NSEvent: ungültige Zeitstempel nutzen die Ausweichuhr",
+          [0.0, -1, .nan, .infinity].allSatisfy {
+              HotkeyMonitor.eventTimestamp(seconds: $0, fallback: { 42 }) == 42
+          })
+
+    let hk = HotkeyMonitor(key: .rightCommand)
+    var releases: [Double] = []
+    hk.onRelease = { held, _ in releases.append(held) }
+    hk.handle(isFlagsChanged: true, keyCode: 54, flagsRaw: hk.key.deviceMask, isRepeat: false, now: up104)
+    hk.handle(isFlagsChanged: true, keyCode: 54, flagsRaw: 0, isRepeat: false, now: down)
+    hk.custom = CustomShortcut(keyCode: 96, modifiers: 0)
+    _ = hk.handleCustom(code: 96, flags: 0, down: true, repeated: false, now: up149)
+    _ = hk.handleCustom(code: 96, flags: 0, down: false, repeated: false, now: down)
+    check("Absteigende Ereigniszeit ergibt bei Modifikatortaste und eigenem Kürzel null Haltedauer",
+          releases == [0, 0])
+}
+
 for mode in [DictationMode.holdOnly, .automatic, .toggleOnly] {
     let r = Rig("nachlauf-\(mode)", stopTailDelay: 0.08)
     r.ctrl.mode = mode
@@ -1185,25 +1253,59 @@ do {
 }
 
 do {
-    // Regression Absturz beim Stoppen (20.12.2026, EXC_BAD_ACCESS in AUHAL::AUIOProc): `removeTap` auf einer noch laufenden
-    // Engine löscht den Input-Callback, während der IO-Thread läuft. In `stopEngine()` muss `stop()` deshalb vor `removeTap` stehen.
-    // Geprüft am Quelltext, weil dafür weder Mikrofon noch Engine laufen dürfen. Nur der Rumpf von `stopEngine()` zählt.
+    // Regression Absturz beim Stoppen (20.12.2026, EXC_BAD_ACCESS in AUHAL::AUIOProc): Wird der Input-Callback abgebaut, während
+    // der IO-Thread noch läuft, stürzt die App ab. Die Aufnahme läuft über eine eigene AUHAL-Unit statt über `removeTap` einer
+    // Engine; dieselbe Reihenfolge gilt dort in `shutDownUnit()`: erst anhalten, dann abbauen.
+    // Geprüft am Quelltext, weil dafür weder Mikrofon noch Unit laufen dürfen. Gezählt wird je nur der Rumpf der Funktion.
     let sources = URL(fileURLWithPath: arguments[2]).deletingLastPathComponent().appendingPathComponent("Sources")
     let capture = (try? String(contentsOf: sources.appendingPathComponent("AudioCapture.swift"), encoding: .utf8)) ?? ""
-    var body = ""
-    if let start = capture.range(of: "private func stopEngine() {") {
+    func body(_ signature: String) -> String {
+        guard let start = capture.range(of: signature + " {") else { return "" }
         var depth = 1, idx = start.upperBound
         while idx < capture.endIndex && depth > 0 {
             if capture[idx] == "{" { depth += 1 } else if capture[idx] == "}" { depth -= 1 }
             idx = capture.index(after: idx)
         }
-        body = String(capture[start.upperBound..<idx])
+        return String(capture[start.upperBound..<idx])
     }
-    let stopAt = body.range(of: "e.stop()"), tapAt = body.range(of: "removeTap(onBus: 0)")
-    check("AudioCapture.stopEngine: Rumpf gefunden, genau ein stop() und ein removeTap",
-          !body.isEmpty && body.components(separatedBy: "e.stop()").count == 2 && body.components(separatedBy: "removeTap(onBus: 0)").count == 2)
-    check("AudioCapture.stopEngine: stop() steht vor removeTap (sonst Absturz im CoreAudio-IO-Thread)",
-          stopAt != nil && tapAt != nil && stopAt!.lowerBound < tapAt!.lowerBound)
+    /// Jeder Schritt steht genau einmal im Rumpf, in dieser Reihenfolge.
+    func ordered(_ text: String, _ steps: [String]) -> Bool {
+        let at = steps.compactMap { text.range(of: $0)?.lowerBound }
+        return at.count == steps.count && at == at.sorted() && steps.allSatisfy { text.components(separatedBy: $0).count == 2 }
+    }
+    let teardown = ["AudioOutputUnitStop(unit)", "AudioUnitUninitialize(unit)", "AudioComponentInstanceDispose(unit)"]
+    check("MicrophoneInput.shutDownUnit: anhalten vor dem Abbau von Callback und Unit (sonst Absturz im CoreAudio-IO-Thread)",
+          ordered(body("private func shutDownUnit()"), teardown))
+    check("Angehalten wird die Unit nur dort",
+          capture.components(separatedBy: "AudioOutputUnitStop(").count == 2 && capture.components(separatedBy: "AudioUnitUninitialize(").count == 2)
+    check("MicrophoneInput.stop: erst anhalten, dann den Rest übergeben, dann den Empfänger lösen",
+          ordered(body("func stop()"), ["shutDownUnit()", "deliver(all: true)", "handler = nil"]))
+    check("AudioCapture.stopEngine: genau ein stop(), danach erst der Filterrest",
+          ordered(body("private func stopEngine()"), ["input?.stop()", "resampler?.flush()"]))
+    // Regression Bluetooth-Knacken (25.12.2026): Eine AVAudioEngine öffnet zum Mikrofon immer auch das Standard-Ausgabegerät.
+    check("Aufnahme ohne AVAudioEngine, Ausgang der Unit ausgeschaltet",
+          !capture.contains("AVAudioEngine(") && !capture.contains(".inputNode")
+          && capture.contains("kAudioOutputUnitProperty_EnableIO, kAudioUnitScope_Output, 0, UInt32(0)"))
+    // Regression Listener-Leck (25.12.2026): CoreAudio gab als Block angemeldete Beobachter trotz `noErr` nie frei.
+    let calls = capture.components(separatedBy: .newlines).filter { !$0.trimmingCharacters(in: .whitespaces).hasPrefix("//") }.joined(separator: "\n")
+    check("Geräte-Beobachter: An- und Abmeldung mit derselben C-Funktion und Nummer, nie als Block",
+          !calls.contains("PropertyListenerBlock")
+          && calls.contains("AudioObjectAddPropertyListener(object, &address, Self.listener, UnsafeMutableRawPointer(bitPattern: number))")
+          && calls.contains("AudioObjectRemovePropertyListener(entry.object, &entry.address, Self.listener, UnsafeMutableRawPointer(bitPattern: number))"))
+    // Echte Anmeldung am Systemobjekt, ohne ein Gerät zu öffnen oder zu ändern.
+    final class Marker { static var alive = 0; init() { Self.alive += 1 }; deinit { Self.alive -= 1 } }
+    let before = AudioPropertyObserver.activeCount
+    var registered = 0, activeDuring = 0
+    for _ in 0..<8 {
+        let marker = Marker()
+        let observer = AudioPropertyObserver { withExtendedLifetime(marker) {} }
+        for selector in [kAudioHardwarePropertyDefaultInputDevice, kAudioHardwarePropertyDefaultOutputDevice, kAudioHardwarePropertyDevices]
+        where observer.observe(AudioObjectID(kAudioObjectSystemObject), selector) { registered += 1 }
+        activeDuring += AudioPropertyObserver.activeCount - before
+        observer.removeAll()
+    }
+    check("Geräte-Beobachter: 8 Runden mit 24 Anmeldungen, danach ist jeder Empfänger freigegeben",
+          registered == 24 && activeDuring == 8 && AudioPropertyObserver.activeCount == before && Marker.alive == 0, "\(Marker.alive) übrig")
 }
 
 print("Mikro: \(checks) Prüfungen, \(failures) Fehler")

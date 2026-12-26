@@ -120,6 +120,16 @@ final class HotkeyMonitor {
 
     static let escapeKeyCode: UInt16 = 53
 
+    // AppKit liefert Sekunden, CoreGraphics Nanosekunden derselben monotonen Zeitbasis.
+    static func eventTimestamp(seconds: TimeInterval, fallback: () -> CFTimeInterval = CACurrentMediaTime) -> CFTimeInterval {
+        guard seconds.isFinite, seconds > 0 else { return fallback() }
+        return seconds
+    }
+
+    static func cgEventTimestamp(_ raw: CGEventTimestamp, fallback: () -> CFTimeInterval = CACurrentMediaTime) -> CFTimeInterval {
+        eventTimestamp(seconds: Double(raw) / 1_000_000_000.0, fallback: fallback)
+    }
+
     var key: Key { didSet { if key != oldValue { reset() } } }
     var custom: CustomShortcut? { didSet { reset(); reconcileTap() } }
     var label: String { custom?.label ?? key.label }
@@ -173,7 +183,8 @@ final class HotkeyMonitor {
             guard type == .keyDown || type == .keyUp else { return Unmanaged.passUnretained(event) }
             let code = UInt16(truncatingIfNeeded: event.getIntegerValueField(.keyboardEventKeycode))
             if monitor.handleCustom(code: code, flags: UInt(event.flags.rawValue), down: type == .keyDown,
-                                    repeated: event.getIntegerValueField(.keyboardEventAutorepeat) != 0, now: CACurrentMediaTime()) { return nil }
+                                    repeated: event.getIntegerValueField(.keyboardEventAutorepeat) != 0,
+                                    now: HotkeyMonitor.cgEventTimestamp(event.timestamp)) { return nil }
             guard code == HotkeyMonitor.escapeKeyCode else { return Unmanaged.passUnretained(event) }
             let consumed = monitor.handleEscape(flags: event.flags, down: type == .keyDown,
                                                 repeated: event.getIntegerValueField(.keyboardEventAutorepeat) != 0)
@@ -352,16 +363,16 @@ final class HotkeyMonitor {
         } else {
             guard isDown else { return false }
             isDown = false
-            onRelease?(now - downTime, false)
+            onRelease?(max(0, now - downTime), false)
         }
         return true
     }
 
-    private func handle(_ event: NSEvent) -> Bool {
+    func handle(_ event: NSEvent) -> Bool {
         if custom != nil && event.keyCode != Self.escapeKeyCode {
             guard !tapEnabled, event.type == .keyDown || event.type == .keyUp else { return false }
             return handleCustom(code: event.keyCode, flags: event.modifierFlags.rawValue, down: event.type == .keyDown,
-                                repeated: event.isARepeat, now: CACurrentMediaTime())
+                                repeated: event.isARepeat, now: Self.eventTimestamp(seconds: event.timestamp))
         }
         // Ein vom aktiven Tap durchgelassenes Escape bleibt auch im lokalen Fenster frei.
         if event.keyCode == Self.escapeKeyCode && tapEnabled { return false }
@@ -370,7 +381,7 @@ final class HotkeyMonitor {
             return handleEscape(flags: CGEventFlags(rawValue: UInt64(event.modifierFlags.rawValue)), down: false, repeated: false)
         }
         return handle(isFlagsChanged: event.type == .flagsChanged, keyCode: event.keyCode, flagsRaw: event.modifierFlags.rawValue,
-                      isRepeat: event.type == .keyDown && event.isARepeat, now: CACurrentMediaTime())
+                      isRepeat: event.type == .keyDown && event.isARepeat, now: Self.eventTimestamp(seconds: event.timestamp))
     }
 
     @discardableResult
@@ -400,7 +411,7 @@ final class HotkeyMonitor {
                     isDown = false
                     let wasSwallowed = swallowed
                     swallowed = false
-                    if !wasSwallowed && !skipReleaseAfterEscape { onRelease?(now - downTime, chord) }
+                    if !wasSwallowed && !skipReleaseAfterEscape { onRelease?(max(0, now - downTime), chord) }
                 }
             } else if HotkeyMonitor.isOptionKeyCode(keyCode)
                         && (optionHeldForMove || (optionDown && optionBelongsToMove?() == true)) {

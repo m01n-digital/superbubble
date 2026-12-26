@@ -53,6 +53,10 @@ final class DictationController {
     private let microphonePreflight: () -> MicrophonePreflight
     private let microphoneAuthorization: () -> AVAuthorizationStatus
     private let mediaDuckDelay: TimeInterval
+    /// Weg des gerade gespielten Starttons (nil = unbekannt).
+    private let startSoundRoute: () -> SoundEffects.PlaybackRoute?
+    /// Obergrenze für die gemeldete Geräte-Latenz beim Stummschalten nach dem Startton.
+    static let maxDuckLatency: TimeInterval = 0.35
     private var pendingDuck: DispatchWorkItem?
     let media: MediaDucking
     let restricted: Bool
@@ -90,13 +94,15 @@ final class DictationController {
          restricted: Bool = false, media: MediaDucking? = nil, pasteboard: NSPasteboard = .general,
          mediaDuckDelay: TimeInterval = SoundEffects.startDuration + 0.010, playStartSound: (() -> Bool)? = nil,
          microphonePreflight: (() -> MicrophonePreflight)? = nil, microphoneAuthorization: (() -> AVAuthorizationStatus)? = nil,
-         stopTailDelay: TimeInterval = 0.15, playDoneSound: (() -> Void)? = nil) {
+         stopTailDelay: TimeInterval = 0.15, playDoneSound: (() -> Void)? = nil,
+         startSoundRoute: (() -> SoundEffects.PlaybackRoute?)? = nil) {
         self.restricted = restricted
         self.media = media ?? MediaDucking(restricted: restricted)
         let sounds = SoundEffects(restricted: restricted)
         self.sounds = sounds
         self.playStartSound = playStartSound ?? { sounds.play(.start) }
         self.playDoneSound = playDoneSound ?? { sounds.play(.done) }
+        self.startSoundRoute = startSoundRoute ?? { sounds.lastRoute(.start) }
         self.stopTailDelay = stopTailDelay
         self.mediaDuckDelay = mediaDuckDelay
         let capture = audio
@@ -315,8 +321,10 @@ final class DictationController {
         guard state == .starting else { return }
         state = .recording
         recordingStart = CACurrentMediaTime()
+        // Vor dem Startton fragen: Er kann das Gerät selbst wecken, stummzuschalten ist nur, was schon lief.
+        let mediaPlaying = muteMediaEnabled() && media.isDefaultOutputRunning()
         let played = playStartSound()
-        if muteMediaEnabled() {
+        if mediaPlaying {
             if played {
                 let item = DispatchWorkItem { [weak self] in
                     guard let self else { return }
@@ -325,12 +333,19 @@ final class DictationController {
                     self.media.begin()
                 }
                 pendingDuck = item
-                DispatchQueue.main.asyncAfter(deadline: .now() + mediaDuckDelay, execute: item)
+                DispatchQueue.main.asyncAfter(deadline: .now() + startDuckDelay(), execute: item)
             } else {
                 media.begin()
             }
         }
         changed()
+    }
+
+    /// Wartezeit, bis der Startton wirklich verklungen ist. Läuft er über das Gerät, das gleich stumm wird, zählen dessen
+    /// Vorlauf und Latenz mit (Bluetooth: über 100 ms), sonst schnitte die Stummschaltung ihn ab.
+    private func startDuckDelay() -> TimeInterval {
+        guard mediaDuckDelay > 0, let route = startSoundRoute(), route.playsOnDefaultOutput else { return mediaDuckDelay }
+        return mediaDuckDelay + Double(route.leadingSilenceMs) / 1000 + min(Self.maxDuckLatency, media.defaultOutputLatencySeconds())
     }
 
     private func cancelPendingDuck() {

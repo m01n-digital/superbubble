@@ -334,6 +334,142 @@ for cue in SoundEffects.Cue.allCases {
     check("Deterministische Samples \(cue)", bytes == SoundEffects.wav(cue))
 }
 check("Sechs unterscheidbare Klänge (alle Cue-Fälle)", cues.count == 6 && SoundEffects.Cue.allCases.count == 6)
+
+// Bluetooth-Ausgabe: Leerlauf bleibt unberührt, der Startton klingt aus, Signaltöne wecken keinen ruhenden Lautsprecher.
+final class LiveOutput: MediaOutput {
+    var running = true, latency = 0.0
+    var muted: UInt32 = 0, level: Float32 = 0.5, hasMute = true
+    var writes: [String] = [], mutedAt: CFTimeInterval?
+    func defaultDevice() -> AudioDeviceID? { 96 }
+    func mute(_ device: AudioDeviceID) -> UInt32? { hasMute ? muted : nil }
+    func volume(_ device: AudioDeviceID) -> Float32? { level }
+    func setMute(_ value: UInt32, device: AudioDeviceID) -> Bool {
+        writes.append("mute \(value)"); muted = value
+        if value == 1 { mutedAt = CACurrentMediaTime() }
+        return true
+    }
+    func setVolume(_ value: Float32, device: AudioDeviceID) -> Bool { writes.append("volume \(value)"); level = value; return true }
+    func isRunningSomewhere(_ device: AudioDeviceID) -> Bool { running }
+    func isDefaultRunning() -> Bool { running }
+    func outputLatencySeconds(_ device: AudioDeviceID) -> TimeInterval { latency }
+}
+for hasMute in [true, false] {
+    let out = LiveOutput()
+    out.hasMute = hasMute; out.running = false
+    let duck = MediaDucking(restricted: false, backend: out)
+    duck.begin(); out.running = true; duck.restore()
+    check("Leerlauf: weder Mute noch Lautstärke geschrieben, restore() ohne Wirkung (Mute-Property \(hasMute))", out.writes.isEmpty)
+    duck.begin(); duck.restore()
+    check("Laufender Ton: stumm und zurück (Mute-Property \(hasMute))", out.writes == (hasMute ? ["mute 1", "mute 0"] : ["volume 0.0", "volume 0.5"]))
+}
+do {
+    let out = LiveOutput()
+    out.latency = 0.1
+    check("Auskunft über das Standardgerät, im Testlauf gesperrt",
+          MediaDucking(restricted: false, backend: out).isDefaultOutputRunning() && MediaDucking(restricted: false, backend: out).defaultOutputLatencySeconds() == 0.1
+          && !MediaDucking(restricted: true, backend: out).isDefaultOutputRunning() && MediaDucking(restricted: true, backend: out).defaultOutputID() == nil)
+    check("Latenz: 4920 + 512 Frames bei 44,1 kHz = 123,2 ms, ungültige Raten = 0",
+          abs(CoreAudioOutput.latencySeconds(frames: [4920, 0, 512, 0], sampleRate: 44100) - 0.12317) < 0.0001
+          && [0, -1, .nan, .infinity].allSatisfy { CoreAudioOutput.latencySeconds(frames: [512], sampleRate: $0) == 0 })
+}
+/// Startet eine Aufnahme mit laufender Main Queue. Ergebnis: Sekunden vom Startton bis zur Stummschaltung (nil = keine in 0,9 s).
+func duckAfterStart(_ out: LiveOutput, delay: TimeInterval, played: Bool = true, route: SoundEffects.PlaybackRoute?, onTone: @escaping () -> Void = {}) -> Double? {
+    var toneAt = 0.0
+    let dc = DictationController(whisper: WhisperService(modelPathProvider: { nil }, engineOverride: nil),
+        models: ModelStore(labSupportDir: root, devOverridePath: nil, defaults: MemoryDefaults()), history: HistoryStore(supportDir: root),
+        restricted: true, media: MediaDucking(restricted: false, backend: out), pasteboard: board, mediaDuckDelay: delay,
+        playStartSound: { toneAt = CACurrentMediaTime(); onTone(); return played }, stopTailDelay: 0, startSoundRoute: { route })
+    dc.muteMediaEnabled = { true }
+    dc.recordingDidStart()
+    dc.audio.onFirstBuffer?()
+    let end = Date(timeIntervalSinceNow: 0.9)
+    while out.mutedAt == nil && Date() < end { RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.002)) }
+    let result = out.mutedAt.map { $0 - toneAt }
+    dc.cancelRecording(silent: true)
+    return result
+}
+for (delay, played) in [(0.0, true), (0.02, true), (0.02, false)] {
+    let out = LiveOutput()
+    out.running = false
+    let muted = duckAfterStart(out, delay: delay, played: played, route: .defaultOutput(leadingSilenceMs: 120)) { out.running = true }
+    check("Erst der Startton weckt das stille Gerät (Wartezeit \(delay), gespielt \(played)): keine Stummschaltung", muted == nil && out.writes.isEmpty)
+}
+do {
+    func measured(_ route: SoundEffects.PlaybackRoute?, latency: Double = 0.123, played: Bool = true) -> Double {
+        let out = LiveOutput()
+        out.latency = latency
+        return duckAfterStart(out, delay: 0.05, played: played, route: route) ?? -1
+    }
+    let cases: [(String, Double, Double)] = [
+        ("Startton auf demselben Bluetooth-Gerät: Vorlauf 120 ms und Latenz 123 ms zählen mit", measured(.defaultOutput(leadingSilenceMs: 120)), 0.293),
+        ("Startton auf demselben Gerät ohne Vorlauf: nur die Latenz zählt mit", measured(.defaultOutput(leadingSilenceMs: 0)), 0.173),
+        ("Startton auf dem Systemton-Gerät: keine Bluetooth-Latenz", measured(.systemOutput(uid: "BuiltInSpeakerDevice")), 0.05),
+        ("Unsinnig hohe Latenz ist auf 0,35 s begrenzt", measured(.defaultOutput(leadingSilenceMs: 0), latency: 30), 0.40),
+        ("Kein Startton: sofort stumm", measured(.defaultOutput(leadingSilenceMs: 120), played: false), 0)
+    ]
+    // Nie zu früh; nach oben Luft für eine ausgelastete Main Queue.
+    for (label, got, expected) in cases { check("\(label) (\(Int(got * 1000)) ms, erwartet \(Int(expected * 1000)))", got >= expected - 0.001 && got < expected + 0.1) }
+}
+do {
+    typealias Facts = SoundEffects.OutputFacts
+    let bt = kAudioDeviceTransportTypeBluetooth, builtIn = kAudioDeviceTransportTypeBuiltIn
+    let desk = Facts(defaultID: 96, defaultTransport: bt, systemID: 89, systemTransport: builtIn, systemUID: "BuiltInSpeakerDevice", systemAlive: true, lidClosed: false)
+    func with(_ change: (inout Facts) -> Void) -> SoundEffects.PlaybackRoute { var f = desk; change(&f); return SoundEffects.resolveRoute(f) }
+    let system = SoundEffects.PlaybackRoute.systemOutput(uid: "BuiltInSpeakerDevice"), fallback = SoundEffects.PlaybackRoute.defaultOutput(leadingSilenceMs: 120)
+    let routes: [(String, SoundEffects.PlaybackRoute, SoundEffects.PlaybackRoute)] = [
+        ("Bluetooth, Deckel offen, eingebautes Systemton-Gerät", with { _ in }, system),
+        ("Bluetooth LE ebenso", with { $0.defaultTransport = kAudioDeviceTransportTypeBluetoothLE }, system),
+        ("Mac ohne Deckel", with { $0.lidClosed = nil }, system),
+        ("Bluetooth, Deckel zu, eingebautes Systemton-Gerät", with { $0.lidClosed = true }, fallback),
+        ("Bluetooth, Deckel zu, USB-Systemton-Gerät", with { $0.lidClosed = true; $0.systemTransport = kAudioDeviceTransportTypeUSB }, system),
+        ("Systemton-Gerät ist ebenfalls Bluetooth", with { $0.systemTransport = bt }, fallback),
+        ("Systemton-Gerät ist das Standardgerät", with { $0.systemID = 96 }, fallback),
+        ("Systemton-Gerät lebt nicht", with { $0.systemAlive = false }, fallback),
+        ("Systemton-Gerät ohne UID", with { $0.systemUID = nil }, fallback),
+        ("Kein Systemton-Gerät", with { $0.systemID = nil }, fallback),
+        ("Standardgerät ohne Bluetooth", with { $0.defaultTransport = builtIn }, .defaultOutput(leadingSilenceMs: 0)),
+        ("Bauart des Standardgeräts unbekannt", with { $0.defaultTransport = nil }, .defaultOutput(leadingSilenceMs: 0))
+    ]
+    for (label, got, expected) in routes { check("Tonweg: \(label) → \(expected)", got == expected) }
+    check("Tonweg: nur das Systemton-Gerät ist nicht das stummgeschaltete Gerät", !system.playsOnDefaultOutput && fallback.playsOnDefaultOutput)
+}
+for cue in SoundEffects.Cue.allCases {
+    let plain = SoundEffects.wav(cue), padded = SoundEffects.playbackWav(cue, leadingSilenceMs: 120)
+    let file = root.appendingPathComponent("vorlauf.wav")
+    try padded.write(to: file)
+    let pcm = AudioCapture.readWAV16(file) ?? []
+    func field(_ offset: Int) -> Int { padded.withUnsafeBytes { Int($0.loadUnaligned(fromByteOffset: offset, as: UInt32.self).littleEndian) } }
+    check("Vorlauf \(cue): 2880 Null-Samples, danach unveränderter Ton, gültige Größen",
+          padded.count == plain.count + 5760 && pcm.prefix(2880).allSatisfy { $0 == 0 } && padded.suffix(plain.count - 44) == plain.dropFirst(44)
+          && field(4) == padded.count - 8 && field(24) == 24000 && field(40) == padded.count - 44)
+    check("Ohne Vorlauf \(cue): exakt der bisherige Ton", SoundEffects.playbackWav(cue, leadingSilenceMs: 0) == plain && SoundEffects.playbackWav(cue, leadingSilenceMs: -5) == plain)
+}
+do {
+    // Töne nur vorbereiten, nie spielen.
+    let effects = SoundEffects(restricted: false)
+    let system = SoundEffects.PlaybackRoute.systemOutput(uid: "BuiltInSpeakerDevice"), bluetooth = SoundEffects.PlaybackRoute.defaultOutput(leadingSilenceMs: 120)
+    let first = effects.prepare(.done, route: system)
+    check("Gleicher Weg: derselbe Ton aus dem Zwischenspeicher, an das Systemton-Gerät gebunden",
+          first != nil && first === effects.prepare(.done, route: system) && first?.playbackDeviceIdentifier == "BuiltInSpeakerDevice" && effects.lastRoute(.done) == system)
+    let second = effects.prepare(.done, route: bluetooth)
+    check("Anderer Weg: neuer Ton ohne alte Gerätebindung, mit Vorlauf",
+          second != nil && second !== first && second?.playbackDeviceIdentifier == nil && effects.lastRoute(.done) == bluetooth
+          && abs((second?.duration ?? 0) - (first?.duration ?? 0) - 0.120) < 0.002)
+    var asked = 0
+    let locked = SoundEffects(restricted: true)
+    locked.currentRoute = { asked += 1; return bluetooth }
+    check("Testlauf: kein Ton, keine Geräteabfrage, kein vorbereiteter Ton", !locked.play(.done) && asked == 0 && locked.lastRoute(.done) == nil)
+}
+do {
+    // Nur Eigenschaften lesen, am echten System.
+    let live = CoreAudioOutput()
+    for (name, id) in [("Standard", live.defaultDevice()), ("Systemton", live.defaultSystemOutputDevice())] {
+        guard let id else { print("    \(name): kein Gerät"); continue }
+        print("    \(name): \(live.deviceUID(id) ?? "?"), lebt \(live.isAlive(id)), Bluetooth \(CoreAudioOutput.isBluetoothTransport(live.transportType(id))), aktiv \(live.isRunningSomewhere(id)), Latenz \(Int(live.outputLatencySeconds(id) * 1000)) ms")
+    }
+    print("    Tonweg jetzt: \(SoundEffects.liveRoute())")
+    check("Echte Latenz ist endlich und nicht negativ", live.defaultDevice().map { live.outputLatencySeconds($0).isFinite && live.outputLatencySeconds($0) >= 0 } ?? true)
+}
 let mic = MicrophoneDevice(id: 42, uid: "usb", name: "USB")
 var list = [mic], binds = 0, reads = 0, bindWorks = true
 func route(_ uid: String) -> MicrophoneDevice.Route {
