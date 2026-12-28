@@ -2166,7 +2166,8 @@ extension FreeStyleTest {
         AudioLevel(label: "Schreien", rms: 0.250, noise: false, band: 0.82...0.88)]
 
     /// Echter Audio-zu-Bild-Stufentest (Vorlage: Messprogramm des Cross-Model-Reviews 0.4.1): Grundton 140 Hz + 5 Obertöne
-    /// (bzw. weißes Rauschen RMS 0,010 für Flüstern) -> `AudioCapture.processForTest` (48 kHz, 1.024 Samples je Puffer) ->
+    /// (bzw. weißes Rauschen RMS 0,010 mit Silbenhülle für Flüstern; gleichmäßiges Rauschen gälte als Lüfter) ->
+    /// `AudioCapture.processForTest` (48 kHz, 1.024 Samples je Puffer) ->
     /// `FreeVoiceInput(freeVoiceSignals())` -> `FreeBubbleSim` (60 Hz) -> `renderFreeOffscreen` (Retina 2×). Je Pegel 2,5 s
     /// Vorlauf, dann 12 Frames über 1,6 s; Ø = Feret-Durchmesser (Alpha ≥ 50 %) / Feldseite, oberer Median (`sorted[count / 2]`).
     /// Liefert je Stil die Mediane [Stille, Flüstern, Normal, Laut, Schreien] und schreibt `pegel-vergleich.png`.
@@ -2196,7 +2197,9 @@ extension FreeStyleTest {
                     for j in 0..<1024 {
                         if level.noise {
                             noise = noise &* 1_664_525 &+ 1_013_904_223
-                            ch[j] = Float((Double(noise) / 4_294_967_296 * 2 - 1) * level.rms * 3.0.squareRoot())
+                            // Sanfte Silbenhülle ~4 Hz, 0,6…1, Effektivwert 0,834 -> Gesamtpegel bleibt `level.rms`
+                            let env = (0.6 + 0.4 * pow(abs(sin(Double(sampleIndex + j) / rate * 2 * .pi * 2.1)), 1.5)) / 0.834
+                            ch[j] = Float((Double(noise) / 4_294_967_296 * 2 - 1) * level.rms * 3.0.squareRoot() * env)
                         } else {
                             let t = Double(sampleIndex + j) / rate
                             var v = 0.0

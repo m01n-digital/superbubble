@@ -631,6 +631,8 @@ final class AudioCapture {
     // Freie 3D-Stile: eigener, additiver Stimm-Kanal (unter `lock`, siehe `FreeVoiceChannel`). Berührt keine bestehende Kennlinie.
     // Eine Instanz je Aufnahme-Objekt: FFT-Setups und Arbeitspuffer entstehen einmal, `reset()` leert sie bei start()/stop().
     private let freeVoice = FreeVoiceChannel()
+    // Gleichmäßiges Grundrauschen (Lüfter), nur für die Figur (unter `lock`, siehe `NoiseFloorTracker`).
+    private var noiseFloor = NoiseFloorTracker()
 
     /// Ab diesem Wert der Wut-Hüllkurve beginnt ein Schrei-Fenster (die Figur zeigt dort schon Schrei-Mund und Wut-Symbol);
     /// wie lange es offen bleibt, entscheidet `ShoutTracker`.
@@ -692,9 +694,10 @@ final class AudioCapture {
         return t * t * (3 - 2 * t)
     }
 
-    /// Ein Audiopuffer (Dauer `dt` s): aktualisiert `angerEnv` und `whisperEnv`. Nur unter `lock` aufrufen.
-    private func updateExpression(rms: Float, hfRatio: Float, dt: Float) {
-        guard rms.isFinite, hfRatio.isFinite, dt.isFinite, dt > 0 else { return }
+    /// Ein Audiopuffer (Dauer `dt` s): aktualisiert `angerEnv` (aus dem Rohpegel `rms`) und `whisperEnv` (aus `voice`, dem vom
+    /// Grundrauschen bereinigten Pegel). Nur unter `lock` aufrufen.
+    private func updateExpression(rms: Float, voice: Float, hfRatio: Float, dt: Float) {
+        guard rms.isFinite, voice.isFinite, hfRatio.isFinite, dt.isFinite, dt > 0 else { return }
         // Lautheit: schneller Anstieg, langsames Abklingen (ungeklemmt, damit Schreien nicht in der Sättigung verschwindet).
         let atk = 1 - expf(-dt / 0.035), rel = 1 - expf(-dt / 0.22)
         loudEnv += (rms - loudEnv) * (rms > loudEnv ? atk : rel)
@@ -709,11 +712,11 @@ final class AudioCapture {
         if angerEnv < 0.002 { angerEnv = 0 }
 
         // Flüstern: leise Aktivität füllt langsam, laute Spitzen leeren schnell, Pausen halten den Wert (Wortlücken).
-        if rms >= AudioCapture.whisperBreak {
+        if voice >= AudioCapture.whisperBreak {
             softHold = max(0, softHold - dt / 0.12)
-        } else if rms >= AudioCapture.whisperLow && rms <= AudioCapture.whisperHigh {
+        } else if voice >= AudioCapture.whisperLow && voice <= AudioCapture.whisperHigh {
             softHold = min(1, softHold + dt / 0.70 * (0.75 + 0.25 * sharp))
-        } else if rms > AudioCapture.whisperHigh {
+        } else if voice > AudioCapture.whisperHigh {
             softHold = max(0, softHold - dt / 0.45)
         } else {
             softHold = max(0, softHold - dt / 4.0)
@@ -735,6 +738,7 @@ final class AudioCapture {
         loudEnv = 0; loudHold = 0; angerEnv = 0; softHold = 0; whisperEnv = 0
         shoutTracker = ShoutTracker()
         freeVoice.reset()
+        noiseFloor = NoiseFloorTracker()
         resampleAccum = 0
         lastBufferTime = 0
         firstBufferLatencyMs = nil
@@ -769,6 +773,7 @@ final class AudioCapture {
         fastEnv = 0; slowEnv = 0; pitchTilt = 0
         loudEnv = 0; loudHold = 0; angerEnv = 0; softHold = 0; whisperEnv = 0
         freeVoice.reset()
+        noiseFloor = NoiseFloorTracker()
         resetDeadSignal()
         lock.unlock()
         onStopForTest?()
@@ -904,12 +909,6 @@ final class AudioCapture {
             }
         }
         let hfRatio = diffSum / (Float(frameLength) * max(rms, 0.0001))
-        let gated = max(0.0, rms - 0.003)
-        // LAB: leises Sprechen knapp über dem Noise-Gate sichtbar machen. Zur Original-Kennlinie kommt ein weicher Zuschlag,
-        // der erst ab RMS 0,0035 einsetzt (bis 0,006 voll), ab 0,022 wieder ausläuft und ab 0,040 null ist. Stille und
-        // Grundrauschen bis 0,0035 bleiben exakt wie bisher (bis 0,003 strikt 0), normales und lautes Sprechen unverändert.
-        let quietBoost = AudioCapture.quietBoost * AudioCapture.smooth(0.0035, 0.006, rms) * (1 - AudioCapture.smooth(0.022, 0.040, rms))
-        let norm = min(1.0, powf(gated * 24.0, 0.70) + quietBoost)
         let tilt = min(1.0, max(-1.0, (hfRatio - 0.35) * 1.8))
 
         // Tiefpassgefiltertes Resampling auf 16 kHz mono Int16 via AVAudioConverter (Fallback: nächster Nachbar).
@@ -920,10 +919,23 @@ final class AudioCapture {
         let isFirst = firstBufferLatencyMs == nil
         if isFirst { firstBufferLatencyMs = (now - startRequested) * 1000 }
         lastBufferTime = now
+        // Pegel für die Figur: ohne gleichmäßiges Lüfterrauschen. Im ruhigen Raum exakt `rms`. Aufnahme, Schrei-Erkennung und
+        // Stille-Überwachung arbeiten weiter mit dem Rohsignal.
+        let voice = noiseFloor.process(channelData, frameLength: frameLength, sampleRate: inSampleRate, rms: rms,
+                                       voiced: Float(freeVoice.signals.voiced))
+        // Der bisherige Leise-Anteil war Rauschen, kein Flüstern. Leiseres Grundrauschen kann ihn nicht aufgebaut haben:
+        // dann stammt er von der Stimme und bleibt über die Wortpause stehen.
+        if noiseFloor.justLocked && noiseFloor.level >= AudioCapture.whisperLow { softHold = 0 }
+        let gated = max(0.0, voice - 0.003)
+        // LAB: leises Sprechen knapp über dem Noise-Gate sichtbar machen. Zur Original-Kennlinie kommt ein weicher Zuschlag,
+        // der erst ab RMS 0,0035 einsetzt (bis 0,006 voll), ab 0,022 wieder ausläuft und ab 0,040 null ist. Stille und
+        // Grundrauschen bis 0,0035 bleiben exakt wie bisher (bis 0,003 strikt 0), normales und lautes Sprechen unverändert.
+        let quietBoost = AudioCapture.quietBoost * AudioCapture.smooth(0.0035, 0.006, voice) * (1 - AudioCapture.smooth(0.022, 0.040, voice))
+        let norm = min(1.0, powf(gated * 24.0, 0.70) + quietBoost)
         fastEnv = fastEnv * 0.45 + norm * 0.55
         slowEnv = slowEnv * 0.82 + norm * 0.18
         pitchTilt = pitchTilt * 0.7 + tilt * 0.3
-        updateExpression(rms: rms, hfRatio: hfRatio, dt: Float(Double(frameLength) / inSampleRate))
+        updateExpression(rms: rms, voice: voice, hfRatio: hfRatio, dt: Float(Double(frameLength) / inSampleRate))
         // Letzte Sicherung: ein nicht endlicher Zustand darf nie stehen bleiben.
         if !(fastEnv.isFinite && slowEnv.isFinite && pitchTilt.isFinite) { fastEnv = 0; slowEnv = 0; pitchTilt = 0 }
         // Totes Signal: digitale Stille am Stück über die Audio-Dauer zählen, jedes echte Signal setzt zurück und beendet
@@ -962,8 +974,8 @@ final class AudioCapture {
         samples.append(contentsOf: outChunk)
         // Schrei-Zeitachse: Zustand nach diesem Puffer gilt für sein Ende auf der 16-kHz-Achse.
         shoutTracker.feed(rms: rms, anger: angerEnv, end: Double(samples.count) / 16000.0, duration: Double(frameLength) / inSampleRate)
-        // Freie 3D-Stile (additiv, nach allen bestehenden Hüllkurven; liest nur rms und die Samples).
-        freeVoice.process(channelData, frameLength: frameLength, sampleRate: inSampleRate, rms: rms)
+        // Freie 3D-Stile (additiv, nach allen bestehenden Hüllkurven; liest nur den Figur-Pegel und die Samples).
+        freeVoice.process(channelData, frameLength: frameLength, sampleRate: inSampleRate, rms: voice)
         lock.unlock()
         if isFirst {
             DispatchQueue.main.async { [weak self] in
@@ -1252,6 +1264,148 @@ struct ShoutTracker {
         guard let since = openSince else { return closed }
         let end = endAfterVoice()
         return closed + [since...max(since, now.isFinite ? min(end, now) : end)]
+    }
+}
+
+// MARK: - Grundrauschen (Lüfter) für den Figur-Pegel
+
+/// Zieht gleichmäßiges Grundrauschen vom Pegel der Figur ab (nie von der Aufnahme). Zwei unabhängige Stufen:
+///
+/// 1. Rumpeln: das Lüfterrauschen am eingebauten Mikrofon liegt fast ganz unter 100 Hz und schwankt je Puffer um den Faktor
+///    3 bis 6, ist also am Pegelverlauf nicht von Silben zu unterscheiden. Sprache hat unter 60 Hz praktisch keine Energie:
+///    liegt dort dauerhaft Pegel, zählt für die Figur nur noch der Anteil oberhalb von 110 Hz. Greift nach ~0,1 s.
+/// 2. Breitbandiges Rauschen: bleibt der Pegel über 8 Blöcke (~0,34 s) nahezu konstant und ohne Stimmton, gilt er als
+///    Grundrauschen. Sprechen und Flüstern schwanken im Silbentakt deutlich stärker, gehaltene Vokale sind stimmhaft. Der Wert
+///    fällt schnell, sobald es leiser wird.
+///
+/// Bis `quietLevel` (ruhiger Raum) greift keine Stufe, das Ergebnis ist dann exakt `rms`.
+/// Nur skalare Werte und ein SIMD-Register, keine Speicheranforderung.
+struct NoiseFloorTracker {
+    /// Grundrauschen bis zu diesem Pegel bleibt ohne Wirkung; ab `fullLevel` wird es ganz abgezogen.
+    static let quietLevel: Float = 0.0025, fullLevel: Float = 0.0040
+    /// Gleichmäßiger Pegel oberhalb davon gilt nie als Grundrauschen (gehaltene Laute, laute Umgebung).
+    static let maxFloor: Float = 0.035
+    /// Größtes Verhältnis von lautestem zu leisestem Block, das noch als gleichmäßig gilt.
+    static let steadyRatio: Float = 1.25
+    /// Mittlere Stimmhaftigkeit (0…1), ab der ein gleichmäßiger Pegel als gehaltener Laut gilt.
+    static let voicedLimit: Float = 0.4
+    /// Abzug = Grundrauschen × Reserve (Schwankung des Rauschens von Puffer zu Puffer).
+    static let margin: Float = 1.35
+    static let blockSeconds: Float = 0.040
+    static let rumbleCut = 60.0, voiceCut = 110.0
+    /// Ausläufer tiefer Stimmen unterhalb von 60 Hz (Anteil an der Gesamtenergie), der nicht als Rumpeln zählt.
+    static let voiceLeak: Float = 0.02
+    /// Anteil des Rumpel-Pegels, der oberhalb von 110 Hz noch übrig bleibt.
+    static let rumbleRest: Float = 0.35
+
+    /// Erkanntes breitbandiges Grundrauschen (RMS), 0 = keines.
+    private(set) var level: Float = 0
+    /// Mit dem letzten Puffer wurde ein neues, deutlich höheres Grundrauschen erkannt.
+    private(set) var justLocked = false
+    private var rumblePower: Float = 0, voicedMean: Float = 0
+    private var blocks = SIMD8<Float>(repeating: 0)   // Energie (RMS²) der letzten Blöcke
+    private var blockIndex = 0, blockCount = 0
+    private var blockEnergy: Float = 0, blockTime: Float = 0
+    private var rate = 0.0
+    private var low1 = Biquad(), low2 = Biquad(), high1 = Biquad(), high2 = Biquad()
+
+    /// Filter zweiter Ordnung (transponierte Direktform II).
+    private struct Biquad {
+        var b0: Float = 0, b1: Float = 0, b2: Float = 0, a1: Float = 0, a2: Float = 0, z1: Float = 0, z2: Float = 0
+
+        init() {}
+        init(cut: Double, q: Double, highPass: Bool, rate: Double) {
+            let w = 2 * Double.pi * cut / rate, c = cos(w), alpha = sin(w) / (2 * q), a0 = 1 + alpha
+            let k = highPass ? 1 + c : 1 - c
+            b0 = Float(k / 2 / a0); b1 = Float((highPass ? -k : k) / a0); b2 = b0
+            a1 = Float(-2 * c / a0); a2 = Float((1 - alpha) / a0)
+        }
+        @inline(__always) mutating func run(_ x: Float) -> Float {
+            let y = b0 * x + z1
+            z1 = b1 * x - a1 * y + z2
+            z2 = b2 * x - a2 * y
+            return y
+        }
+        mutating func flush() {   // keine Subnormalen im Audio-Thread
+            if abs(z1) < 1e-15 { z1 = 0 }
+            if abs(z2) < 1e-15 { z2 = 0 }
+        }
+        var isFinite: Bool { z1.isFinite && z2.isFinite }
+    }
+
+    @inline(__always) private static func smooth(_ a: Float, _ b: Float, _ x: Float) -> Float {
+        let t = min(1, max(0, (x - a) / (b - a)))
+        return t * t * (3 - 2 * t)
+    }
+
+    /// Ein Puffer; liefert den vom Grundrauschen bereinigten Pegel (0…`rms`). `voiced`: Stimmhaftigkeit bis zum vorigen Puffer.
+    mutating func process(_ x: UnsafePointer<Float>, frameLength n: Int, sampleRate: Double, rms: Float, voiced: Float) -> Float {
+        justLocked = false
+        guard rms.isFinite, n > 0, sampleRate.isFinite, sampleRate > 4000 else { return rms }
+        if sampleRate != rate {
+            self = NoiseFloorTracker()
+            rate = sampleRate
+            // Butterworth 4. Ordnung aus zwei Stufen
+            low1 = Biquad(cut: Self.rumbleCut, q: 0.5412, highPass: false, rate: rate)
+            low2 = Biquad(cut: Self.rumbleCut, q: 1.3066, highPass: false, rate: rate)
+            high1 = Biquad(cut: Self.voiceCut, q: 0.5412, highPass: true, rate: rate)
+            high2 = Biquad(cut: Self.voiceCut, q: 1.3066, highPass: true, rate: rate)
+        }
+        var lowSum: Float = 0, highSum: Float = 0
+        for i in 0..<n {
+            let l = low2.run(low1.run(x[i])), h = high2.run(high1.run(x[i]))
+            lowSum += l * l; highSum += h * h
+        }
+        low1.flush(); low2.flush(); high1.flush(); high2.flush()
+        let dt = Float(Double(n) / sampleRate), lowPower = lowSum / Float(n), highRMS = min(rms, (highSum / Float(n)).squareRoot())
+
+        // Stufe 1: Rumpeln unter 60 Hz. Der wahre Wert liegt zwischen `lowPower - leak` und `lowPower` (Ausläufer der Stimme);
+        // die Schätzung bewegt sich nur, wenn sie außerhalb liegt, und bleibt so über laute Silben hinweg stehen.
+        let leak = Self.voiceLeak * rms * rms, target = min(max(rumblePower, max(0, lowPower - leak)), lowPower)
+        rumblePower += (target - rumblePower) * (1 - expf(-dt / (target > rumblePower ? 0.10 : 0.20)))
+        // Nur abziehen, wo das Rumpeln den Pegel überhaupt mitbestimmt: laute Sprache behält exakt ihren Pegel.
+        let rumble = rumblePower.squareRoot()
+        let rw = Self.smooth(Self.quietLevel, Self.fullLevel, rumble)
+            * Self.smooth(0.02 * rms * rms, 0.10 * rms * rms, max(rumblePower, lowPower))
+        let clean = rw > 0 ? rms + (highRMS - rms) * rw : rms
+
+        voicedMean += ((voiced.isFinite ? voiced : 0) - voicedMean) * (1 - expf(-dt / 0.15))
+
+        // Stufe 2: gleichmäßiger Pegel über 8 Blöcke. Digitale Stille (Anlauf des Mikrofons) zählt nicht.
+        if rms <= 1e-5 {
+            blockCount = 0; blockEnergy = 0; blockTime = 0
+        } else {
+            blockEnergy += clean * clean * dt; blockTime += dt
+            if blockTime >= Self.blockSeconds {
+                closeBlock(blockEnergy / blockTime, blockTime)
+                blockEnergy = 0; blockTime = 0
+            }
+        }
+        guard level.isFinite, rumblePower.isFinite, blockEnergy.isFinite, clean.isFinite,
+              low1.isFinite, low2.isFinite, high1.isFinite, high2.isFinite else {
+            self = NoiseFloorTracker()
+            return rms
+        }
+
+        let steady = Self.margin * level * Self.smooth(Self.quietLevel, Self.fullLevel, level), rest = Self.rumbleRest * rumble * rw
+        let cut = steady * steady + rest * rest
+        return cut > 0 ? max(0, clean * clean - cut).squareRoot() : clean
+    }
+
+    private mutating func closeBlock(_ power: Float, _ dt: Float) {
+        blocks[blockIndex] = power
+        blockIndex = (blockIndex + 1) % 8
+        blockCount = min(8, blockCount + 1)
+        let mean = (blocks.sum() / 8).squareRoot()
+        if blockCount == 8, mean <= Self.maxFloor, voicedMean < Self.voicedLimit,
+           blocks.max() <= blocks.min() * Self.steadyRatio * Self.steadyRatio {
+            justLocked = mean > Self.quietLevel && mean > level * 1.5
+            level = mean
+        } else {
+            let now = power.squareRoot()
+            // Deutlich leiser (Lüfter aus): zügig nachgeben. Kleine Unterschreitung (Schwankung in Sprechlücken): langsam.
+            if now < level { level += (now - level) * (1 - expf(-dt / (now < 0.6 * level ? 0.12 : 0.8))) }
+        }
     }
 }
 
