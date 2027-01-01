@@ -11,7 +11,12 @@ import AVFoundation
 //   K. Einrichtungsassistent (Schrittlogik, Überspringen, Fokus nach Freigaben, Sperre, Zero-Idle), Zweitstart, „Allgemein“
 // Aufruf: menucheck <Shaders.metal> <arbeitsordner> <Quellordner>
 let args = CommandLine.arguments
-let app = NSApplication.shared
+// Nur im Prüfprozess beide Einstellungen der macOS-Tastaturnavigation nachstellen.
+final class MenuTestApplication: NSApplication {
+    var keyboardNavigation: Bool?
+    override var isFullKeyboardAccessEnabled: Bool { keyboardNavigation ?? super.isFullKeyboardAccessEnabled }
+}
+let app = MenuTestApplication.shared
 app.setActivationPolicy(.prohibited)
 let work = URL(fileURLWithPath: args[2], isDirectory: true)
 try? FileManager.default.removeItem(at: work)
@@ -1759,6 +1764,7 @@ do {
     h.onPerform = { [weak w] a in
         switch a {
         case .color(let id): h.snap.colorId = id; w?.refresh()
+        case .figureStyle(let style): h.snap.figureStyle = style; w?.refresh()
         case .customColor(let c): h.snap.customColor = c; h.snap.colorId = CustomBubbleColor.colorId   // wie die App: kein Neuaufbau
         default: break
         }
@@ -1770,6 +1776,7 @@ do {
     let until = Date().addingTimeInterval(8)
     while (swatches(w).first { $0.isCustom }?.portrait == nil) && Date() < until { RunLoop.main.run(until: Date().addingTimeInterval(0.02)) }
     let sw = swatches(w), custom = sw.first { $0.isCustom }, cobalt = sw.first { $0.colorId == 1 }
+    let classic = allViews(w.windowForTest?.contentView).compactMap { $0 as? StyleTileView }.first { $0.style == .classic }
     check("7 Farbfelder, das letzte ist „Eigene Farbe“ mit Farbrad-Hinweis und Metal-Porträt (nach Hintergrund-Übersetzung)",
           sw.count == 7 && sw.last?.isCustom == true && custom?.portrait != nil && custom?.toolTip == "Eigene Farbe frei wählen (öffnet den Farbwähler)")
     custom?.onClick?(CustomBubbleColor.colorId)
@@ -1777,14 +1784,20 @@ do {
     check("Klick wählt Farb-ID 6 und öffnet den nativen Farbwähler (ohne Alpha, auf die aktuelle Wunschfarbe gesetzt)",
           h.received.last == .color(6) && w.colorPanelOpens == 1 && w.colorPanelTargetsUs && panel.isVisible && !panel.showsAlpha
           && CustomBubbleColor(color: panel.color) == .standard && w.previewController?.colorId == 6)
+    check("Fünf 3D-Kacheln verwenden den Ausschnitt aus 0.4.9",
+          FigureStyle.sculptedStyles.count == 5 && FigureStyle.sculptedStyles.allSatisfy { FlatMotif.thumbnailCrop($0) == 0.56 })
     // Ziehen im Farbwähler: 60 Zwischenwerte in einem Rutsch -> sofort einer, dann gedrosselt, der letzte kommt an
     let sentBefore = w.customColorsSentForTest, rendersBefore = engine?.portraitRenders ?? 0
+    let classicBeforeDrag = classic?.thumbnail
+    var classicKeptImage = classicBeforeDrag != nil
     var last = CustomBubbleColor.standard
     for k in 0..<60 {
         last = CustomBubbleColor(red: Double(k) / 59, green: 0.3, blue: 1 - Double(k) / 59)
         panel.color = last.nsColor
         w.colorPanelChanged(panel)
+        classicKeptImage = classicKeptImage && classic?.thumbnail === classicBeforeDrag
     }
+    check("Klassisch-Kachel behält beim Ziehen ihr Bild, bis die neue Miniatur vorliegt", classicKeptImage)
     let immediate = w.customColorsSentForTest - sentBefore
     RunLoop.main.run(until: Date().addingTimeInterval(0.4))
     let total = w.customColorsSentForTest - sentBefore, renders = (engine?.portraitRenders ?? 0) - rendersBefore
@@ -1793,15 +1806,61 @@ do {
     check("Porträt gedrosselt und gecacht: \(renders) Metal-Rendering(s) für 60 Zwischenwerte, nur das letzte bleibt gemerkt",
           renders >= 1 && renders <= 2 && engine?.portrait(colorId: 6, customColor: last) === custom?.portrait
           && (engine?.portraitRenders ?? 0) == rendersBefore + renders)
+    check("Klassisch-Kachel übernimmt die letzte Wunschfarbe mit eigenem Ausschnitt",
+          classic?.thumbnail != nil && classic?.thumbnail !== custom?.portrait
+          && classic?.thumbnail === engine?.cachedStyleThumbnail(.classic, colorId: 6, customColor: last))
     // Feste Farbe: Farbwähler lösen und schließen
+    let rendersBeforeCobalt = engine?.portraitRenders
     cobalt?.onClick?(1)
     check("Wechsel auf eine feste Farbe löst den Farbwähler (Ziel/Aktion) und schließt den von uns geöffneten",
           h.received.last == .color(1) && !w.colorPanelTargetsUs && !panel.isVisible)
+    check("Klassisch-Kachel wechselt sofort auf Kobalt aus dem Cache, ohne neuen Metal-Frame",
+          classic?.thumbnail != nil && classic?.thumbnail !== cobalt?.portrait
+          && classic?.thumbnail === engine?.cachedStyleThumbnail(.classic, colorId: 1, customColor: last)
+          && engine?.portraitRenders == rendersBeforeCobalt && w.styleThumbDiagnostics.mainRenders == 0)
+    let roundedHead = classic?.thumbnail.map { image in
+        let pixels = NSBitmapImageRep(cgImage: image)
+        func coveredWidth(at y: Int) -> Int {
+            (0..<pixels.pixelsWide).count { x in (pixels.colorAt(x: x, y: y)?.alphaComponent ?? 0) > 0.5 }
+        }
+        guard let crown = (0..<pixels.pixelsHigh).first(where: { coveredWidth(at: $0) > 0 }) else { return false }
+        let shoulder = min(crown + pixels.pixelsHigh / 8, pixels.pixelsHigh - 1)
+        return crown >= pixels.pixelsHigh / 24 && crown < pixels.pixelsHigh / 3
+            && coveredWidth(at: crown) < coveredWidth(at: shoulder) / 2
+            && coveredWidth(at: shoulder) > pixels.pixelsWide / 3
+    } ?? false
+    check("Klassisch-Kachel: vollständige Kopfrundung mit transparentem Abstand nach oben", roundedHead)
     // Noch einmal öffnen, dann das Fenster schließen
     custom?.onClick?(CustomBubbleColor.colorId)
     let reopened = panel.isVisible && w.colorPanelTargetsUs && w.colorPanelOpens == 2
     w.windowForTest?.close()
     check("Fenster schließen: Farbwähler gelöst und geschlossen (keine Zombie-Referenz)", reopened && !w.colorPanelTargetsUs && !panel.isVisible)
+    // Stilwechsel bei offenem Farbwähler. Echte AppKit-Aktionen, Daten nur im Test-Host.
+    w.prepareOffscreen(.appearance)
+    let tiles = allViews(w.windowForTest?.contentView).compactMap { $0 as? StyleTileView }
+    let fields = swatches(w)
+    fields.first(where: { $0.isCustom })?.onClick?(6)
+    var stylesOK = tiles.count == 8 && fields.count == 7 && panel.isVisible && w.colorPanelTargetsUs
+    let choice = h.snap.customColor
+    for style in FigureStyle.flatStyles + FigureStyle.sculptedStyles + [.classic] {
+        let pressed = tiles.first(where: { $0.style == style })?.accessibilityPerformPress() == true
+        let enabled = !style.hasOwnColors
+        let selected = tiles.filter { $0.isSelected }.map { $0.style }
+        let count = h.received.count
+        for field in fields {
+            if field.isEnabled != enabled || field.isAccessibilityEnabled() != enabled || field.acceptsFirstResponder != (enabled && app.isFullKeyboardAccessEnabled) { stylesOK = false }
+            if !enabled {
+                if field.accessibilityPerformPress() { stylesOK = false }
+                field.onClick?(field.colorId)
+            }
+        }
+        if !enabled { w.colorPanelChanged(panel) }
+        stylesOK = stylesOK && pressed && selected == [style] && !panel.isVisible && !w.colorPanelTargetsUs
+            && count == h.received.count && h.snap.colorId == 6 && h.snap.customColor == choice
+    }
+    check("Acht Kacheln wählbar, 2D sperrt alle sieben Farben samt Tastatur und Bedienungshilfen, löst den Farbwähler und erhält die Wunschfarbe", stylesOK)
+    check("Zurück zu Klassisch: Farbwahl wieder aktiv", fields.first(where: { $0.colorId == 1 })?.accessibilityPerformPress() == true && h.snap.colorId == 1)
+    w.windowForTest?.close()
     // Zweiter echter Empfänger desselben Farbwählers (eigene Konfiguration), Wiederherstellung und Fremdübernahme
     final class Receiver: NSObject { var hits = 0; @objc func took(_ s: Any?) { hits += 1 } }
     func panelTarget() -> AnyObject? { panel.perform(NSSelectorFromString("target"))?.takeUnretainedValue() }
@@ -1860,6 +1919,113 @@ do {
           "freigegeben \(gone == nil), Ziel \(panelTarget() === other), Aktion \(panelAction().map(NSStringFromSelector) ?? "nil"), Alpha \(panel.showsAlpha), stetig \(panel.isContinuous), sichtbar \(panel.isVisible)")
     panel.setTarget(nil); panel.setAction(nil); panel.showsAlpha = false; panel.isContinuous = true
 
+    // Erster direkter Aufruf darf weder Fokus noch Leertaste an das erste Farbfeld geben.
+    for navigation in [false, true] {
+        let testApp = app as! MenuTestApplication
+        testApp.keyboardNavigation = navigation
+        defer { testApp.keyboardNavigation = nil }
+        let host = FakeHost()
+        host.snap.colorId = 5
+        var system = SetupSystemActions.inert
+        system.orderFront = { $0.alphaValue = 0; $0.orderBack(nil) }
+        let settings = SettingsWindowController(host: host, models: modelsReady, dictionary: dict, locked: false,
+                                                accessibilityTrusted: { true }, microphoneStatus: { .authorized },
+                                                previewEngineFactory: { nil }, system: system)
+        host.onPerform = { [weak host, weak settings] action in
+            if case .color(let id) = action { host?.snap.colorId = id; settings?.refresh() }
+            return nil
+        }
+        settings.show(.appearance)
+        guard let win = settings.windowForTest, let fields = settings.swatchGridForTest?.swatches,
+              let lava = fields.first(where: { $0.colorId == 3 }) else {
+            check("Farbfelder beim Direktaufruf", false); continue
+        }
+        defer { win.close() }
+        RunLoop.main.run(until: Date().addingTimeInterval(0.08))
+        let initial = win.firstResponder
+        let space = NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: [], timestamp: 0,
+                                    windowNumber: win.windowNumber, context: nil, characters: " ",
+                                    charactersIgnoringModifiers: " ", isARepeat: false, keyCode: 49)!
+        if initial is ColorSwatchView { win.sendEvent(space) }
+        let mode = navigation ? "an" : "aus"
+        check("Tastaturnavigation \(mode): direkter Aufruf lässt Farbfelder und Himbeere in Ruhe",
+              !(initial is ColorSwatchView) && host.snap.colorId == 5 && win.isVisible,
+              "Fokus \(String(describing: initial.map { type(of: $0) }))")
+        let eligible = fields.allSatisfy { $0.acceptsFirstResponder == navigation && $0.canBecomeKeyView == navigation }
+        var reached = false
+        for _ in 0..<32 {
+            win.selectNextKeyView(nil)
+            if win.firstResponder is ColorSwatchView { reached = true; break }
+        }
+        check("Tastaturnavigation \(mode): Farbfelder nur bei eingeschalteter Navigation per Tab erreichbar",
+              eligible && reached == navigation, "Fokusberechtigung korrekt \(eligible), per Tab erreicht \(reached)")
+        if navigation {
+            let focus = win.makeFirstResponder(lava)
+            win.sendEvent(space)
+            check("Fokus mit nativer Ringmaske und Leertaste wählt Lava",
+                  focus && win.firstResponder === lava && lava.focusRingType == .exterior &&
+                  lava.focusRingMaskBounds.contains(lava.circleRect) && host.snap.colorId == 3)
+        } else {
+            win.makeFirstResponder(lava)
+            let refused = win.firstResponder !== lava
+            let pressed = lava.accessibilityPerformPress()
+            check("Tastaturnavigation aus: kein direkter Fokus, Bedienungshilfen können Lava wählen",
+                  refused && pressed && host.snap.colorId == 3, "Fokus abgelehnt \(refused), AXPress \(pressed)")
+        }
+        host.snap.figureStyle = .echo
+        settings.refresh()
+        check("Tastaturnavigation \(mode): 2D entfernt den Farbfokus und sperrt auch AXPress",
+              !(win.firstResponder is ColorSwatchView) && !lava.canBecomeKeyView && !lava.accessibilityPerformPress())
+        host.snap.figureStyle = .neonGel
+        settings.select(.general)
+        settings.select(.appearance)
+        var viaSidebar = false
+        for _ in 0..<32 {
+            win.selectNextKeyView(nil)
+            if win.firstResponder is ColorSwatchView { viaSidebar = true; break }
+        }
+        check("Tastaturnavigation \(mode): Tab nach Wechsel über die Seitenleiste", viaSidebar == navigation)
+    }
+
+    // Vollständiger Farbhinweis im offenen Fenster, auch nach erneutem Einblenden und Größenwechsel.
+    for lang in [AppLanguage.de, .en] {
+        L10n.select(lang)
+        let host = FakeHost()
+        let settings = SettingsWindowController(host: host, models: modelsReady, dictionary: dict, locked: false,
+                                                accessibilityTrusted: { true }, microphoneStatus: { .authorized }, previewEngineFactory: { nil })
+        host.onPerform = { [weak host, weak settings] action in
+            if case .figureStyle(let style) = action { host?.snap.figureStyle = style; settings?.refresh() }
+            return nil
+        }
+        settings.prepareOffscreen(.appearance)
+        guard let win = settings.windowForTest, let hint = settings.colorHintForTest else {
+            check("Farbhinweis vorhanden", false); continue
+        }
+        let tiles = allViews(win.contentView).compactMap { $0 as? StyleTileView }
+        win.orderFront(nil)
+        for width in [CGFloat(760), 700, 760] {
+            win.setContentSize(NSSize(width: width, height: 560))
+            for style in [FigureStyle.afterglow, .classic, .echo] {
+                let pressed = tiles.first(where: { $0.style == style })?.accessibilityPerformPress() == true
+                RunLoop.main.run(until: Date().addingTimeInterval(0.06))
+                win.contentView?.layoutSubtreeIfNeeded()
+                var fits = pressed && win.isVisible && hint.isHidden == !style.hasOwnColors
+                if style.hasOwnColors {
+                    hint.scrollToVisible(hint.bounds)
+                    win.contentView?.layoutSubtreeIfNeeded()
+                    let space = NSRect(x: 0, y: 0, width: hint.bounds.width, height: 1000)
+                    let required = hint.cell?.cellSize(forBounds: space).height ?? 1000
+                    let visible = hint.visibleRect.intersection(hint.bounds)
+                    fits = fits && hint.window === win && visible.height >= required && visible.width >= hint.bounds.width
+                        && hint.stringValue == L10n.t("Die 2D-Stile haben eigene Farben. Deine Farbwahl gilt wieder bei den anderen sechs Stilen.")
+                    print("  Hinweis \(lang.rawValue) \(width) \(style.rawValue) Fläche \(hint.bounds.size) sichtbar \(visible.size) benötigt \(required)")
+                }
+                check("Farbhinweis \(lang.rawValue) \(Int(width)) pt nach Wechsel zu \(style.rawValue) vollständig oder ausgeblendet", fits)
+            }
+        }
+        win.close()
+    }
+
     // 700 pt Mindestbreite und 760 pt Standard, DE und EN: alle 7 Felder samt Ring, Abzeichen und Beschriftung in der Karte
     var layoutReport: [String] = [], layoutOK = true
     for lang in [AppLanguage.de, .en] {
@@ -1871,6 +2037,19 @@ do {
             lw2.prepareOffscreen(.appearance)
             guard let win = lw2.windowForTest, let grid = lw2.swatchGridForTest, let card = grid.superview?.superview else { layoutOK = false; continue }
             for _ in 0..<3 { win.contentView?.layoutSubtreeIfNeeded() }
+            let tiles = allViews(win.contentView).compactMap { $0 as? StyleTileView }
+            let fits = tiles.allSatisfy { t in
+                let title = t.fittingFont(t.style.label, size: 12, weight: .semibold)
+                let sub = t.fittingFont(t.placementText, size: 10.5, weight: .regular)
+                let tw = (t.style.label as NSString).size(withAttributes: [.font: title]).width
+                let sw = (t.placementText as NSString).size(withAttributes: [.font: sub]).width
+                return max(tw, sw) <= t.bounds.width - 4 && t.bounds.contains(t.thumbRect)
+            }
+            let rows = Dictionary(grouping: tiles, by: { $0.frame.minY })
+            let fullGrid = rows.count == 2 && rows.values.allSatisfy { Set($0.map { $0.frame.minX }).count == 4 }
+            check("Stilraster \(lang.rawValue) \(Int(width)) pt: acht Kacheln in zwei vollen Reihen, alle Namen und Untertitel passen",
+                  tiles.count == 8 && fullGrid && fits,
+                  "Kachelbreite \(tiles.first?.bounds.width ?? 0)")
             let s7 = grid.swatches
             let cardRect = card.convert(card.bounds, to: nil), content = win.contentView!.bounds
             var why: [String] = []

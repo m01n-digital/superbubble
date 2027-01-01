@@ -14,12 +14,22 @@ enum FigureStyle: String, CaseIterable {
     case velvetStar = "samt-stern"
     case berryCluster = "beeren-cluster"
     case velvetFlower = "samt-blume"
+    case afterglow = "nachlicht"
+    case echo = "nachhall"
 
     static let standard: FigureStyle = .classic
-    /// Die 5 frei schwebenden Stile (Reihenfolge = Shader-Varianten 0...4).
-    static let freeStyles: [FigureStyle] = [.neonGel, .refraction, .velvetStar, .berryCluster, .velvetFlower]
+    /// Die 5 frei schwebenden 3D-Stile (Reihenfolge = Shader-Varianten 0...4).
+    static let sculptedStyles: [FigureStyle] = [.neonGel, .refraction, .velvetStar, .berryCluster, .velvetFlower]
+    /// Die beiden frei schwebenden 2D-Stile (Block SUPERBUBBLE_FLAT_PASS).
+    static let flatStyles: [FigureStyle] = [.afterglow, .echo]
+    /// Alle frei schwebenden Stile.
+    static let freeStyles: [FigureStyle] = sculptedStyles + flatStyles
 
     var isFreeFloating: Bool { self != .classic }
+    /// Flaches Lichtbild statt Metaball-Figur (`FlatMotif`, ein Pass, kein Bloom).
+    var isFlat: Bool { FigureStyle.flatStyles.contains(self) }
+    /// Feste, eigene Farben: die Farbwahl der App gilt hier nicht.
+    var hasOwnColors: Bool { isFlat }
     /// Braucht echte Hintergrund-Pixel (BackdropCapture) für die Lichtbrechung.
     var usesBackdropCapture: Bool { self == .refraction }
     var supportsBellyTray: Bool { self == .classic }
@@ -27,7 +37,7 @@ enum FigureStyle: String, CaseIterable {
     var hasFace: Bool { self == .classic || self == .velvetFlower }
 
     /// Variante im Shader `free_scene_fs` (0 Neon-Gel, 1 Lichtbrechung, 2 Samt-Stern, 3 Beeren-Cluster, 4 Samt-Blume);
-    /// `.classic` = -1 (läuft nie über den Free-Style-Pfad).
+    /// 6 und 8 für die flachen Stile (eigene Fragmentfunktionen `flat_…_fs`); `.classic` = -1 (läuft nie über den Free-Style-Pfad).
     var shaderVariantIndex: Int32 {
         switch self {
         case .classic: return -1
@@ -36,6 +46,8 @@ enum FigureStyle: String, CaseIterable {
         case .velvetStar: return 2
         case .berryCluster: return 3
         case .velvetFlower: return 4
+        case .afterglow: return 6
+        case .echo: return 8   // Fester Index für die Initialisierung der Simulation.
         }
     }
 
@@ -48,6 +60,8 @@ enum FigureStyle: String, CaseIterable {
         case .velvetStar: return ("Samt-Stern", "Velvet Star")
         case .berryCluster: return ("Beeren-Cluster", "Berry Cluster")
         case .velvetFlower: return ("Samt-Blume", "Velvet Flower")
+        case .afterglow: return ("Nachlicht", "Afterglow")
+        case .echo: return ("Nachhall", "Echo")
         }
     }
 
@@ -212,7 +226,7 @@ enum FreeBubblePalette {
 
     private static func template(_ style: FigureStyle) -> Template {
         switch style {
-        case .classic, .neonGel, .refraction:
+        case .classic, .neonGel, .refraction, .afterglow, .echo:   // flache Stile: unbenutzt
             // Prototyp 1 „Superbubble-Mix“: Grundfarbe, zwei Nachbarn (±45°), zwei Split-Komplemente (+135° / −138°).
             return Template(reference: hex(0xFF5A1F),
                             slots: [hex(0xFF5A1F), hex(0xF0377F), hex(0xFFCD1E), hex(0x0FD7B4), hex(0x3C7DFA)],
@@ -296,6 +310,8 @@ extension FigureStyle {
         case .velvetStar: return L10n.t("Samt-Stern")
         case .berryCluster: return L10n.t("Beeren-Cluster")
         case .velvetFlower: return L10n.t("Samt-Blume")
+        case .afterglow: return L10n.t("Nachlicht")
+        case .echo: return L10n.t("Nachhall")
         }
     }
     /// Kurze Lage-Angabe unter dem Namen.

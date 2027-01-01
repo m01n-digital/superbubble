@@ -1865,13 +1865,32 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, Settin
                             // Dasselbe bei der Mindestbreite 700 pt (Farbfelder brechen sauber auf 4 + 3 um).
                             renderOptikVariant(name: "einstellungen-figur-eigene-700-\(suffix).png", width: 700, { s in
                                 s.colorId = CustomBubbleColor.colorId; s.customColor = .standard
-                            }) { renderFreeStyles(then: done) }
+                            }) { renderFlatStyles(then: done) }
                         }
                     }
                 }
             }
             // Freie 3D-Stile (Etappe 2): Stilraster mit gewähltem freiem Stil, freie Position im Monitor-Bild, „Position zurücksetzen“,
             // Hinweis zu Bauch-Ablage/Rahmen-Schatten (3 wartende Dateien) und der ehrliche Lichtbrechungs-Status. Nur Abbildung.
+            func renderFlatStyles(then done: @escaping () -> Void) {
+                renderOptikVariant(name: "einstellungen-stil-2d-\(suffix).png", { s in
+                    s.figureStyle = .afterglow
+                    s.freePosition = FreePosition(x: 0.5, y: 0.5)
+                }) {
+                    renderOptikVariant(name: "einstellungen-stil-2d-700-\(suffix).png", width: 700, { s in
+                        s.figureStyle = .echo
+                        s.freePosition = FreePosition(x: 0.5, y: 0.5)
+                    }) {
+                        renderOptikVariant(name: "einstellungen-stil-klassisch-\(suffix).png", { s in
+                            s.figureStyle = .classic
+                        }) {
+                            renderOptikVariant(name: "einstellungen-stil-klassisch-700-\(suffix).png", width: 700, { s in
+                                s.figureStyle = .classic
+                            }) { renderFreeStyles(then: done) }
+                        }
+                    }
+                }
+            }
             func renderFreeStyles(then done: @escaping () -> Void) {
                 renderOptikVariant(name: "einstellungen-stil-frei-\(suffix).png", { s in
                     s.figureStyle = .velvetFlower; s.freePosition = FreePosition(x: 0.3, y: 0.62); s.bellyCount = 3
@@ -1927,6 +1946,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, Settin
                     guard let self = self else { return }
                     self.settingsWindow.refresh()
                     if let w = self.settingsWindow.windowForTest, let rep = WindowTest.render(w) {
+                        if name.hasPrefix("einstellungen-stil-2d-") {
+                            let hint = self.settingsWindow.colorHintForTest
+                            let width = hint?.bounds.width ?? 0
+                            let space = NSRect(x: 0, y: 0, width: width, height: 1000)
+                            let required = hint?.cell?.cellSize(forBounds: space).height ?? 1000
+                            let visible = hint.map { $0.visibleRect.intersection($0.bounds) } ?? .zero
+                            print("FENSTERTEST \(name) Farbhinweis sichtbar \(visible.height) pt, benötigt \(required) pt")
+                            if hint?.isHidden != false || width <= 0 || visible.width < width || visible.height < required {
+                                failures.append("Farbhinweis " + name)
+                            }
+                        }
                         if WindowTest.writePNG(rep, to: dir.appendingPathComponent(name), root: dir) { written.append(name) } else { failures.append(name) }
                     } else { failures.append(name) }
                     self.settingsWindow.snapshotOverride = nil

@@ -1013,7 +1013,7 @@ final class GrafikTest {
 
 // MARK: - Freie 3D-Stile: maschinelle Prüfung und Retina-Belegbögen (`--freistiltest --daten <tmp> --ausgabe <tmp>`)
 
-/// Rendert die 5 freien Stile offscreen mit dem echten BubbleRenderer (Metal, Retina 2×), prüft jedes Frame maschinell
+/// Rendert die sieben freien Stile offscreen mit dem echten BubbleRenderer (Metal, Retina 2×), prüft jedes Frame maschinell
 /// (0 NaN/Inf, vormultipliziert, 0 gedeckte Randpixel, nichtleer, Unterschied Stille → Sprechen → Schreien) und schreibt
 /// 5 Belegbögen plus `freistiltest-bericht.json` nach `--ausgabe`. Exit 0 = alles grün.
 enum FreeStyleTest {
@@ -1157,6 +1157,7 @@ enum FreeStyleTest {
         check("FreeFinalUniforms: 32 Byte", MemoryLayout<FreeFinalUniforms>.size == 32)
         guard compiled else { return finish(out) }
 
+        FlatStyleTest.run(renderer, out) { check($0, $1, $2) }
         sheetStyles(renderer, out)
         sheetMoods(renderer, out)
         sheetColors(renderer, out)
@@ -1259,14 +1260,23 @@ enum FreeStyleTest {
             "\(s.rawValue):\(s.isFreeFloating ? "F" : "-")\(s.usesBackdropCapture ? "B" : "-")\(s.supportsBellyTray ? "T" : "-")\(s.supportsBezelShadow ? "S" : "-")\(s.hasFace ? "G" : "-")\(s.shaderVariantIndex)"
         }.joined(separator: " ")
         let ok = FigureStyle.allCases.filter(\.isFreeFloating) == FigureStyle.freeStyles
-            && FigureStyle.freeStyles.map(\.shaderVariantIndex) == [0, 1, 2, 3, 4] && FigureStyle.classic.shaderVariantIndex == -1
+            && FigureStyle.allCases.filter(\.hasOwnColors) == FigureStyle.flatStyles
+            && FigureStyle.freeStyles.map(\.shaderVariantIndex) == Array(0...4) + [6, 8] && FigureStyle.classic.shaderVariantIndex == -1
             && FigureStyle.allCases.filter(\.usesBackdropCapture) == [.refraction] && FigureStyle.allCases.filter(\.supportsBellyTray) == [.classic]
             && FigureStyle.allCases.filter(\.supportsBezelShadow) == [.classic] && FigureStyle.allCases.filter(\.hasFace) == [.classic, .velvetFlower]
-        check("FigureStyle: 6 Stile, Eigenschaften und Shader-Varianten", ok, flags)
+        check("FigureStyle: 8 Stile, Eigenschaften und Shader-Varianten", ok, flags)
         let d = MemoryDefaults()
         let st = FigureStyleSetting(defaults: d, restricted: false)
         var styleOK = st.stored == .classic
-        styleOK = styleOK && st.set(.velvetFlower) && st.stored == .velvetFlower
+        for style in FigureStyle.freeStyles + [.classic] {
+            styleOK = styleOK && st.set(style) && st.stored == style
+        }
+        for removed in ["unknown-style", "retired-style"] {
+            d.set(removed, forKey: FigureStyleSetting.key)
+            check("FigureStyleSetting: gespeicherter Stil „\(removed)“ fällt auf Klassisch zurück",
+                  FigureStyle.parse(removed) == nil && st.stored == .classic
+                      && d.object(forKey: FigureStyleSetting.key) as? String == removed)
+        }
         d.set("quatsch", forKey: FigureStyleSetting.key); styleOK = styleOK && st.stored == .classic
         d.set(3, forKey: FigureStyleSetting.key); styleOK = styleOK && st.stored == .classic
         let locked = FigureStyleSetting(defaults: d, restricted: true)
@@ -1295,7 +1305,7 @@ enum FreeStyleTest {
     private static func checkPalettes() {
         var bad = 0, hueMiss: [String] = []
         let extra = [CustomBubbleColor(hex: "#808080")!, CustomBubbleColor(hex: "#000000")!, CustomBubbleColor(hex: "#FFFFFF")!]
-        for style in FigureStyle.freeStyles {
+        for style in FigureStyle.sculptedStyles {
             for id in 0...6 {
                 for custom in (id == 6 ? customs + extra : [nil]) {
                     let p = FreeBubblePalette.colors(colorIndex: id, customColor: custom, style: style)
@@ -1310,7 +1320,7 @@ enum FreeStyleTest {
                 }
             }
         }
-        check("Farb-Harmonien: 5 Slots, endlich, in [0, 1] für 5 Stile × 6 feste + 5 Wunschfarben", bad == 0, "\(bad) fehlerhaft")
+        check("Farb-Harmonien: 5 Slots, endlich, in [0, 1] für 5 freie 3D-Stile × 6 feste + 5 Wunschfarben", bad == 0, "\(bad) fehlerhaft")
         check("Farb-Harmonien tragen die Wunschfarbe (Leitfarbe ≤ 30° vom Grundton)", hueMiss.isEmpty, hueMiss.joined(separator: ", "))
     }
 
@@ -1329,6 +1339,12 @@ enum FreeStyleTest {
                 sim.setDragVelocity(x: v, y: -v)
                 sim.step(i % 7 == 0 ? .nan : 1.0 / 60)
                 if i % 40 == 0 { sim.poke() }
+            }
+            if style.isFlat {
+                let uniforms = sim.flatUniforms(pixelScale: .nan, center: (100, 100))
+                let finite = withUnsafeBytes(of: uniforms) { $0.bindMemory(to: Float.self).allSatisfy(\.isFinite) }
+                ok = ok && finite && sim.visibleExtentPoints < FreeBubbleSim.panelSide(for: sim.size) / 2
+                continue
             }
             let u = sim.uniforms(colorIndex: 3, customColor: nil, pixelScale: .nan, center: (100, 100), targetSize: (200, 200), backdrop: nil)
             ok = ok && u.allFinite && sim.bound <= sim.boundLimit + 1e-9
@@ -1406,7 +1422,9 @@ enum FreeStyleTest {
         let minCover = Int(Double(m.width * m.height) * 0.01)
         let R = sim.bound, z = FreeBubbleSim.camZ
         let boundPx = R > 0 && R < z ? R * z / (z * z - R * R).squareRoot() * sim.pointsPerUnit * scale : 0
-        m.boundMargin = boundPx - maxR2.squareRoot()
+        // 2D hat keine projizierte Grenzkugel. Hier begrenzt der ins Panel einbeschriebene Kreis das Motiv.
+        let radius = sim.style.isFlat ? min(half.0, half.1) : boundPx
+        m.boundMargin = radius - maxR2.squareRoot()
         m.topo = topology(m.bytes, w: m.width, h: m.height)
         topoFrames[sim.style, default: []].append((tag, m.topo))
         let ok = m.hdrNonFinite == 0 && m.rgbOverAlpha == 0 && m.edge == 0 && m.covered > minCover && m.boundMargin >= 2
@@ -1559,8 +1577,8 @@ enum FreeStyleTest {
             dark.append(Cell(image: d.image, backdrop: .studioDark, label: "\(name(style)) · dunkel · \(String(format: "%.0f ms", d.ms))"))
             light.append(Cell(image: l.image, backdrop: .studioLight, label: "\(name(style)) · hell"))
         }
-        writeSheet([dark, light], title: "Freie 3D-Stile · Sprechen · Lava · Metal Retina 2× · Panel \(Int(FreeBubbleSim.panelSide(for: .medium))) pt",
-                   cellPx: Int((FreeBubbleSim.panelSide(for: .medium) * 2).rounded()), to: out.appendingPathComponent("01-alle-5-stile-sprechen.png"))
+        writeSheet([dark, light], title: "Freie Stile · Sprechen · Metal Retina 2× · Panel \(Int(FreeBubbleSim.panelSide(for: .medium))) pt",
+                   cellPx: Int((FreeBubbleSim.panelSide(for: .medium) * 2).rounded()), to: out.appendingPathComponent("01-alle-7-stile-sprechen.png"))
     }
 
     private static func sheetMoods(_ r: BubbleRenderer, _ out: URL) {
@@ -1569,13 +1587,18 @@ enum FreeStyleTest {
         for style in FigureStyle.freeStyles {
             let bd = style == .refraction ? backdropImage(.studioDark, side: side).flatMap { RenderBackdrop.fromImage($0, queue: r.queue) } : nil
             let ms = [FreeBubbleSim.Mood.silent, .speak, .shout].map { mood in render(r, simulate(style, mood), backdrop: bd, tag: "02 \(style.rawValue) \(mood.rawValue)") }
-            let ratio = Double(ms[2].covered) / Double(max(1, ms[0].covered))
             let d1 = meanDiff(ms[0], ms[1]), d2 = meanDiff(ms[1], ms[2])
-            let shoutSpeak = Double(ms[2].covered) / Double(max(1, ms[1].covered))
-            check("\(name(style)): Stille → Sprechen → Schreien sichtbar verschieden, Schreien bläht auf, 0 Randpixel",
-                  d1 > 0.4 && d2 > 0.4 && ratio >= 1.5 && shoutSpeak >= 1.3 && ms.allSatisfy { $0.edge == 0 },
-                  String(format: "Ø|Δ| %.2f / %.2f, Fläche Schreien/Stille %.2f×, Schreien/Sprechen %.2f×, Randpixel %d",
-                         d1, d2, ratio, shoutSpeak, ms.map(\.edge).reduce(0, +)))
+            check("\(name(style)): Stille → Sprechen → Schreien sichtbar verschieden, 0 Randpixel",
+                  d1 > 0.4 && d2 > 0.4 && ms.allSatisfy { $0.edge == 0 },
+                  String(format: "Ø|Δ| %.2f / %.2f, Randpixel %d", d1, d2, ms.map(\.edge).reduce(0, +)))
+            // 3D: Wachstum der Silhouette. Bei 2D zählt stattdessen die integrierte Deckkraft (FlatStyleTest),
+            // da selbst fast transparente Lichtausläufer als volle Silhouettenpixel zählen würden.
+            if !style.isFlat {
+                let ratio = Double(ms[2].covered) / Double(max(1, ms[0].covered))
+                let shoutSpeak = Double(ms[2].covered) / Double(max(1, ms[1].covered))
+                check("\(name(style)): Schreien bläht auf", ratio >= 1.5 && shoutSpeak >= 1.3,
+                      String(format: "Fläche Schreien/Stille %.2f×, Schreien/Sprechen %.2f×", ratio, shoutSpeak))
+            }
             for (i, m) in ms.enumerated() {
                 let label = ["Stille", "Sprechen", "Schreien"][i]
                 rows[i].append(Cell(image: m.image, backdrop: .studioDark, label: "\(name(style)) · \(label) · \(String(format: "%.1f%%", Double(m.covered) * 100 / Double(max(1, m.width * m.height))))"))
@@ -1591,7 +1614,7 @@ enum FreeStyleTest {
         let side = Int((FreeBubbleSim.panelSide(for: .medium) * 2).rounded())
         let crop = 1.7, cellPx = Int(Double(side) / crop)
         var rows: [[Cell]] = []
-        for style in FigureStyle.freeStyles {
+        for style in FigureStyle.sculptedStyles {
             let sim = simulate(style, .speak)
             let bd = style == .refraction ? backdropImage(.neutralLight, side: side).flatMap { RenderBackdrop.fromImage($0, queue: r.queue) } : nil
             rows.append(ids.map { id, custom, label in
@@ -1599,7 +1622,7 @@ enum FreeStyleTest {
                 return Cell(image: m.image, backdrop: .neutralLight, label: "\(name(style)) · \(label)", crop: crop)
             })
         }
-        writeSheet(rows, title: "6 feste Farben + 2 Wunschfarben über alle 5 Stile (Sprechen, Ausschnitt)", cellPx: cellPx,
+        writeSheet(rows, title: "6 feste Farben + 2 Wunschfarben über alle 5 freien 3D-Stile (Sprechen, Ausschnitt)", cellPx: cellPx,
                    to: out.appendingPathComponent("03-farben-und-wunschfarbe.png"))
     }
 
@@ -1659,6 +1682,9 @@ enum FreeStyleTest {
             while !sim.isIdle && steps < 600 { sim.step(1.0 / 60); steps += 1 }
             let u = sim.uniforms(colorIndex: 3, customColor: nil, pixelScale: 2, center: (10, 10), targetSize: (20, 20), backdrop: nil)
             ok = ok && sim.isIdle && u.shape.w == 0 && sim.presence == 0
+            if style.isFlat {
+                ok = ok && sim.flatUniforms(pixelScale: 2, center: (10, 10)).state.x == 0 && sim.bound == 0
+            }
             detail.append("\(style.rawValue) \(String(format: "%.2f s", Double(steps) / 60))")
         }
         check("Zero-Idle: nach dem Ausblenden Präsenz 0, Grenzradius 0 (nichts zu zeichnen)", ok, detail.joined(separator: ", "))
@@ -1724,7 +1750,7 @@ extension FreeStyleTest {
         ov.position = .untenRechts
         defer { ov.forceHide(); cap.update(enabled: false, overlay: nil); try? fm.removeItem(at: bellyRoot) }
 
-        // 1. Live-Wechsel klassisch <-> alle 5 (sichtbar, mitten im Sprechen)
+        // 1. Live-Wechsel klassisch <-> alle 9 (sichtbar, mitten im Sprechen)
         ov.setDrive(.speaking)
         let up = waitUntil(3) { ov.presence == .visible }
         let classicFrame = ov.testOnlyPanel.frame
@@ -1745,7 +1771,7 @@ extension FreeStyleTest {
             switchOK = switchOK && back
             if !back { switchLog.append("zurück klassisch \(fmt(ov.testOnlyPanel.frame)) statt \(fmt(classicFrame))") }
         }
-        check("Live-Wechsel klassisch <-> alle 5 freien Stile (sichtbar beim Sprechen, quadratisches Panel im visibleFrame, Aufnahme nur Lichtbrechung)",
+        check("Live-Wechsel klassisch <-> alle 7 freien Stile (sichtbar beim Sprechen, quadratisches Panel im visibleFrame, Aufnahme nur Lichtbrechung)",
               switchOK, switchLog.joined(separator: "; ") + ", Wechsel \(di(ov, "styleSwitches"))")
 
         // 2. Freies Ziehen mit Klemmen, Position merken, Rand-Position unberührt
@@ -1842,11 +1868,40 @@ extension FreeStyleTest {
         _ = waitUntil(3) { ov.presence == .hidden }
 
         // 5. Zero-Idle frei (Lichtbrechung mit Aufnahme und ohne)
-        for st in [FigureStyle.refraction, .berryCluster] {
+        for st in FigureStyle.freeStyles {
             ov.figureStyle = st
             ov.setDrive(.speaking)
             _ = waitUntil(3) { ov.presence == .visible }
             spin(0.3)
+            if st.isFlat {
+                let frame = ov.testOnlyPanel.frame
+                let clicks = di(ov, "pokes"), drags = di(ov, "dragCommits")
+                gp = .init(x: Double(frame.midX), y: Double(frame.midY), down: false); spin(0.06)
+                gp.down = true; spin(0.08); gp.down = false
+                let tapped = waitUntil(1) { di(ov, "pokes") == clicks + 1 }
+                spin(0.05)
+                let flash = ov.freeSim?.flatUniforms(pixelScale: 2, center: (10, 10)).extra.w ?? 0
+                check("\(name(st)): Klick löst Lichtimpuls ohne Verschieben aus",
+                      tapped && flash > 0 && ov.testOnlyPanel.frame == frame && di(ov, "dragCommits") == drags)
+                gp.down = true; spin(0.08)
+                gp.x += frame.midX > (ov.panelScreen?.visibleFrame.midX ?? 0) ? -50 : 50
+                let dragged = waitUntil(1) { ov.isFreeDragging && abs(ov.testOnlyPanel.frame.midX - frame.midX) > 40 }
+                gp.down = false
+                let saved = waitUntil(1) { di(ov, "dragCommits") == drags + 1 }
+                check("\(name(st)): Ziehen verschiebt das Panel und speichert genau einmal",
+                      dragged && saved && ov.freePosition == moved.last?.0 && di(ov, "pokes") == clicks + 1)
+                gp = .init(x: -9000, y: -9000, down: false)
+                ov.setDrive(.none)
+                ov.playReaction(.confused); spin(0.1)
+                let confused = ov.freeSim?.flat?.reacting == true
+                ov.cancelReaction()
+                let cancelled = ov.freeSim?.flat?.reacting == false
+                ov.playReaction(.aha); spin(0.1)
+                let aha = ov.freeSim?.flat?.reacting == true
+                ov.setDrive(.speaking)
+                check("\(name(st)): Hä und Aha brechen bei Abbruch bzw. neuem Diktat sofort ab",
+                      confused && cancelled && aha && ov.freeSim?.flat?.reacting == false)
+            }
             let capOn = cap.isRunning
             ov.setDrive(.none)
             let hidden = waitUntil(4) { ov.presence == .hidden }
@@ -2017,7 +2072,7 @@ extension FreeStyleTest {
     /// Je Stil 5 echte Stufen (Stille | Flüstern | Sprechen | Lautes Sprechen | Schreien), maschinelle Prüfung und Phasen-Bogen.
     static func growthPhases(_ r: BubbleRenderer, _ out: URL) {
         let side = Int((FreeBubbleSim.panelSide(for: .medium) * 2).rounded())
-        for style in FigureStyle.freeStyles {
+        for style in FigureStyle.sculptedStyles {
             let bd = style == .refraction ? backdropImage(.studioDark, side: side).flatMap { RenderBackdrop.fromImage($0, queue: r.queue) } : nil
             var med: [StageSample] = [], rows: [String: Any] = ["style": style.rawValue]
             var cells: [Cell] = []
@@ -2085,7 +2140,7 @@ extension FreeStyleTest {
     /// Neon-Gel, Lichtbrechung: strikt genau 1 zusammenhängendes Teil in jedem Frame (keine abgelösten Tropfen), Mitte bleibt
     /// geschlossen (Kern-Scheibe zu 100 % gedeckt in jedem Frame, auch beim Schreien kein Aufreißen in der Mitte).
     static func checkTopology() {
-        for style in FigureStyle.freeStyles {
+        for style in FigureStyle.sculptedStyles {
             let all = topoFrames[style] ?? []
             let n = name(style)
             let holes = all.map(\.topo.holes), comps = all.map(\.topo.components)
@@ -2179,7 +2234,7 @@ extension FreeStyleTest {
         }
         buf.frameLength = 1024
         let amps = [1.0, 0.6, 0.4, 0.3, 0.22, 0.17], norm = (0.5 * (1 + 0.36 + 0.16 + 0.09 + 0.05 + 0.03)).squareRoot()
-        let styles = FigureStyle.freeStyles
+        let styles = FigureStyle.sculptedStyles
         let side = Int((FreeBubbleSim.panelSide(for: .medium) * 2).rounded())
         let bd = backdropImage(.studioDark, side: side).flatMap { RenderBackdrop.fromImage($0, queue: r.queue) }
         var diam = [FigureStyle: [Double]](), cells = [[Cell]](repeating: [], count: styles.count)
@@ -2269,7 +2324,7 @@ extension FreeStyleTest {
     /// Stützstellen (Lautheit 0,56 = P50, 0,72 = P75, 0,87 = P90, synthetisch gehalten, ohne Aufnahmen) liegen der Größe nach
     /// zwischen den Audio-Pegeln Normal (0,504), Laut (0,777) und Schreien (0,957).
     static func checkGrowthCurve(_ r: BubbleRenderer, pegel: [FigureStyle: [Double]]) {
-        for style in FigureStyle.freeStyles {
+        for style in FigureStyle.sculptedStyles {
             let k = FreeBubbleSim.growthKnots(for: style)
             func g(_ l: Double) -> Double { FreeBubbleSim.growthTarget(loudness: l, knots: k) }
             var mono = true, maxStep = 0.0, prev = g(0)
@@ -2312,7 +2367,7 @@ extension FreeStyleTest {
     /// Bewegte Dauervorschau (`FreeVoiceInput.demo(.talk)`, 2 Zyklen à 5,2 s): Normal-Abschnitt (0,5–2,3 s) im Normal-Band,
     /// Laut-Abschnitt (3,4–4,7 s) im Laut-Band (Median 60–74 %), deutlicher Sprung normal -> laut (≥ 8 Prozentpunkte).
     static func checkPreviewDemo(_ r: BubbleRenderer) {
-        for style in FigureStyle.freeStyles {
+        for style in FigureStyle.sculptedStyles {
             let sim = FreeBubbleSim(style: style, seed: 7)
             sim.setState(.speaking)
             var normal: [Double] = [], loud: [Double] = [], heldN: [Double] = [], heldL: [Double] = []
@@ -2336,9 +2391,21 @@ extension FreeStyleTest {
         }
     }
 
-    /// Stil-Miniaturen der Einstellungen (Ausschnitt 56 % um die sprechende Figur): die gewachsene Sprech-Figur darf den
+    /// Stil-Miniaturen der Einstellungen (stilspezifischer Ausschnitt um die sprechende Figur): die gewachsene Sprech-Figur darf den
     /// Ausschnitt nicht anschneiden (Randpixel mit Deckkraft) und muss ihn sichtbar füllen.
     static func checkStyleThumbnails(_ r: BubbleRenderer) {
+        let engine = FigurePreviewEngine(renderer: r)
+        for style in FigureStyle.flatStyles {
+            let first = engine.requestStyleThumbnail(style, colorId: 1, customColor: .standard) { _ in }
+            engine.beginStyleThumbnailBatch()
+            let jobs = engine.styleThumbJobsStarted
+            let second = engine.requestStyleThumbnail(style, colorId: 6, customColor: customs[0]) { _ in }
+            let ready = waitUntil(3) { engine.styleThumbsPending == 0 }
+            let fixed = engine.cachedStyleThumbnail(style, colorId: 1, customColor: .standard)
+            let custom = engine.cachedStyleThumbnail(style, colorId: 6, customColor: customs[1])
+            check("\(name(style)): Farbwechsel während und nach dem Rendern nutzt dieselbe Miniatur",
+                  first.scheduled && second.scheduled && ready && fixed != nil && fixed === custom && engine.styleThumbJobsStarted == jobs)
+        }
         for style in FigureStyle.allCases where style.isFreeFloating {
             guard let img = FigurePreviewEngine.renderFreeThumbnail(renderer: r, style: style, colorId: 0, customColor: .standard),
                   let data = img.dataProvider?.data, let p = CFDataGetBytePtr(data) else {
@@ -2962,7 +3029,7 @@ extension FreeStyleTest {
             check("Laute-Vergleich: Testformat", false); return
         }
         buf.frameLength = 1024
-        let styles = FigureStyle.freeStyles
+        let styles = FigureStyle.sculptedStyles
         let side = Int((FreeBubbleSim.panelSide(for: .medium) * 2).rounded())
         let bd = backdropImage(.studioDark, side: side).flatMap { RenderBackdrop.fromImage($0, queue: r.queue) }
         let detailStyles: [FigureStyle] = [.refraction, .velvetStar, .berryCluster, .velvetFlower]
@@ -3095,7 +3162,7 @@ extension FreeStyleTest {
             check("Plosiv-Gegenkontrolle: Testformat", false); return
         }
         buf.frameLength = 1024
-        let styles = FigureStyle.freeStyles
+        let styles = FigureStyle.sculptedStyles
         let side = Int((FreeBubbleSim.panelSide(for: .medium) * 2).rounded())
         let bd = backdropImage(.studioDark, side: side).flatMap { RenderBackdrop.fromImage($0, queue: r.queue) }
         var res = [[(m: Metrics, s: Silhouette, sig: FreeVoiceSignals, kicks: Int)]](repeating: [], count: styles.count)
@@ -3155,7 +3222,7 @@ extension FreeStyleTest {
             return
         }
         let paths = env.split(separator: ":").map(String.init)
-        let styles = FigureStyle.freeStyles, stripStyles: [FigureStyle] = [.neonGel, .berryCluster, .velvetFlower]
+        let styles = FigureStyle.sculptedStyles, stripStyles: [FigureStyle] = [.neonGel, .berryCluster, .velvetFlower]
         let cellPx = 440
         var cells: [[Cell]] = [], rowNames: [String] = []
         for (fi, path) in paths.enumerated() {
@@ -3369,7 +3436,7 @@ enum MicrophoneWarningTest {
         return [UInt8](UnsafeBufferPointer(start: CFDataGetBytePtr(d), count: CFDataGetLength(d)))
     }
 
-    /// Ohne Warnung exakt dieselben Bytes wie vor dem Übersetzen der Kreuz-Pipeline (Klassisch und alle 5 freien Stile).
+    /// Ohne Warnung exakt dieselben Bytes wie vor dem Übersetzen der Kreuz-Pipeline (Klassisch und alle 7 freien Stile).
     private static func checkNullRegression(_ r: BubbleRenderer) {
         let s = classicSim(.untenRechts, warn: false)
         let panel = OverlayPosition.untenRechts.panelSize
@@ -3392,7 +3459,7 @@ enum MicrophoneWarningTest {
             let img = bytes(r.renderFreeOffscreen(sim: sims[st]!, style: st, colorIndex: 3, customColor: nil, size: .medium, backdrop: nil))
             if !img.isEmpty && img == freeA[st] { same += 1 }
         }
-        check("Null-Regression: ohne Warnung bitgleicher Abschluss (Klassisch + 5 freie Stile, vor/nach Kreuz- und Grau-Pipeline), kein Kreuz- und kein Grau-Draw",
+        check("Null-Regression: ohne Warnung bitgleicher Abschluss (Klassisch + 7 freie Stile, vor/nach Kreuz- und Grau-Pipeline), kein Kreuz- und kein Grau-Draw",
               !a.isEmpty && a == b && same == FigureStyle.freeStyles.count && r.stats.warnCrossFrames == before
                 && r.stats.warnGrayFrames == grayBefore && s.micWarningCrossAlpha == 0,
               "Klassisch \(a == b ? "gleich" : "VERSCHIEDEN") (\(a.count) B), frei gleich \(same)/\(FigureStyle.freeStyles.count)")
@@ -3456,7 +3523,7 @@ enum MicrophoneWarningTest {
                 if !inner.contains(r.frame) { badFree.append("\(st.rawValue)@\(fp.x),\(fp.y)") }
             }
         }
-        check("Label freie Stile: 5 Stile × 7 freie Positionen (Ecken, Mitte, Rand) innerhalb des sichtbaren Bereichs", badFree.isEmpty,
+        check("Label freie Stile: 7 Stile × 7 freie Positionen (Ecken, Mitte, Rand) innerhalb des sichtbaren Bereichs", badFree.isEmpty,
               badFree.isEmpty ? "unten, sonst oben" : badFree.joined(separator: ", "))
     }
 
@@ -3557,7 +3624,7 @@ enum MicrophoneWarningTest {
                 }
             }
         }
-        check("Label freie Stile im echten Ablauf ab Frame 0 (5 Stile × 4 Positionen, 60 und 120 Hz): gesetzt, während die Figur noch wächst; bei 1,4 s im sichtbaren Bereich und die voll eingeblendete Figur frei",
+        check("Label freie Stile im echten Ablauf ab Frame 0 (7 Stile × 4 Positionen, 60 und 120 Hz): gesetzt, während die Figur noch wächst; bei 1,4 s im sichtbaren Bereich und die voll eingeblendete Figur frei",
               badFree.isEmpty && freeEarly, badFree.isEmpty ? freeNotes.joined(separator: "; ") : badFree.joined(separator: ", "))
     }
 
@@ -3652,7 +3719,7 @@ enum MicrophoneWarningTest {
         b2.setDrive(.speaking)
         check("Fall B Klassisch: erst ein neues Diktat (speaking) beendet die Warnung", b2.micWarningCrossAlpha == 0 && !b2.micWarningActive)
 
-        // Fall A und B, frei (alle 5 Stile).
+        // Fall A und B, frei (alle 7 Stile).
         var badFree: [String] = []
         for st in FigureStyle.freeStyles {
             let fa = FreeBubbleSim(style: st, seed: 7)
@@ -3682,7 +3749,7 @@ enum MicrophoneWarningTest {
                 badFree.append(String(format: "%@ B: thinking %.2f, nach Ende %.2f, Zero-Idle %.2f s", st.rawValue, think, afterIdle, bIdle))
             }
         }
-        check("Fall A/B frei (5 Stile): Warnung übersteht none bzw. thinking und Transkriptionsende, danach Zero-Idle", badFree.isEmpty,
+        check("Fall A/B frei (7 Stile): Warnung übersteht none bzw. thinking und Transkriptionsende, danach Zero-Idle", badFree.isEmpty,
               badFree.joined(separator: "; "))
     }
 
@@ -3994,9 +4061,9 @@ enum MicrophoneWarningTest {
             }
             rows.append(row)
         }
-        writeSheet(rows, title: "Mikrofon-Warnung · alle 6 Stile · großes rotes Kreuz + Label",
-                   subtitle: "Oben dunkler, unten heller Schreibtisch · Lava · Klassisch und Samt-Blume auf dem Gesicht, übrige Stile mittig auf der Figur",
-                   to: out.appendingPathComponent("02-alle-6-stile-kreuz.png"))
+        writeSheet(rows, title: "Mikrofon-Warnung · alle 8 Stile · großes rotes Kreuz + Label",
+                   subtitle: "Oben dunkler, unten heller Schreibtisch · Klassisch und Samt-Blume auf dem Gesicht, übrige Stile mittig auf der Figur",
+                   to: out.appendingPathComponent("02-alle-8-stile-kreuz.png"))
     }
 
     private static func sheetLabels(_ out: URL) {

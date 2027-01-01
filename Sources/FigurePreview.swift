@@ -13,9 +13,14 @@ import MetalKit
 /// Eigener Metal-Renderer der Einstellungs-Vorschau (Farbporträts und Live-Figur), einmalig bei Bedarf angelegt.
 final class FigurePreviewEngine {
     let renderer: BubbleRenderer
-    private var portraits: [Int: CGImage] = [:]
-    /// Eigene Farbe: nur das Porträt der zuletzt gewählten Wunschfarbe (beim Ziehen im Farbwähler wächst nichts an).
-    private var customPortrait: (color: CustomBubbleColor, image: CGImage)?
+    private struct Portraits {
+        let swatch: CGImage
+        let classicTile: CGImage?
+    }
+
+    private var portraits: [Int: Portraits] = [:]
+    /// Für die eigene Farbe bleiben nur die beiden Ausschnitte der letzten Wunschfarbe im Cache.
+    private var customPortrait: (color: CustomBubbleColor, images: Portraits)?
     private(set) var portraitRenders = 0
 
     init(renderer: BubbleRenderer) { self.renderer = renderer }
@@ -43,25 +48,25 @@ final class FigurePreviewEngine {
     /// Einmalig gerendert und je Farbe gemerkt; Farb-ID 6 je Wunschfarbe (nur die letzte bleibt gemerkt).
     func portrait(colorId: Int, customColor: CustomBubbleColor = .standard) -> CGImage? {
         if colorId == CustomBubbleColor.colorId {
-            if let c = customPortrait, c.color == customColor { return c.image }
+            if let c = customPortrait, c.color == customColor { return c.images.swatch }
             // Nie den Rückfall (nächste feste Farbe) als Porträt der eigenen Farbe merken: erst nach dem Übersetzen.
             guard renderer.ownColorReady else { renderer.prepareOwnColor(); return nil }
-            guard let p = FigurePreviewEngine.renderPortrait(renderer: renderer, colorId: colorId, customColor: customColor) else { return nil }
+            guard let p = Self.renderPortraits(renderer: renderer, colorId: colorId, customColor: customColor) else { return nil }
             customPortrait = (customColor, p)
             portraitRenders += 1
-            return p
+            return p.swatch
         }
-        if let p = portraits[colorId] { return p }
-        guard let p = FigurePreviewEngine.renderPortrait(renderer: renderer, colorId: colorId) else { return nil }
+        if let p = portraits[colorId] { return p.swatch }
+        guard let p = Self.renderPortraits(renderer: renderer, colorId: colorId) else { return nil }
         portraits[colorId] = p
         portraitRenders += 1
-        return p
+        return p.swatch
     }
 
     /// Schon gerendertes Porträt (blockiert nie, rendert nichts).
     func cachedPortrait(colorId: Int, customColor: CustomBubbleColor = .standard) -> CGImage? {
-        if colorId == CustomBubbleColor.colorId { return customPortrait.flatMap { $0.color == customColor ? $0.image : nil } }
-        return portraits[colorId]
+        if colorId == CustomBubbleColor.colorId { return customPortrait?.color == customColor ? customPortrait?.images.swatch : nil }
+        return portraits[colorId]?.swatch
     }
 
     // MARK: Stil-Miniaturen (Etappe 2, asynchron seit Etappe 3b)
@@ -69,10 +74,10 @@ final class FigurePreviewEngine {
     // Die laufende Oberfläche wartet nie auf die GPU: freie Stile rendern auf `styleThumbQueue` (seriell, Hintergrund) mit
     // Offscreen-Render, GPU-Ende und Readback dort; die fertige Miniatur kommt per `DispatchQueue.main.async` zurück und zählt
     // nur, wenn ihr Auftrag noch zur aktuellen Generation gehört (`beginStyleThumbnailBatch`, `cancelStyleThumbnails`).
-    // Klassisch ist das Farbporträt der Farbfelder: hier nur aus deren Cache gelesen, nie gerendert.
+    // Klassisch nutzt einen eigenen Ausschnitt aus dem bereits gerenderten Bild des Farbfelds.
     // Nur der Fenstertest (`styleThumbnail(…, waitForShaders: true)`) rendert synchron.
 
-    /// Gecachte Miniaturen je Stil und Farbe (Schlüssel: Stil, Farb-ID, bei Farb-ID 6 die Wunschfarbe). Nur Hauptthread.
+    /// Gecachte Miniaturen je Stil und Farbe (Schlüssel bei eigenen Farben nur Stil, sonst Stil, Farb-ID, bei Farb-ID 6 die Wunschfarbe). Nur Hauptthread.
     private var styleThumbs: [String: CGImage] = [:]
     private(set) var styleThumbRenders = 0
     static let styleThumbPixels = 128
@@ -80,10 +85,11 @@ final class FigurePreviewEngine {
     private let styleThumbQueue = DispatchQueue(label: "com.m01n.superbubble.stil-miniaturen", qos: .utility)
     /// Aktuelle Auftragsgeneration (Hauptthread schreibt; Hintergrund liest unter Lock, um überholte Aufträge auszulassen).
     private let styleThumbLock = NSLock()
+    private var _flatGeneration = 0
     private var _styleThumbGeneration = 0
-    private var styleThumbGeneration: Int {
-        get { styleThumbLock.lock(); defer { styleThumbLock.unlock() }; return _styleThumbGeneration }
-        set { styleThumbLock.lock(); _styleThumbGeneration = newValue; styleThumbLock.unlock() }
+    private func generation(for style: FigureStyle) -> Int {
+        styleThumbLock.lock(); defer { styleThumbLock.unlock() }
+        return style.hasOwnColors ? _flatGeneration : _styleThumbGeneration
     }
     /// Laufende Aufträge der aktuellen Generation: Schlüssel -> Rückrufe (Hauptthread).
     private var styleThumbWaiting: [String: [(CGImage?) -> Void]] = [:]
@@ -97,24 +103,38 @@ final class FigurePreviewEngine {
     var styleThumbsPending: Int { styleThumbWaiting.count }
 
     private static func thumbKey(_ style: FigureStyle, _ colorId: Int, _ custom: CustomBubbleColor) -> String {
-        "\(style.rawValue)|\(colorId)|\(colorId == CustomBubbleColor.colorId ? custom.hex : "")"
+        if style.hasOwnColors { return style.rawValue }
+        return "\(style.rawValue)|\(colorId)|\(colorId == CustomBubbleColor.colorId ? custom.hex : "")"
     }
 
-    /// Schon gerenderte Miniatur oder nil (blockiert nie). Klassisch: das schon gerenderte Farbporträt.
+    /// Schon gerenderte Miniatur oder nil (blockiert nie).
     func cachedStyleThumbnail(_ style: FigureStyle, colorId: Int, customColor: CustomBubbleColor) -> CGImage? {
-        if style == .classic { return cachedPortrait(colorId: colorId, customColor: customColor) }
+        if style == .classic {
+            if colorId == CustomBubbleColor.colorId {
+                return customPortrait?.color == customColor ? customPortrait?.images.classicTile : nil
+            }
+            return portraits[colorId]?.classicTile
+        }
         return styleThumbs[FigurePreviewEngine.thumbKey(style, colorId, customColor)]
     }
 
-    /// Neue Auftragsrunde (z. B. neue Farbe): alle älteren, noch nicht gelieferten Aufträge gelten als überholt.
+    /// Farbwechsel: laufende Aufträge mit eigenen Farben bleiben gültig.
     func beginStyleThumbnailBatch() {
-        styleThumbGeneration += 1
-        styleThumbWaiting = [:]
+        styleThumbLock.lock()
+        _styleThumbGeneration += 1
+        styleThumbLock.unlock()
+        styleThumbWaiting = styleThumbWaiting.filter { FigureStyle(rawValue: $0.key)?.hasOwnColors == true }
     }
 
     /// Fensterschluss: laufende Arbeit beenden. Wartende Aufträge werden ausgelassen, ein gerade laufender liefert nichts mehr
     /// aus (seine temporären Render-Ziele enden mit ihm). Der Cache fertiger Miniaturen bleibt.
-    func cancelStyleThumbnails() { beginStyleThumbnailBatch() }
+    func cancelStyleThumbnails() {
+        styleThumbLock.lock()
+        _styleThumbGeneration += 1
+        _flatGeneration += 1
+        styleThumbLock.unlock()
+        styleThumbWaiting = [:]
+    }
 
     /// Miniatur anfordern, ohne zu warten. Rückgabe: schon vorhanden (dann sofort, `completion` wird nicht gerufen) oder nil.
     /// Fehlt sie, rendert die Hintergrund-Queue sie (freie Stile, sobald ihre Shader fertig sind; vorher nil ohne Auftrag)
@@ -130,14 +150,14 @@ final class FigurePreviewEngine {
         let key = FigurePreviewEngine.thumbKey(style, colorId, customColor)
         if styleThumbWaiting[key] != nil { styleThumbWaiting[key]?.append(completion); return (nil, true) }
         styleThumbWaiting[key] = [completion]
-        let gen = styleThumbGeneration
+        let gen = generation(for: style)
         let r = renderer
         _ = r.freeRenderPath   // auf dem Hauptthread angelegt; die Queue liest ihn nur
         styleThumbJobsStarted += 1
         styleThumbQueue.async { [weak self] in
             guard let self else { return }
             // Überholt (neue Farbe, Fenster zu)? Dann gar nicht erst rendern.
-            guard gen == self.styleThumbGeneration else {
+            guard gen == self.generation(for: style) else {
                 DispatchQueue.main.async { self.styleThumbJobsSkipped += 1 }
                 return
             }
@@ -146,7 +166,7 @@ final class FigurePreviewEngine {
             if Thread.isMainThread { self._thumbRenderThreads.main += 1 } else { self._thumbRenderThreads.background += 1 }
             self.thumbStatsLock.unlock()
             DispatchQueue.main.async {
-                guard gen == self.styleThumbGeneration, let waiting = self.styleThumbWaiting.removeValue(forKey: key) else {
+                guard gen == self.generation(for: style), let waiting = self.styleThumbWaiting.removeValue(forKey: key) else {
                     self.styleThumbDeliveriesDropped += 1
                     return
                 }
@@ -158,7 +178,7 @@ final class FigurePreviewEngine {
     }
 
     private func storeStyleThumb(_ image: CGImage, key: String, colorId: Int, customColor: CustomBubbleColor) {
-        if colorId == CustomBubbleColor.colorId {
+        if colorId == CustomBubbleColor.colorId && FigureStyle(rawValue: key)?.hasOwnColors != true {
             // Beim Ziehen im Farbwähler nichts ansammeln: nur die zuletzt gewählte Wunschfarbe behalten.
             styleThumbs = styleThumbs.filter { k, _ in
                 let parts = k.split(separator: "|", omittingEmptySubsequences: false)
@@ -170,11 +190,14 @@ final class FigurePreviewEngine {
     }
 
     /// Nur Fenstertest/Prüfläufe (nie die laufende App): synchrone Metal-Miniatur eines Stils auf dem aufrufenden Thread.
-    /// Klassisch: das Farbporträt. Freie Stile: `waitForShaders` wartet auf das Übersetzen, sonst nil ohne fertige Shader.
+    /// Bei freien Stilen wartet `waitForShaders` auf das Übersetzen, sonst nil ohne fertige Shader.
     func styleThumbnail(_ style: FigureStyle, colorId: Int, customColor: CustomBubbleColor, waitForShaders: Bool = false) -> CGImage? {
         let key = FigurePreviewEngine.thumbKey(style, colorId, customColor)
         if let t = styleThumbs[key] { return t }
-        if style == .classic { return portrait(colorId: colorId, customColor: customColor) }
+        if style == .classic {
+            _ = portrait(colorId: colorId, customColor: customColor)
+            return cachedStyleThumbnail(.classic, colorId: colorId, customColor: customColor)
+        }
         if waitForShaders { renderer.waitForFreeStyles() }
         guard renderer.freeStylesReady else { renderer.prepareFreeStyles(); return nil }
         guard let image = FigurePreviewEngine.renderFreeThumbnail(renderer: renderer, style: style, colorId: colorId, customColor: customColor) else { return nil }
@@ -199,8 +222,8 @@ final class FigurePreviewEngine {
             .flatMap { RenderBackdrop.fromImage($0, queue: renderer.queue) } : nil
         guard let full = renderer.renderFreeOffscreen(sim: sim, style: style, colorIndex: colorId, customColor: customColor, size: .medium,
                                                       backdrop: backdrop, pixelScale: scale) else { return nil }
-        // Ausschnitt: Kreis der Figur in Ruhe samt Ausbubbeln (Kernradius ~ 80 pt bei Mittel), mittig.
-        let side = Double(full.width) * 0.56
+        // Ausschnitt: Kreis der Figur in Ruhe samt Ausbubbeln (Kernradius ~ 80 pt bei Mittel), mittig; flache Stile je nach Breite ihres Lichts.
+        let side = Double(full.width) * FlatMotif.thumbnailCrop(style)
         let crop = CGRect(x: (Double(full.width) - side) / 2, y: (Double(full.height) - side) / 2, width: side, height: side).integral
         guard let cut = full.cropping(to: crop) else { return nil }
         let n = styleThumbPixels
@@ -232,8 +255,13 @@ final class FigurePreviewEngine {
         return ctx.makeImage()
     }
 
-    /// Kopf an der Kantenmitte unten (gerade, symmetrisch, Gesicht mittig), nah zugeschnitten.
+    /// Farbfeldporträt für Prüfläufe.
     static func renderPortrait(renderer: BubbleRenderer, colorId: Int, customColor: CustomBubbleColor = .standard) -> CGImage? {
+        renderPortraits(renderer: renderer, colorId: colorId, customColor: customColor)?.swatch
+    }
+
+    /// Ein Metal-Frame für das runde Farbfeld und die Klassisch-Kachel.
+    private static func renderPortraits(renderer: BubbleRenderer, colorId: Int, customColor: CustomBubbleColor = .standard) -> Portraits? {
         let sim = BubbleSim()
         sim.position = .untenMitte
         sim.edgeContactShadow = false
@@ -249,18 +277,34 @@ final class FigurePreviewEngine {
         // Ausschnitt um den Kopf (Client-Koordinaten der Simulation: Ursprung oben links, Punkte).
         let c = sim.toClient(sim.head.x, sim.head.y)
         let rPts = sim.r / (2 * sim.halfHeight / panel.height)
-        let side = 2.3 * rPts
-        let cx = c.x, cy = c.y + 0.30 * rPts
-        let crop = CGRect(x: (cx - side / 2) * scale, y: (cy - side / 2) * scale, width: side * scale, height: side * scale).integral
-            .intersection(CGRect(x: 0, y: 0, width: w, height: h))
-        guard let cut = full.cropping(to: crop) else { return nil }
-        let n = portraitPixels
-        guard let cs = CGColorSpace(name: CGColorSpace.sRGB),
-              let ctx = CGContext(data: nil, width: n, height: n, bitsPerComponent: 8, bytesPerRow: 0, space: cs,
-                                  bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue) else { return nil }
-        ctx.interpolationQuality = .high
-        ctx.draw(cut, in: CGRect(x: 0, y: 0, width: n, height: n))
-        return ctx.makeImage()
+        guard let cs = CGColorSpace(name: CGColorSpace.sRGB) else { return nil }
+
+        func crop(sideInRadii: Double, centerOffset: Double, pixels: Int, fadeBody: Bool = false) -> CGImage? {
+            let side = sideInRadii * rPts
+            let cy = c.y + centerOffset * rPts
+            let crop = CGRect(x: (c.x - side / 2) * scale, y: (cy - side / 2) * scale,
+                              width: side * scale, height: side * scale).integral
+                .intersection(CGRect(x: 0, y: 0, width: w, height: h))
+            guard let cut = full.cropping(to: crop),
+                  let ctx = CGContext(data: nil, width: pixels, height: pixels, bitsPerComponent: 8, bytesPerRow: 0, space: cs,
+                                      bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue) else { return nil }
+            ctx.interpolationQuality = .high
+            ctx.draw(cut, in: CGRect(x: 0, y: 0, width: pixels, height: pixels))
+            if fadeBody {
+                let alphas: [CGFloat] = [0, 0, 0.16, 0.50, 0.84, 1]
+                let shades = alphas.map { CGColor(gray: 0, alpha: $0) }
+                guard let fade = CGGradient(colorsSpace: cs, colors: shades as CFArray,
+                                            locations: [0, 0.05, 0.25, 0.5, 0.75, 1]) else { return nil }
+                ctx.setBlendMode(.destinationIn)
+                ctx.drawLinearGradient(fade, start: .zero, end: CGPoint(x: 0, y: Double(pixels) * 0.25), options: [])
+            }
+            return ctx.makeImage()
+        }
+
+        guard let swatch = crop(sideInRadii: 2.3, centerOffset: 0.30, pixels: portraitPixels) else { return nil }
+        // Den Kopf vollständig zeigen und den unteren Körper innerhalb der Kachel ausblenden.
+        let classicTile = crop(sideInRadii: 2.7, centerOffset: 0.10, pixels: styleThumbPixels, fadeBody: true)
+        return Portraits(swatch: swatch, classicTile: classicTile)
     }
 }
 
@@ -547,9 +591,9 @@ final class FigurePreviewController: NSObject, MTKViewDelegate {
         case .fluestern:
             run([(0, { self.drive(.speaking) }), (2.8, { self.finish() })])
         case .aha:
-            run([(0, { self.drive(.thinking) }), (1.1, { self.drive(.speaking); self.sim.startReaction(.aha); self.freeSim?.poke() }), (1.4, { self.finish() })])
+            run([(0, { self.drive(.thinking) }), (1.1, { self.drive(.speaking); self.sim.startReaction(.aha); self.freeSim?.startReaction(.aha) }), (1.4, { self.finish() })])
         case .hae:
-            run([(0, { self.drive(.thinking) }), (0.9, { self.drive(.speaking); self.sim.startReaction(.confused) }), (1.6, { self.finish() })])
+            run([(0, { self.drive(.thinking) }), (0.9, { self.drive(.speaking); self.sim.startReaction(.confused); self.freeSim?.startReaction(.confused) }), (1.6, { self.finish() })])
         }
     }
 

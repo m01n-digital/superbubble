@@ -32,6 +32,19 @@ enum SettingsStyle {
 
 /// Mehrzeiliges Label, das seine Umbruchbreite selbst aus der Layoutbreite nimmt (Auto Layout auf macOS braucht das).
 final class WrappingLabel: NSTextField {
+    // An der Umbruchgrenze meldet AppKit bisweilen eine Zeile, obwohl die Textzelle zwei zeichnet.
+    // Nur für Labels aktivieren, die ihre volle Höhe auch bei nachträglichem Einblenden brauchen.
+    var measureCellHeight = false
+
+    override var intrinsicContentSize: NSSize {
+        var size = super.intrinsicContentSize
+        if measureCellHeight, preferredMaxLayoutWidth > 0, let cell {
+            let space = NSRect(x: 0, y: 0, width: preferredMaxLayoutWidth, height: .greatestFiniteMagnitude)
+            size.height = max(size.height, cell.cellSize(forBounds: space).height)
+        }
+        return size
+    }
+
     convenience init(_ text: String, size: CGFloat = 11.5, color: NSColor = .secondaryLabelColor, weight: NSFont.Weight = .regular) {
         self.init(wrappingLabelWithString: text)
         font = .systemFont(ofSize: size, weight: weight)
@@ -298,7 +311,17 @@ final class ColorSwatchView: NSView {
     var customColor = CustomBubbleColor.standard { didSet { if customColor != oldValue { needsDisplay = true } } }
     var isCustom: Bool { colorId == CustomBubbleColor.colorId }
     var isSelected = false { didSet { needsDisplay = true; setAccessibilityValue(isSelected) } }
-    var isEnabled = true
+    var isEnabled = true {
+        didSet {
+            guard isEnabled != oldValue else { return }
+            alphaValue = isEnabled ? 1 : 0.38
+            setAccessibilityEnabled(isEnabled)
+            if isCustom {
+                toolTip = isEnabled ? L10n.t("Eigene Farbe frei wählen (öffnet den Farbwähler)") : nil
+                setAccessibilityHelp(toolTip)
+            }
+        }
+    }
     var onClick: ((Int) -> Void)?
     var name: String { didSet { setAccessibilityLabel(name); needsDisplay = true } }
     /// Metal-Porträt (2x, transparenter Grund) oder nil.
@@ -316,6 +339,9 @@ final class ColorSwatchView: NSView {
         widthAnchor.constraint(equalToConstant: ColorSwatchView.size.width).isActive = true
         heightAnchor.constraint(equalToConstant: ColorSwatchView.size.height).isActive = true
         setAccessibilityRole(.radioButton)
+        setAccessibilityElement(true)
+        setAccessibilityEnabled(true)
+        focusRingType = .exterior
         setAccessibilityLabel(name)
         if isCustom {
             toolTip = L10n.t("Eigene Farbe frei wählen (öffnet den Farbwähler)")
@@ -327,6 +353,27 @@ final class ColorSwatchView: NSView {
     override var isFlipped: Bool { true }
     override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
     override func mouseDown(with event: NSEvent) { if isEnabled { onClick?(colorId) } }
+
+    override var acceptsFirstResponder: Bool { isEnabled && NSApp.isFullKeyboardAccessEnabled }
+    override var canBecomeKeyView: Bool { acceptsFirstResponder && super.canBecomeKeyView }
+    override func becomeFirstResponder() -> Bool { acceptsFirstResponder && super.becomeFirstResponder() }
+
+    // Der Auswahlkreis markiert die gespeicherte Farbe. Der Tastaturfokus umfasst auch den Namen.
+    override var focusRingMaskBounds: NSRect { bounds.insetBy(dx: 1, dy: 1) }
+    override func drawFocusRingMask() {
+        NSBezierPath(roundedRect: focusRingMaskBounds, xRadius: 9, yRadius: 9).fill()
+    }
+
+    override func keyDown(with event: NSEvent) {
+        guard acceptsFirstResponder else { return }
+        if event.charactersIgnoringModifiers == " " { onClick?(colorId) }
+        else { super.keyDown(with: event) }
+    }
+    override func accessibilityPerformPress() -> Bool {
+        guard isEnabled, let onClick else { return false }
+        onClick(colorId)
+        return true
+    }
 
     var circleRect: NSRect {
         let d = ColorSwatchView.diameter
@@ -529,9 +576,11 @@ final class StyleTileView: NSView {
         return NSRect(x: (bounds.width - d) / 2, y: 9, width: d, height: d)
     }
 
-    /// Schrift, die in die Kachelbreite passt (11,5 pt, höchstens bis 9,5 pt verkleinert).
+    var placementText: String { style == .classic ? L10n.t("Am Rand") : style.placementLabel }
+
+    /// Die Schrift um höchstens 2 pt verkleinern.
     func fittingFont(_ text: String, size: CGFloat, weight: NSFont.Weight) -> NSFont {
-        let avail = max(10, bounds.width - 10)
+        let avail = max(10, bounds.width - 6)
         let w = NSAttributedString(string: text, attributes: [.font: NSFont.systemFont(ofSize: size, weight: weight)]).size().width
         guard w > avail else { return NSFont.systemFont(ofSize: size, weight: weight) }
         return NSFont.systemFont(ofSize: max(size - 2, (size * avail / w * 10).rounded(.down) / 10), weight: weight)
@@ -571,17 +620,17 @@ final class StyleTileView: NSView {
         let title = NSAttributedString(string: style.label, attributes: [.font: titleFont, .foregroundColor: NSColor.labelColor])
         let ts = title.size()
         title.draw(at: NSPoint(x: (bounds.width - ts.width) / 2, y: t.maxY + 8))
-        let subFont = fittingFont(style.placementLabel, size: 10.5, weight: .regular)
-        let sub = NSAttributedString(string: style.placementLabel, attributes: [.font: subFont, .foregroundColor: NSColor.secondaryLabelColor])
+        let subFont = fittingFont(placementText, size: 10.5, weight: .regular)
+        let sub = NSAttributedString(string: placementText, attributes: [.font: subFont, .foregroundColor: NSColor.secondaryLabelColor])
         let ss = sub.size()
         sub.draw(at: NSPoint(x: (bounds.width - ss.width) / 2, y: t.maxY + 8 + ts.height + 1))
     }
 }
 
-/// 3 × 2 Stil-Kacheln über die volle Kartenbreite (gleich breite Spalten, keine Eigenbreite: passt bei 700 pt in DE und EN).
+/// 4 × 2 Stil-Kacheln über die volle Kartenbreite (gleich breite Spalten, keine Eigenbreite: passt bei 700 pt in DE und EN).
 final class StyleGridView: NSView {
     let tiles: [StyleTileView]
-    static let columns = 3, gap: CGFloat = 8
+    static let columns = 4, gap: CGFloat = 6
 
     init(_ tiles: [StyleTileView]) {
         self.tiles = tiles

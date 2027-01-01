@@ -17,6 +17,9 @@ final class FreeBubbleRenderPath: FreePathResourceHolder {
         let scene: MTLRenderPipelineState, down: MTLRenderPipelineState, up: MTLRenderPipelineState, final: MTLRenderPipelineState
         /// Größe von `FreeBubbleUniforms` laut Metal-Reflexion (Abgleich mit MemoryLayout in Prüfläufen).
         let reflectedUniformBytes: Int?
+        /// Flache 2D-Stile: je Stil ein einziger Pass, direkt ins Ziel.
+        let flat: [FigureStyle: MTLRenderPipelineState]
+        let reflectedFlatUniformBytes: Int?
     }
     enum State { case idle, compiling, ready(Pipelines), failed(String) }
     struct Targets {
@@ -118,12 +121,20 @@ final class FreeBubbleRenderPath: FreePathResourceHolder {
                 guard let f = lib.makeFunction(name: n) else { throw RendererError.shaderCompile(L10n.f("Funktion %@ fehlt", n)) }
                 return f
             }
-            let vs = try fn("free_quad_vs")
-            func pipe(_ fs: String, _ format: MTLPixelFormat, reflect: Bool = false) throws -> (MTLRenderPipelineState, Int?) {
+            // Flache Stile: eigene Einheit, damit die 3D-Shader Zeichen für Zeichen dieselbe Übersetzung behalten
+            let flatOptions = MTLCompileOptions()
+            flatOptions.preprocessorMacros = ["SUPERBUBBLE_EMPTY_PASS": NSNumber(value: 1), "SUPERBUBBLE_FLAT_PASS": NSNumber(value: 1)]
+            let flatLib = try device.makeLibrary(source: source, options: flatOptions)
+            func flatFn(_ n: String) throws -> MTLFunction {
+                guard let f = flatLib.makeFunction(name: n) else { throw RendererError.shaderCompile(L10n.f("Funktion %@ fehlt", n)) }
+                return f
+            }
+            let vs = try fn("free_quad_vs"), flatVS = try flatFn("flat_quad_vs")
+            func pipe(_ fs: String, _ format: MTLPixelFormat, reflect: Bool = false, flat: Bool = false) throws -> (MTLRenderPipelineState, Int?) {
                 let d = MTLRenderPipelineDescriptor()
                 d.label = fs
-                d.vertexFunction = vs
-                d.fragmentFunction = try fn(fs)
+                d.vertexFunction = flat ? flatVS : vs
+                d.fragmentFunction = flat ? try flatFn(fs) : try fn(fs)
                 d.colorAttachments[0].pixelFormat = format
                 if reflect {
                     let (state, refl) = try device.makeRenderPipelineState(descriptor: d, options: [.bindingInfo, .bufferTypeInfo])
@@ -136,7 +147,14 @@ final class FreeBubbleRenderPath: FreePathResourceHolder {
             let (down, _) = try pipe("free_bloom_down_fs", .rgba16Float)
             let (up, _) = try pipe("free_bloom_up_fs", .rgba16Float)
             let (final, _) = try pipe("free_final_fs", BubbleRenderer.drawableFormat)
-            return .success(Pipelines(scene: scene, down: down, up: up, final: final, reflectedUniformBytes: bytes))
+            var flat: [FigureStyle: MTLRenderPipelineState] = [:], flatBytes: Int?
+            for style in FigureStyle.flatStyles {
+                let (state, size) = try pipe("flat_\(style.rawValue)_fs", BubbleRenderer.drawableFormat, reflect: true, flat: true)
+                flat[style] = state
+                flatBytes = size
+            }
+            return .success(Pipelines(scene: scene, down: down, up: up, final: final, reflectedUniformBytes: bytes,
+                                      flat: flat, reflectedFlatUniformBytes: flatBytes))
         } catch {
             return .failure(error)
         }
@@ -226,7 +244,11 @@ extension BubbleRenderer {
         var leasePendingRelease = backdrop?.lease != nil
         defer { if leasePendingRelease { releaseLease(backdrop) } }
         guard let rpd = view.currentRenderPassDescriptor, let target = view.currentDrawable, let cb = queue.makeCommandBuffer() else { return }
-        if let p = drawable, let tg = path.ensureTargets(device: device, width: w, height: h, keep: true) {
+        if let p = drawable, let flat = p.flat[style] {
+            sim.size = size
+            encodeFlat(cb, pipeline: flat, sim: sim, width: w, height: h, pixelScale: pixelScale, output: rpd)
+            path.mutate { $0.frames += 1 }
+        } else if let p = drawable, let tg = path.ensureTargets(device: device, width: w, height: h, keep: true) {
             sim.size = size
             let bd = style.usesBackdropCapture ? backdrop : nil
             encodeFree(cb, pipelines: p, path: path, targets: tg, sim: sim, colorIndex: colorIndex, customColor: customColor,
@@ -275,7 +297,9 @@ extension BubbleRenderer {
         let path = freeRenderPath
         if Thread.isMainThread { path.mutate { $0.offscreenFramesOnMain += 1 } }
         let side = max(2, Int((FreeBubbleSim.panelSide(for: size) * pixelScale).rounded()))
-        guard let tg = path.ensureTargets(device: device, width: side, height: side, keep: false), let cb = queue.makeCommandBuffer() else { return nil }
+        let flat = p.flat[style]
+        let targets = flat == nil ? path.ensureTargets(device: device, width: side, height: side, keep: false) : nil
+        guard flat != nil || targets != nil, let cb = queue.makeCommandBuffer() else { return nil }
         let d = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: BubbleRenderer.drawableFormat, width: side, height: side, mipmapped: false)
         d.usage = [.renderTarget, .shaderRead]
         d.storageMode = device.hasUnifiedMemory ? .shared : .managed
@@ -284,11 +308,15 @@ extension BubbleRenderer {
         sim.size = size
         let rpd = MTLRenderPassDescriptor()
         rpd.colorAttachments[0].texture = out
-        encodeFree(cb, pipelines: p, path: path, targets: tg, sim: sim, colorIndex: colorIndex, customColor: customColor,
-                   pixelScale: pixelScale, backdrop: style.usesBackdropCapture ? backdrop : nil, output: rpd)
+        if let flat {
+            encodeFlat(cb, pipeline: flat, sim: sim, width: side, height: side, pixelScale: pixelScale, output: rpd)
+        } else if let tg = targets {
+            encodeFree(cb, pipelines: p, path: path, targets: tg, sim: sim, colorIndex: colorIndex, customColor: customColor,
+                       pixelScale: pixelScale, backdrop: style.usesBackdropCapture ? backdrop : nil, output: rpd)
+        }
         if out.storageMode == .managed, let blit = cb.makeBlitCommandEncoder() { blit.synchronize(resource: out); blit.endEncoding() }
         var hdr: MTLBuffer?
-        if hdrReadback != nil, let buf = device.makeBuffer(length: side * side * 8, options: .storageModeShared), let blit = cb.makeBlitCommandEncoder() {
+        if hdrReadback != nil, let tg = targets, let buf = device.makeBuffer(length: side * side * 8, options: .storageModeShared), let blit = cb.makeBlitCommandEncoder() {
             blit.copy(from: tg.scene, sourceSlice: 0, sourceLevel: 0, sourceOrigin: MTLOrigin(x: 0, y: 0, z: 0),
                       sourceSize: MTLSize(width: side, height: side, depth: 1), to: buf, destinationOffset: 0,
                       destinationBytesPerRow: side * 8, destinationBytesPerImage: side * side * 8)
@@ -307,7 +335,36 @@ extension BubbleRenderer {
             hook(Array(UnsafeBufferPointer(start: ptr, count: side * side * 4)), side, side)
         }
         guard cb.status == .completed else { return nil }
+        let gpu = (cb.gpuEndTime - cb.gpuStartTime) * 1000
+        path.mutate { $0.lastGPUms = gpu; $0.maxGPUms = max($0.maxGPUms, gpu) }
         return BubbleRenderer.cgImage(from: out)
+    }
+
+    /// Flacher Stil: ein Pass direkt ins Ziel (Anzeigewerte, vormultipliziert), keine Zwischenziele, kein Bloom.
+    private func encodeFlat(_ cb: MTLCommandBuffer, pipeline: MTLRenderPipelineState, sim: FreeBubbleSim, width: Int, height: Int,
+                            pixelScale: Double, output: MTLRenderPassDescriptor) {
+        output.colorAttachments[0].loadAction = .clear
+        output.colorAttachments[0].clearColor = MTLClearColorMake(0, 0, 0, 0)
+        output.colorAttachments[0].storeAction = .store
+        guard let enc = cb.makeRenderCommandEncoder(descriptor: output) else { return }
+        enc.label = "Flacher Stil"
+        let center = (x: Double(width) / 2, y: Double(height) / 2)
+        var u = sim.flatUniforms(pixelScale: pixelScale, center: center)
+        enc.setRenderPipelineState(pipeline)
+        enc.setFragmentBytes(&u, length: MemoryLayout<FlatUniforms>.size, index: 0)
+        enc.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 3)
+        encodeFreeMicWarning(enc, sim: sim, center: center, pixelScale: pixelScale)
+        enc.endEncoding()
+    }
+
+    /// Mikrofon-Warnung: Figur ausgrauen + rotes Kreuz im selben Encoder (ohne Warnung nichts davon).
+    private func encodeFreeMicWarning(_ enc: MTLRenderCommandEncoder, sim: FreeBubbleSim, center: (x: Double, y: Double), pixelScale: Double) {
+        let warnAlpha = sim.micWarningCrossAlpha
+        guard warnAlpha > 0.001 else { return }
+        let g = sim.warnCrossGeometry(center: center, pixelScale: pixelScale)
+        encodeMicWarning(enc, WarnCross(center: SIMD2(Float(g.x), Float(g.y)), half: Float(g.half), angle: 0, alpha: Float(warnAlpha),
+                                        stroke: Float(FreeBubbleSim.warnCrossStroke), pixelScale: Float(pixelScale),
+                                        gray: Float(warnAlpha)))
     }
 
     private func encodeFree(_ cb: MTLCommandBuffer, pipelines p: FreeBubbleRenderPath.Pipelines, path: FreeBubbleRenderPath,
@@ -389,14 +446,7 @@ extension BubbleRenderer {
         enc.setFragmentTexture(tg.scene, index: 0)
         enc.setFragmentTexture(bloom ? tg.up[0] : tg.scene, index: 1)
         enc.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 3)
-        // Mikrofon-Warnung: Figur ausgrauen + rotes Kreuz im selben Encoder (ohne Warnung nichts davon, der Abschluss bleibt wie bisher)
-        let warnAlpha = sim.micWarningCrossAlpha
-        if warnAlpha > 0.001 {
-            let g = sim.warnCrossGeometry(center: (Double(w) / 2, Double(h) / 2), pixelScale: pixelScale)
-            encodeMicWarning(enc, WarnCross(center: SIMD2(Float(g.x), Float(g.y)), half: Float(g.half), angle: 0, alpha: Float(warnAlpha),
-                                            stroke: Float(FreeBubbleSim.warnCrossStroke), pixelScale: Float(pixelScale),
-                                            gray: Float(warnAlpha)))
-        }
+        encodeFreeMicWarning(enc, sim: sim, center: (Double(w) / 2, Double(h) / 2), pixelScale: pixelScale)
         enc.endEncoding()
     }
 }

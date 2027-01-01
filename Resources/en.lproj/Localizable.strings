@@ -544,6 +544,10 @@
 "Samt-Stern" = "Velvet Star";
 "Beeren-Cluster" = "Berry Cluster";
 "Samt-Blume" = "Velvet Flower";
+"Die 2D-Stile haben eigene Farben. Deine Farbwahl gilt wieder bei den anderen sechs Stilen." = "The 2D styles have their own colors. Your color choice applies again with the other six styles.";
+"Am Rand" = "Screen edge";
+"Nachlicht" = "Afterglow";
+"Nachhall" = "Echo";
 "Frei schwebend" = "Free floating";
 "Am Bildschirmrand" = "At the screen edge";
 "Freie Position der Bubble" = "Free position of the bubble";

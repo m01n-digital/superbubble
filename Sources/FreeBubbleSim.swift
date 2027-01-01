@@ -227,6 +227,8 @@ final class FreeBubbleSim {
 
     let style: FigureStyle
     var size: FigureSize = .medium
+    /// Flache 2D-Stile: Pegelverlauf, Nachdenken, Reaktionen und Uniforms. nil bei den 3D-Stilen, die davon nichts berühren.
+    private(set) var flat: FlatMotif?
 
     // Eingang
     private(set) var state: State = .idle
@@ -305,6 +307,7 @@ final class FreeBubbleSim {
     init(style: FigureStyle, seed: UInt32 = 7) {
         self.style = style == .classic ? .neonGel : style
         rng = seed &+ 0x9E37_79B9 &* UInt32(truncatingIfNeeded: self.style.shaderVariantIndex + 3)
+        flat = self.style.isFlat ? FlatMotif(style: self.style) : nil
         switch self.style {
         case .refraction: P = Params(k: 0.30, sharp: 2.6, kick: 3.6)
         case .velvetStar: P = Params(k: 0.27, sharp: 3.0, kick: 3.4)
@@ -369,7 +372,7 @@ final class FreeBubbleSim {
     }
 
     /// Zero-Idle: ausgeblendet und kein Diktat. Dann zeichnet der Renderer nichts mehr (der Aufrufer stoppt seinen Takt).
-    var isIdle: Bool { state == .idle && presence <= 0 && !micWarningActive }
+    var isIdle: Bool { state == .idle && presence <= 0 && !micWarningActive && flat?.reacting != true }
 
     // MARK: Mikrofon-Warnung (großes rotes Kreuz)
 
@@ -407,6 +410,7 @@ final class FreeBubbleSim {
 
     /// Sichtbare Ausdehnung (Radius in Punkten um die Figurmitte) bei voll eingeblendeter Figur, für die Lage des Labels.
     var visibleExtentPoints: Double {
+        if let f = flat { return f.extentPoints * size.scale }
         let z = Self.camZ
         var ext = 0.0
         for i in 0..<ballCount where ballR[i].max() > 0 {
@@ -421,6 +425,7 @@ final class FreeBubbleSim {
     /// Samt-Blume: auf der projizierten Gesichts-Kugel; übrige Stile: auf der Figurmitte, Größe aus der sichtbaren Ausdehnung.
     func warnCrossGeometry(center: (x: Double, y: Double), pixelScale: Double) -> (x: Double, y: Double, half: Double) {
         let ppu = pointsPerUnit * (pixelScale.isFinite && pixelScale > 0 ? pixelScale : 1)
+        if let f = flat { return (center.x, center.y, f.warnCrossHalfPoints * size.scale * (pixelScale.isFinite && pixelScale > 0 ? pixelScale : 1)) }
         let z = Self.camZ
         if style == .velvetFlower, Self.flowerFaceIndex < ballCount {
             let c = ballC[Self.flowerFaceIndex], r = ballR[Self.flowerFaceIndex]
@@ -447,12 +452,18 @@ final class FreeBubbleSim {
         ducking = false
         presence = 0
         dragVel = (0, 0)
+        if flat != nil { flat?.reset(); thinkW = 0 }
         rebuildBalls()
     }
 
     // MARK: Eingang
 
     func setState(_ s: State) {
+        let recording = s == .listening || s == .speaking
+        if flat != nil, recording, state != .listening, state != .speaking {   // neue Aufnahme: ohne Pegel und Verlauf der vorigen
+            flat?.restart(presence: presence)
+            thinkW = 0
+        }
         state = s
         if s == .idle || s == .thinking || s == .processing {
             levelIn = 0; sylIn = 0; angerIn = 0; whisperIn = 0; loudIn = 0; bandsIn = nil; tIn = .silent; hasTimbre = false
@@ -463,6 +474,7 @@ final class FreeBubbleSim {
     /// holding (Bauch-Ablage, nur klassisch) -> ruhiges Zuhören.
     func setDrive(_ d: BubbleSim.Drive) {
         if d == .speaking { cancelMicWarning() }   // neues Diktat bricht die Mikrofon-Warnung sofort ab
+        if d == .speaking || d == .thinking { cancelReaction() }
         switch d {
         case .none: setState(.idle)
         case .speaking: setState(.speaking)
@@ -516,10 +528,18 @@ final class FreeBubbleSim {
 
     /// Antippen: alle Kugeln stülpen sich kräftig aus, das Gebilde schwillt kurz an.
     func poke() {
+        if flat != nil { flat?.tap(); return }
         for i in 0..<FreeBubbleUniforms.maxBalls { bulgeV[i] += P.kick * (0.9 + 0.5 * jit[i].x) }
         growthV += 2.2
         for d in 0..<4 { dropUntil[d] = time + 0.30 + 0.1 * Double(d) }
     }
+
+    /// „Aha!“ / „Hä?“ der flachen Stile: hält das Motiv ohne Diktat kurz sichtbar, danach normales Abtauchen.
+    /// Die 3D-Stile kennen hier nur das Ausbubbeln beim „Aha!“ (`poke`).
+    func startReaction(_ r: BubbleSim.Reaction) {
+        if flat != nil { flat?.react(r) } else if r == .aha { poke() }
+    }
+    func cancelReaction() { flat?.cancelReaction() }
 
     // MARK: Schritt
 
@@ -585,7 +605,7 @@ final class FreeBubbleSim {
         time += dt
         if warnLeft > 0 { warnLeft = max(0, warnLeft - dt) }
         // Präsenz (sanftes Ein-/Ausblenden, Zero-Idle bei 0); die Mikrofon-Warnung hält die Figur ohne Diktat sichtbar
-        let presT = (state == .idle && warnLeft <= 0) || ducking ? 0.0 : 1.0
+        let presT = (state == .idle && warnLeft <= 0 && flat?.reacting != true) || ducking ? 0.0 : 1.0
         presence += (presT - presence) * kf(dt, presT > presence ? 7 : 9)
         if presT == 0 && presence < 0.002 { presence = 0 }
         if presT == 1 && presence > 0.998 { presence = 1 }
@@ -641,6 +661,13 @@ final class FreeBubbleSim {
         whisperW += ((mood == .whisper ? 1 : 0) - whisperW) * kf(dt, 7)
         thinkW += ((mood == .think ? 1 : 0) - thinkW) * kf(dt, 4)
         silenceW += ((mood == .silent ? 1 : 0) - silenceW) * kf(dt, 4)
+
+        if flat != nil {
+            flat?.step(dt, loudness: L, syllable: recording ? sylIn : 0, think: thinkW, warning: micWarningActive)
+            growth = flat?.level ?? 0
+            stepJelly(dt)
+            return
+        }
 
         // Wachstum: Feder auf das Lautheits-Ziel (ζ 0,72, ~1,4 Hz) – Silben bewegen, Wortfugen reißen nicht ab.
         var gT = recording ? FreeBubbleSim.growthTarget(loudness: loudHeld, knots: knots) : 0
@@ -733,7 +760,11 @@ final class FreeBubbleSim {
             drop[d] = min(1.3, max(-0.2, drop[d]))
         }
 
-        // Zug-Trägheit: gedämpfte Feder (Wabbeln und Nachziehen)
+        stepJelly(dt)
+    }
+
+    /// Zug-Trägheit: gedämpfte Feder (Wabbeln und Nachziehen).
+    private func stepJelly(_ dt: Double) {
         let jt = SIMD2(min(0.25, max(-0.25, -dragVel.x * 0.0009)), min(0.25, max(-0.25, -dragVel.y * 0.0009)))
         jellyV += ((jt - jelly) * 70 - jellyV * 9) * dt
         jelly += jellyV * dt
@@ -1335,6 +1366,11 @@ final class FreeBubbleSim {
     }
 
     private func rebuildBalls() {
+        if let f = flat {   // flache Stile haben keine Kugeln; `bound` nur für Diagnose
+            ballCount = 0
+            bound = presence > 0 ? f.extentPoints / basePointsPerUnit * presence : 0
+            return
+        }
         var n = 0
         let g = max(0, growth)
         // Wachstumskurve je Stil (gleiche Stufen-Größen trotz unterschiedlicher Formen): Beeren 0,85, Blume 0,74, Gel 0,85, Stern 1,0
@@ -1418,6 +1454,18 @@ final class FreeBubbleSim {
     var blink: Double {
         let b = abs((time + 0.28).truncatingRemainder(dividingBy: 4.85) - 0.14)
         return min(1, max(0, 1 - b / 0.118)) * (1 - heat)
+    }
+
+    /// Uniforms der flachen Stile (Bedeutung von `pixelScale` und `center` wie unten).
+    func flatUniforms(pixelScale: Double, center: (x: Double, y: Double)) -> FlatUniforms {
+        let ppp = size.scale * (pixelScale.isFinite && pixelScale > 0 ? pixelScale : 1)
+        let lag = SIMD2(jelly.x, -jelly.y) * 75   // Welt (y nach oben) -> Punkte (y nach unten)
+        return (flat ?? FlatMotif(style: style)).uniforms(center: center, pixelsPerPoint: ppp, presence: presence, lag: lag, crossAlpha: micWarningCrossAlpha)
+    }
+
+    /// Flache Stile: liegt der Punkt (Panel-Punkte ab Figurmitte, y nach unten) auf der sichtbaren Gestalt?
+    func flatHits(x: Double, y: Double) -> Bool {
+        flat != nil && flatUniforms(pixelScale: 1, center: (0, 0)).covers(style, x: x, y: y)
     }
 
     /// Uniforms für den Shader. `pixelScale` = Pixel je Punkt (Retina 2). `center` = Figurmitte in Zielpixeln (Ursprung oben links).

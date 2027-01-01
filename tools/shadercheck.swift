@@ -50,7 +50,22 @@ do {
         FileHandle.standardError.write("Freie Einstiege außerhalb von SUPERBUBBLE_FREE_PASS: \(leaked.joined(separator: ", "))\n".data(using: .utf8)!)
         exit(1)
     }
-    print("Shader OK (\(device.name)): \(required.joined(separator: ", ")); eigene Farbe: \(requiredCustom.joined(separator: ", ")); freie Stile: \(requiredFree.joined(separator: ", "))")
+    // Flache 2D-Stile: eigene Kompilationseinheit (SUPERBUBBLE_EMPTY_PASS + SUPERBUBBLE_FLAT_PASS), getrennt von allen anderen.
+    let flatOptions = MTLCompileOptions()
+    flatOptions.preprocessorMacros = ["SUPERBUBBLE_EMPTY_PASS": NSNumber(value: 1), "SUPERBUBBLE_FLAT_PASS": NSNumber(value: 1)]
+    let flat = try device.makeLibrary(source: source, options: flatOptions)
+    let requiredFlat = ["flat_quad_vs", "flat_nachlicht_fs", "flat_nachhall_fs"]
+    let missingFlat = requiredFlat.filter { flat.makeFunction(name: $0) == nil }
+    if !missingFlat.isEmpty {
+        FileHandle.standardError.write("Shader-Funktionen (flache Stile) fehlen: \(missingFlat.joined(separator: ", "))\n".data(using: .utf8)!)
+        exit(1)
+    }
+    let flatLeaked = requiredFlat.filter { name in [library, custom, free].contains { $0.makeFunction(name: name) != nil } }
+    if !flatLeaked.isEmpty {
+        FileHandle.standardError.write("Flache Einstiege außerhalb von SUPERBUBBLE_FLAT_PASS: \(flatLeaked.joined(separator: ", "))\n".data(using: .utf8)!)
+        exit(1)
+    }
+    print("Shader OK (\(device.name)): \(required.joined(separator: ", ")); eigene Farbe: \(requiredCustom.joined(separator: ", ")); flache Stile: \(requiredFlat.joined(separator: ", ")); freie Stile: \(requiredFree.joined(separator: ", "))")
 } catch {
     FileHandle.standardError.write("Shader-Fehler:\n\(error)\n".data(using: .utf8)!)
     exit(1)

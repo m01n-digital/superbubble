@@ -544,6 +544,10 @@
 "Samt-Stern" = "Samt-Stern";
 "Beeren-Cluster" = "Beeren-Cluster";
 "Samt-Blume" = "Samt-Blume";
+"Die 2D-Stile haben eigene Farben. Deine Farbwahl gilt wieder bei den anderen sechs Stilen." = "Die 2D-Stile haben eigene Farben. Deine Farbwahl gilt wieder bei den anderen sechs Stilen.";
+"Am Rand" = "Am Rand";
+"Nachlicht" = "Nachlicht";
+"Nachhall" = "Nachhall";
 "Frei schwebend" = "Frei schwebend";
 "Am Bildschirmrand" = "Am Bildschirmrand";
 "Freie Position der Bubble" = "Freie Position der Bubble";

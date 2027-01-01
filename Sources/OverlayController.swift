@@ -643,10 +643,12 @@ final class OverlayController: NSObject, MTKViewDelegate {
         onPanelGeometryChanged?()
     }
 
-    /// Zeiger über der sichtbaren freien Figur? (Kreis um die Panelmitte, Radius aus der projizierten Grenzkugel.)
+    /// Zeiger über der sichtbaren freien Figur? Flache Stile: ihre sichtbare Gestalt. 3D-Stile: Kreis um die Panelmitte, Radius
+    /// aus der projizierten Grenzkugel.
     func freeHits(globalPoint g: NSPoint) -> Bool {
         guard isFreeFloating, presence == .visible, let fs = freeSim, fs.presence > 0.25 else { return false }
         let f = contentFrame
+        if fs.flat != nil { return fs.flatHits(x: Double(g.x - f.midX), y: Double(f.midY - g.y)) }
         let R = fs.bound, z = FreeBubbleSim.camZ
         guard R > 0, R < z * 0.9 else { return false }
         let projected = R * z / (z * z - R * R).squareRoot() * fs.pointsPerUnit
@@ -871,7 +873,7 @@ final class OverlayController: NSObject, MTKViewDelegate {
             // Aktivität endet während des Space-Duck: kein Wiederauftauchen (auch nicht für eine Abschluss-Reaktion),
             // normales Abtauchen in den Ruhezustand.
             if sim.spaceDucking { stats.spaceDuckAborts += 1; sim.cancelReaction(); spaceDuckEndedByIdle = true }
-            if let fs = freeSim, fs.ducking { stats.spaceDuckAborts += 1; fs.ducking = false; spaceDuckEndedByIdle = true }
+            if let fs = freeSim, fs.ducking { stats.spaceDuckAborts += 1; fs.ducking = false; fs.cancelReaction(); spaceDuckEndedByIdle = true }
             spaceDuckBottomSince = 0
             sim.setDrive(.none)
             freeSim?.setDrive(.none)
@@ -887,8 +889,9 @@ final class OverlayController: NSObject, MTKViewDelegate {
         // Aktivität endete mitten im Space-Duck: kein Hochploppen für eine nachgereichte Reaktion, weiter in den Ruhezustand.
         if spaceDuckEndedByIdle { stats.spaceDuckReactionsSuppressed += 1; return }
         if isFreeFloating {
-            // Freie Stile haben kein Gesichts-Repertoire für „Aha!“/„Hä?“: ein kurzes Ausbubbeln beim „Aha!“, sonst nichts.
-            if case .aha = reaction { freeSim?.poke() }
+            // 3D-Stile haben kein Gesichts-Repertoire für „Aha!“/„Hä?“: ein kurzes Ausbubbeln beim „Aha!“, sonst nichts.
+            // Flache Stile: heller Impuls bzw. zwei zögernde Impulse, erst danach tauchen sie ab.
+            freeSim?.startReaction(reaction)
             forceInputTick = true
             return
         }
@@ -899,6 +902,7 @@ final class OverlayController: NSObject, MTKViewDelegate {
     /// LAB: laufende Reaktion sofort beenden (z. B. sobald ein neues Diktat das Mikrofon anfordert).
     func cancelReaction() {
         sim.cancelReaction()
+        freeSim?.cancelReaction()
     }
 
     // MARK: Mikrofon-Warnung

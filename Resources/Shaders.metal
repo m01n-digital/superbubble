@@ -2244,6 +2244,234 @@ fragment float4 free_final_fs(FreeQuadOut in [[stage_in]],
 #endif
 
 // ---------------------------------------------------------------------------------------------
+// Flache 2D-Stile: Nachlicht und Nachhall. Eigene Kompilationseinheit (nur mit
+// SUPERBUBBLE_EMPTY_PASS + SUPERBUBBLE_FLAT_PASS); alle Namen tragen das Präfix fl/Flat/flat_.
+// Ein einziger Pass direkt ins Ziel: Anzeigewerte (sRGB), vormultipliziert, außerhalb des Motivs streng RGBA 0.
+//
+// Freistellen: Jeder Entwurf hat eine Farbe C vor einem festen Grund B. Ausgegeben wird rgb = C − (1 − a)·B; über B
+// gelegt ergibt das für jede Deckkraft a wieder genau C. Am Saum gilt das für die Farbe nötige
+// Mindestmaß (reiner Farbschein ohne Hof), im Körper steigt a auf 1, damit das Motiv auch auf Weiß satt bleibt.
+// ---------------------------------------------------------------------------------------------
+#ifdef SUPERBUBBLE_FLAT_PASS
+struct FlatUniforms {
+    float4 view;      // xy Motivmitte (Zielpixel, Ursprung oben links), z Pixel je Punkt bei Größe Mittel, w Deckkraft des Warnkreuzes
+    float4 state;     // x Deckkraft (Auf-/Abtauchen), y Maßstab, z gehaltener Pegel, w schneller Pegel
+    float4 extra;     // xy Nachziehen beim Verschieben (Punkte, y nach unten), z Mikrofon-Warnung, w Lichtblitz
+    float4 echo;      // Nachhall: Kern (xy, r, glow). Nachlicht: xy Mitte, z Verschwinden, w Halbbreite
+    float4 past[4];   // Nachlicht: Hülle und Farbfronten; Nachhall: 4 Farbringe (xy, r, glow)
+};
+
+struct FlatQuadOut {
+    float4 position [[position]];
+};
+
+vertex FlatQuadOut flat_quad_vs(uint vid [[vertex_id]]) {
+    FlatQuadOut o;
+    float2 p = float2(float((vid << 1) & 2), float(vid & 2));
+    o.position = float4(p * 2. - 1., 0., 1.);
+    return o;
+}
+
+/// Punkt im Motiv (Punkte bei Größe Mittel, y nach unten); beim Verschieben hängen die äußeren Teile stärker nach.
+static float2 flPoint(constant FlatUniforms &U, float2 pos) {
+    float2 q = (pos - U.view.xy) / U.view.z;
+    q -= U.extra.xy * (.35 + .65 * smoothstep(0., 150., length(q)));
+    return q / max(U.state.y, .01);
+}
+
+/// Weiches rundes Fenster: ab 230 pt (Panelrand bei 235) ist alles exakt 0.
+static float flWindow(constant FlatUniforms &U, float2 pos) {
+    return 1. - smoothstep(204., 230., length(pos - U.view.xy) / U.view.z);
+}
+
+static float flMax(float3 c) { return max(c.r, max(c.g, c.b)); }
+
+static float4 flCompose(float3 C, float3 B, float a, float fade) {
+    float3 rgb = clamp(C - (1. - a) * B, 0., a);
+    return float4(rgb, a) * fade;
+}
+
+static float flGrain(float2 p) {
+    float3 n = fract(p.xyx * float3(.1031, .1030, .0973));
+    n += dot(n, n.yzx + 33.33);
+    return fract((n.x + n.y) * n.z) - .5;
+}
+
+// ---- Nachlicht -------------------------------------------------------------------------------------------------
+
+// Der Kern folgt beim Ein- und Ausblenden dem Kreuz. Seine längste Diagonale bis zum
+// Strichende beträgt rund 60 pt. Nach außen geht die Deckung weich in die Aura über.
+static float flWarningCore(constant FlatUniforms &U, float2 pos) {
+    float radius = length(pos - U.view.xy) / U.view.z;
+    return U.view.w * (1. - smoothstep(64., 82., radius));
+}
+
+static float flSoft(float d, float blur) { return 1. / (1. + exp(clamp(d / blur, -24., 24.))); }
+/// Eine durchgehende Hülle wie in der Vorlage. Ihr unterer Rand ist elliptisch,
+/// nach oben verliert sich das Licht ohne Abschlusskante. Zwei gegenläufige
+/// Farbbögen treffen sich darin, ihre Lage ist unabhängig vom Rand.
+fragment float4 flat_nachlicht_fs(FlatQuadOut in [[stage_in]], constant FlatUniforms &U [[buffer(0)]]) {
+    float win = flWindow(U, in.position.xy);
+    if (win <= 0.) return float4(0.);
+    float2 p = flPoint(U, in.position.xy) - U.echo.xy;
+    float4 shell = U.past[0], wave = U.past[1];
+    float u = (p.x + shell.z * p.y) / U.echo.w;
+    float v = max(0., p.y) / shell.x;
+    float t = max(0., -p.y / shell.y);
+    float edge = (length(float2(u, v)) - 1.) * U.echo.w;
+    float mask = flSoft(edge, 5. + 6. * t) * exp(-t * t * (1. + .55 * u * u + .40 * t * t));
+
+    // An der hellsten Stelle überlappen sich die Lichtfronten immer.
+    // Der seitliche Versatz zieht die Linse quer durch die Aura.
+    float x = u - wave.z;
+    float y = p.y - wave.x - wave.y * u;
+    float bow = wave.w * (1. - exp(-1.65 * x * x));
+    float dw = (bow - wave.w - y) / 64.;
+    float dc = (bow - wave.w + y) / 64.;
+    float gone = U.echo.z;
+    float red = flSoft(dw, .117);
+    float cool = flSoft(dc, .105);
+    float lens = red * cool;
+    float green = flSoft(dw - .34, .15) * flSoft(dc - .34, .18);
+    float body = flSoft(dc - .06, .135);
+    float blue = body * mix(1., smoothstep(-.70, .40, -y / 64.), red);
+    float deep = smoothstep(.08, .95, t);
+    float3 glow = float3(.84 * red - .10 * lens * (1. - blue) + .16 * lens * blue + .05 * body * (1. - red),
+                         .64 * green + .33 * lens + .24 * body * (1. - .75 * deep) * (1. - red),
+                         (1. - .16 * deep) * blue + .12 * lens + .02 * red);
+    glow /= max(max(red, body), .003);
+    glow *= 1. + .35 * U.extra.w;
+    glow = 1. - log(1. + exp(14. * (1. - glow))) / 14.;
+    // Über Weiß die Linsenenden in Grün auslaufen lassen, damit am Rand kein heller Spalt entsteht.
+    float rim = smoothstep(.34, .88, abs(u));
+    float seam = rim * smoothstep(.02, .72, min(glow.r, glow.b));
+    glow += float3(.04 * rim * red, .20 * seam, -seam);
+    // Den jeweils schwächeren Kanal an beiden Rändern weich zurücknehmen.
+    glow.rb -= min(glow.r, glow.b) * rim * float2(1. - red, red);
+    glow = mix(glow, float3(.08, .36 + .42 * lens, 1.), gone);
+    glow *= max(1., .90 / max(.01, flMax(glow)));
+    float noise = flGrain(in.position.xy) + .56 * flGrain(floor(in.position.xy * .41));
+    glow = clamp(glow + .022 * noise, 0., 1.);
+    if (U.view.w > .001) mask = max(mask, flWarningCore(U, in.position.xy));
+    return flCompose(glow * mask, float3(0.), mask, win * U.state.x);
+}
+
+// ---- Nachhall --------------------------------------------------------------------------------------------------
+
+constant float FL_ECHO_SCALE = 440.;    // Punkte je Entwurfseinheit
+
+static float flGauss(float x) { return exp(-x * x); }
+
+/// Nachhall: weich von innen leuchtender warmer Kern mit hellem Saum + 4 gekoppelte, gefederte Farbringe (in `U.echo`
+/// und `U.past[0..3]` als xy=Mitte, z=Radius, w=Anregung gepackt) plus zarter 5. Außenhauch. Jeder Ring trägt neben
+/// seinem leuchtenden Rand eine durchleuchtete Linsen-Füllung, damit zwischen Kern und erstem Ring kein Loch oder dunkler
+/// Fleck entsteht; Überlagerungen addieren sich stets zu hellerem, farbigerem Licht.
+fragment float4 flat_nachhall_fs(FlatQuadOut in [[stage_in]], constant FlatUniforms &U [[buffer(0)]]) {
+    float win = flWindow(U, in.position.xy);
+    if (win <= 0.) return float4(0.);
+    float2 p = flPoint(U, in.position.xy) * float2(1., -1.) / FL_ECHO_SCALE;
+    float2 drag = float2(U.extra.x, -U.extra.y) / FL_ECHO_SCALE;
+
+    float4 bodies[5] = { U.echo, U.past[0], U.past[1], U.past[2], U.past[3] };
+    float2 c0 = bodies[0].xy;
+    float r0 = max(bodies[0].z, .01);
+    float g0 = bodies[0].w;
+    float d0 = length(p - c0);
+
+    // Warmer Kern wie im Entwurf: leuchtet weich von innen nach außen mit hellem Pfirsich-Saum und warmer Korallen-Aura
+    float coreRim = flGauss((d0 - r0 * .96) / (.017 + .005 * g0));
+    float coreAura = flGauss((d0 - r0) / .075);
+    float3 light = float3(2.15, .44, .045) * flGauss(d0 / (r0 * 1.02))
+                 + float3(1.05, .46, .075) * flGauss(d0 / (r0 * .62)) * (.85 + .45 * g0)
+                 + float3(1.25, .46, .30) * coreRim * (.76 + .38 * g0)
+                 + float3(.78, .12, .055) * coreAura * (.78 + .26 * g0);
+
+    // 4 satte Farbringe: Koralle-Pink -> elektrisches Magenta -> tiefes Violett -> Kobaltblau
+    const float3 hues[4] = {
+        float3(1.04, .11, .40),
+        float3(.92, .045, .82),
+        float3(.42, .055, 1.06),
+        float3(.045, .28, 1.08)
+    };
+    const float fillW[4] = { .36, .21, .14, .10 };
+
+    float sumRim = coreRim * .58;
+    float sumRimSq = sumRim * sumRim;
+    float3 sumHueRim = float3(1.0, .54, .34) * sumRim;
+
+    for (int i = 1; i < 5; i++) {
+        float n = float(i);
+        float2 ci = bodies[i].xy - drag * (.08 * n);
+        float ri = max(bodies[i].z, .01);
+        float gi = bodies[i].w;
+        float s = length(p - ci) - ri;
+        float w = .0095 + .0024 * n + .0010 * n * n;
+        w *= .72 + 1.40 * (1. - smoothstep(-.044, .026, s));
+        float rim = flGauss(s / w);
+        float halo = flGauss(s / (w * 2.5));
+        // Durchleuchtete Linsen-Füllung im Inneren des Rings (am Rand kräftiger, nach innen weich):
+        // verhindert dunkle/transparente Halbmonde zwischen Kern und Ring 1 und macht Überschneidungen reicher.
+        float insideDisc = 1. - smoothstep(-.018, .018, s);
+        float innerGrad = exp(max(s, -.24) * 4.8);
+        float bodyFill = insideDisc * fillW[i - 1] * (.32 + .68 * innerGrad);
+        float e = (.92 - .10 * n) * (.68 + .70 * gi);
+        float3 hue = hues[i - 1];
+        light += hue * e * (1.12 * rim + .15 * halo + bodyFill);
+
+        float band = rim * (.48 + .46 * gi);
+        sumRim += band;
+        sumRimSq += band * band;
+        sumHueRim += hue * band;
+    }
+
+    // Zarter 5. Außenhauch (Cyan-Kobalt) jenseits des blauen Rings, nur bei bewegter Stimme
+    float2 c3 = bodies[3].xy - drag * .24, c4 = bodies[4].xy - drag * .32;
+    float2 c5 = c4 + (c4 - c3) * .68;
+    float r5 = bodies[4].z + max(.010, (bodies[4].z - bodies[3].z) * .68);
+    float s5 = length(p - c5) - r5;
+    float e5 = .22 * smoothstep(.12, .68, bodies[4].w);
+    light += float3(.03, .38, 1.04) * e5 * (flGauss(s5 / .026) * .72 + flGauss(s5 / .072) * .28);
+
+    // Optische Überschneidungs-Kaustik: wo Ringe sich kreuzen oder stapeln, leuchtet es heller und farbiger auf
+    float cross = max(0., sumRim * sumRim - sumRimSq);
+    float3 crossHue = sumHueRim / max(sumRim, 1e-3);
+    light += mix(crossHue, float3(1.0, .78, .64), .30) * cross * (.28 + .24 * U.state.w);
+
+    light *= 1. + .48 * U.extra.w;
+
+    // Weiches filmisches Tonemapping: Kern glüht warm-golden von innen mit hellem Saum, Ringe bleiben satt ohne Weißausbruch
+    float peakL = flMax(light);
+    float mapped = 1. - exp(-peakL * 1.35);
+    float3 pure = peakL > 1e-4 ? light * (mapped / peakL) : float3(0.);
+    float3 expCol = 1. - exp(-light * 1.35);
+    float3 color = mix(expCol, pure, .22);
+
+    // Wo sich links alle Ränder stapeln, bleibt die Farbe satt statt ins Weiße zu kippen (über Weiß sonst eine blasse Sichel)
+    float lit = flMax(color), pale = min(color.r, min(color.g, color.b));
+    float keep = pale - .55 * max(0., pale - .56) * smoothstep(r0 * .85, r0 * 1.2, d0);
+    color = lit - (lit - color) * ((lit - keep) / max(lit - pale, 1e-3));
+    color = max(color, 0.);
+
+    float m = flMax(color);
+    float g = flGrain(in.position.xy) + flGrain(floor(in.position.xy / 3.));
+    color = clamp(color + g * (.011 + .012 * color.r) * smoothstep(.02, .35, m), 0., 1.);
+
+    // Freistellung ohne Rußrand über Weiß und mit vollem Leuchten über Schwarz:
+    // Im Saum gilt a = max(rgb) (null Abdunklung über Weiß), im Kern trägt deckende Farbe (und die Mikrofon-Warnung).
+    float coreFill = 1. - smoothstep(r0 * .72, r0 * 1.05, d0);
+    float peak = flMax(color);
+    float a = max(peak, coreFill * max(smoothstep(.10, .38, peak), U.extra.z));
+    if (U.view.w > .001) {
+        float support = flWarningCore(U, in.position.xy);
+        a = max(a, support);
+        // Die übereinanderliegenden Ringe auch in Silbergrau vom hellen Kern absetzen.
+        color *= 1. - .40 * support * smoothstep(.50 * r0, .90 * r0, d0) * (1. - .70 * coreRim);
+    }
+    return flCompose(color, float3(0.), a, win * U.state.x);
+}
+#endif
+
+// ---------------------------------------------------------------------------------------------
 // Mikrofon-Warnung: Figur ausgrauen und großes rotes Kreuz auf dem Gesicht (Klassisch, Samt-Blume) bzw. mittig auf der Figur
 // (übrige freie Stile).
 // Eigene, winzige Kompilationseinheit: der Renderer übersetzt NUR den Text zwischen den beiden Markierungszeilen unten

@@ -339,8 +339,11 @@ final class SettingsWindowController: NSObject, NSWindowDelegate, NSTextViewDele
         prepareForShow(section)
         guard let w = window else { return }
         system.activateApp()
-        if !w.isVisible && !w.isMiniaturized { w.center() }
+        let opening = !w.isVisible
+        if opening && !w.isMiniaturized { w.center() }
         system.orderFront(w)
+        // Beim ersten Anzeigen wählt AppKit unter Umständen selbst das erste Farbfeld aus.
+        if opening && w.firstResponder is ColorSwatchView { w.makeFirstResponder(nil) }
         if activeObserver == nil {
             // Rückkehr aus den Systemeinstellungen: Freigaben sofort neu lesen.
             activeObserver = NotificationCenter.default.addObserver(forName: NSApplication.didBecomeActiveNotification, object: nil, queue: .main) { [weak self] _ in
@@ -399,6 +402,7 @@ final class SettingsWindowController: NSObject, NSWindowDelegate, NSTextViewDele
     var offscreenWidth: CGFloat = 760
     /// Prüfungen: Farbfeld-Reihe der Seite „Figur & Aussehen“.
     private(set) weak var swatchGridForTest: SwatchGridView?
+    private(set) weak var colorHintForTest: WrappingLabel?
 
     /// Nur für Fenster-PNGs/Prüfungen: aufbauen und füllen, ohne das Fenster zu zeigen oder die App nach vorn zu holen.
     func prepareOffscreen(_ section: Section) {
@@ -435,6 +439,7 @@ final class SettingsWindowController: NSObject, NSWindowDelegate, NSTextViewDele
         contentStack.addArrangedSubview(page)
         page.widthAnchor.constraint(equalTo: contentStack.widthAnchor, constant: -2 * SettingsStyle.pageInsetX).isActive = true
         refresh()
+        if section == .appearance { window?.recalculateKeyViewLoop() }
         scrollView?.contentView.scroll(to: .zero)
         scrollView?.reflectScrolledClipView(scrollView!.contentView)
         window?.contentView?.layoutSubtreeIfNeeded()
@@ -608,6 +613,7 @@ final class SettingsWindowController: NSObject, NSWindowDelegate, NSTextViewDele
     /// Klick auf ein Farbfeld. „Eigene Farbe“ wählt Farb-ID 6 und öffnet den Farbwähler (auch bei schon aktiver eigener
     /// Farbe); eine feste Farbe löst den Farbwähler. Gesperrt (Testlauf): nur `blockedActions`, kein Farbwähler.
     private func pickColor(_ id: Int) {
+        guard !snapshot.figureStyle.hasOwnColors else { return }
         if id == CustomBubbleColor.colorId {
             guard send(.color(id)) else { return }
             openColorPanel()
@@ -637,7 +643,7 @@ final class SettingsWindowController: NSObject, NSWindowDelegate, NSTextViewDele
     }
 
     @objc func colorPanelChanged(_ sender: NSColorPanel) {
-        guard !locked, let c = CustomBubbleColor(color: sender.color) else { return }
+        guard !locked, !snapshot.figureStyle.hasOwnColors, colorPanelTargetsUs, let c = CustomBubbleColor(color: sender.color) else { return }
         pendingCustomColor = c
         if customColorThrottle == nil { flushCustomColor() }
     }
@@ -703,16 +709,16 @@ final class SettingsWindowController: NSObject, NSWindowDelegate, NSTextViewDele
         guard let t = customPortraitTarget else { return }
         customPortraitTarget = nil
         if let img = previewEngine?.portrait(colorId: CustomBubbleColor.colorId, customColor: t.color) { t.swatch?.portrait = img }
-        refreshClassicStyleTile()   // die Klassisch-Kachel zeigt dasselbe Porträt
+        if styleThumbColor.0 == CustomBubbleColor.colorId { refreshClassicStyleTile() }
     }
 
     // MARK: Stil-Miniaturen (Etappe 2, asynchron seit Etappe 3b)
     //
     // Der Hauptthread plant nur und setzt fertige Bilder ein: freie Stile rendert `FigurePreviewEngine` auf ihrer eigenen
-    // Hintergrund-Queue (nie Shader-Warten, GPU-Ende oder Readback hier), Klassisch kommt aus dem Porträt-Cache der Farbfelder.
-    // Vollständig ist eine Farbe erst, wenn wirklich alle 6 Kacheln ein Bild haben: Fensterschluss bricht laufende Arbeit ab und
+    // Hintergrund-Queue (nie Shader-Warten, GPU-Ende oder Readback hier). Klassisch hat einen eigenen Ausschnitt im Porträt-Cache.
+    // Vollständig ist eine Farbe erst, wenn wirklich alle acht Kacheln ein Bild haben: Fensterschluss bricht laufende Arbeit ab und
     // vergisst den Farbschlüssel; jedes `refresh()` plant fehlende Kacheln wieder ein (Schließen vor dem ersten Kachel-Takt,
-    // Wiederöffnen mit derselben Farbe -> trotzdem 6/6).
+    // Wiederöffnen mit derselben Farbe -> trotzdem 9/9).
 
     private weak var styleGridForTest: StyleGridView?
     private var styleThumbTiles: [StyleTileView] = []
@@ -751,7 +757,7 @@ final class SettingsWindowController: NSObject, NSWindowDelegate, NSTextViewDele
             t.placeholderColor = pal.mid
             if let e = previewEngine, let img = e.cachedStyleThumbnail(t.style, colorId: colorId, customColor: customColor) {
                 t.thumbnail = img
-            } else {
+            } else if t.style != .classic || snapshotMode || t.thumbnail == nil {
                 t.thumbnail = nil
                 missing.append(t)
             }
@@ -773,7 +779,7 @@ final class SettingsWindowController: NSObject, NSWindowDelegate, NSTextViewDele
         var needShaders = false
         for t in styleThumbTiles where t.thumbnail == nil {
             let r = engine.requestStyleThumbnail(t.style, colorId: cid, customColor: cc) { [weak self, weak t] img in
-                guard let self, let t, self.styleThumbKey == key, let img else { return }
+                guard let self, let t, t.style.hasOwnColors || self.styleThumbKey == key, let img else { return }
                 t.thumbnail = img
                 self.styleThumbDeliveries += 1
             }
@@ -790,11 +796,13 @@ final class SettingsWindowController: NSObject, NSWindowDelegate, NSTextViewDele
         }
     }
 
-    /// Klassisch-Kachel nachziehen, sobald das Porträt der aktuellen Farbe existiert (eigene Farbe: nach dem Übersetzen).
+    /// Feste Farben sofort aus dem Cache anzeigen. Bei einem Cache-Miss das Bild bis zum Porträt-Render behalten.
     private func refreshClassicStyleTile() {
-        guard let e = previewEngine, let t = styleThumbTiles.first(where: { $0.style == .classic }), t.thumbnail == nil else { return }
+        guard let e = previewEngine, let t = styleThumbTiles.first(where: { $0.style == .classic }) else { return }
         let (cid, cc) = styleThumbColor
-        if let img = e.cachedStyleThumbnail(.classic, colorId: cid, customColor: cc) { t.thumbnail = img }
+        t.placeholderColor = StatusIcon.palette(colorId: cid, customColor: cc).mid
+        let image = e.cachedStyleThumbnail(.classic, colorId: cid, customColor: cc)
+        if let image, t.thumbnail !== image { t.thumbnail = image }
     }
 
     /// Farbänderung (auch beim Ziehen im Farbwähler): gebündelt nach kurzer Ruhe neu planen.
@@ -804,6 +812,7 @@ final class SettingsWindowController: NSObject, NSWindowDelegate, NSTextViewDele
         if snapshotMode { updateStyleThumbnails(colorId: colorId, customColor: customColor); return }
         styleThumbKey = key
         styleThumbColor = (colorId, customColor)
+        refreshClassicStyleTile()
         previewEngine?.beginStyleThumbnailBatch()   // Aufträge der alten Farbe sind überholt
         styleThumbTimer?.invalidate()
         styleThumbTimer = SettingsWindowController.commonTimer(0.15) { [weak self] _ in
@@ -813,7 +822,7 @@ final class SettingsWindowController: NSObject, NSWindowDelegate, NSTextViewDele
         }
     }
 
-    /// Bei jedem `refresh()`: neue Farbe -> neu planen; gleiche Farbe, aber noch nicht 6/6 und nichts unterwegs -> Fehlendes
+    /// Bei jedem `refresh()`: neue Farbe -> neu planen; gleiche Farbe, aber noch nicht 9/9 und nichts unterwegs -> Fehlendes
     /// erneut anfordern (deckt Schließen/Wiederöffnen, verdecktes Fenster und späte Shader ab).
     private func syncStyleThumbnails(colorId: Int, customColor: CustomBubbleColor) {
         if styleThumbKey != "\(colorId)|\(customColor.hex)" { scheduleStyleThumbnails(colorId: colorId, customColor: customColor); return }
@@ -1510,9 +1519,14 @@ final class SettingsWindowController: NSObject, NSWindowDelegate, NSTextViewDele
 
     private func buildAppearance(_ b: PageBuilder) -> (SettingsSnapshot) -> Void {
         let s0 = snapshot
-        // Stil: 3 × 2 Kacheln mit echten Metal-Miniaturen (asynchron gecacht; nur im Fenstertest fertig gerendert abgewartet)
+        // Stil: 4 × 2 Kacheln mit echten Metal-Miniaturen (asynchron gecacht; nur im Fenstertest fertig gerendert abgewartet)
         let styleTiles = FigureStyle.allCases.map { StyleTileView(style: $0) }
-        for t in styleTiles { t.onClick = { [weak self] st in self?.send(.figureStyle(st)) } }
+        for t in styleTiles {
+            t.onClick = { [weak self] st in
+                if st.hasOwnColors { self?.detachColorPanel(keepPending: true) }
+                self?.send(.figureStyle(st))
+            }
+        }
         let styleGrid = StyleGridView(styleTiles)
         styleGridForTest = styleGrid
         styleThumbTiles = styleTiles
@@ -1615,10 +1629,16 @@ final class SettingsWindowController: NSObject, NSWindowDelegate, NSTextViewDele
         }
         let swatchRow = SwatchGridView(swatches)
         swatchGridForTest = swatchRow
-        // Stil-Kacheln erst jetzt planen: die Klassisch-Kachel nimmt das eben gerenderte Farbporträt aus dem Cache.
+        // Stil-Kacheln erst jetzt planen: der eigene Ausschnitt für Klassisch liegt jetzt im Porträt-Cache.
         updateStyleThumbnails(colorId: s0.colorId, customColor: s0.customColor)
         b.heading(L10n.t("Gel-Farbe"))
         b.add(SettingsCard(rows: [PaddedView(swatchRow, insetX: 10, insetY: 10)]), after: 14)
+
+        let colorHint = WrappingLabel(L10n.t("Die 2D-Stile haben eigene Farben. Deine Farbwahl gilt wieder bei den anderen sechs Stilen."))
+        colorHint.measureCellHeight = true
+        colorHint.setContentCompressionResistancePriority(.required, for: .vertical)
+        colorHintForTest = colorHint
+        b.add(colorHint, after: 14)
 
         let displayPopup = ClosurePopUp { _ in }
         displayPopup.onSelectItem = { [weak self] item in self?.send(.display(item.representedObject as? String)) }
@@ -1643,7 +1663,16 @@ final class SettingsWindowController: NSObject, NSWindowDelegate, NSTextViewDele
             posHint.stringValue = free
                 ? L10n.t("Klick oder Ziehen im Bild setzt die Bubble frei an ihren Platz. Auf dem Bildschirm lässt sie sich direkt mit der Maus verschieben (im Durchklick-Modus mit ⌥ Option).")
                 : L10n.t("Klick auf einen Punkt setzt die Figur an diese Ecke oder Kante. Unterwegs geht es auch mit ⌥ Option und Ziehen.")
-            for sw in swatches { sw.isSelected = sw.colorId == s.colorId }
+            let ownColors = s.figureStyle.hasOwnColors
+            if ownColors {
+                self.detachColorPanel(keepPending: false)
+                if self.window?.firstResponder is ColorSwatchView { self.window?.makeFirstResponder(nil) }
+            }
+            colorHint.isHidden = !ownColors
+            for sw in swatches {
+                sw.isEnabled = !ownColors
+                sw.isSelected = sw.colorId == s.colorId
+            }
             if let cs = customSwatch, cs.customColor != s.customColor {
                 cs.customColor = s.customColor
                 self.scheduleCustomPortrait(s.customColor, swatch: cs)
