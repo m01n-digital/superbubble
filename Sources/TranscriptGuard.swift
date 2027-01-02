@@ -120,7 +120,7 @@ enum TranscriptGuard {
     /// Urteil über den Text eines Transkriptionslaufs. nil = der Text gilt, sonst die Schleife, die ihn verwirft.
     /// `text` und `units` wie bei `findings`; `firstPass` ist der fortlaufende Text des ersten Laufs (nil = es gab keinen).
     ///
-    /// - Erster Lauf, mit oder ohne Fenster-Kontext (`firstPass == nil`): jede Schleife verwirft den Text, auch die kurze
+    /// - Erster Whisper-Lauf, mit oder ohne Fenster-Kontext (`firstPass == nil`): jede Schleife verwirft den Text, auch die kurze
     ///   Dreifach-Wiederholung. Ein einzelner Lauf kann nicht belegen, dass etwas so gesprochen wurde. Mit Fenster-Kontext
     ///   rechnet der Aufrufer dieselbe Aufnahme danach noch einmal ohne Kontext.
     /// - Zweitlauf ohne Fenster-Kontext (`firstPass != nil`) ist die letzte Instanz. Sein Text gilt, wenn er sauber ist.
@@ -128,9 +128,15 @@ enum TranscriptGuard {
     ///   `words`) und darin nichts als kurze Dreifach-Wiederholungen stehen (`isShortTriple`): zwei verschieden gerechnete
     ///   Läufe hören dann genau dasselbe, also wurde es so gesprochen. Weicht irgendein Wort ab, widersprechen sich die
     ///   Läufe, und der Text wird verworfen.
-    static func verdict(text: String, units: [[String]] = [], contextFree: Bool, firstPass: String?) -> LoopFinding? {
+    /// - Cohere rechnet ohne Wörterbuch-Hinweis und ohne Zweitlauf. Kurze Dreifach-Wiederholungen dürfen
+    ///   im ersten Lauf gelten. Jede andere gefundene Schleife verwirft den Text weiterhin.
+    static func verdict(text: String, units: [[String]] = [], contextFree: Bool, firstPass: String?,
+                        cohere: Bool = false) -> LoopFinding? {
         let found = findings(in: text, units: units)
-        guard contextFree, let firstPass, words(text) == words(firstPass) else { return found.first }
+        guard contextFree else { return found.first }
+        if !cohere {
+            guard let firstPass, words(text) == words(firstPass) else { return found.first }
+        }
         return found.first { !$0.isShortTriple }
     }
 }

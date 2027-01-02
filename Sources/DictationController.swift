@@ -588,9 +588,13 @@ final class DictationController {
             let failed: (WhisperService.WhisperError) -> Void = { error in
                 let note = "\(error)"
                 if existingEntry {
-                    self.history.update(id: id) { $0.note = note; $0.processingMs = ms }
+                    self.history.update(id: id) {
+                        $0.note = note
+                        $0.processingMs = ms
+                        if $0.status == .failed, $0.text.isEmpty, let partial = error.partialText { $0.text = partial }
+                    }
                 } else {
-                    self.history.add(HistoryEntry(id: id, timestamp: Date(), durationSeconds: duration, processingMs: ms, text: "",
+                    self.history.add(HistoryEntry(id: id, timestamp: Date(), durationSeconds: duration, processingMs: ms, text: error.partialText ?? "",
                                                   wavFile: wavURL.lastPathComponent, status: .failed, note: note))
                 }
                 self.onOutcome?(.failed)

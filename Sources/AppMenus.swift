@@ -16,6 +16,10 @@ final class MenuActions: NSObject {
         if let id = sender.representedObject as? UUID { revealBelly(id) }
     }
     var openHistory: () -> Void = {}
+    var chooseModel: (ModelStore.WhisperModel) -> Void = { _ in }
+    @objc func chooseModelAction(_ sender: NSMenuItem) {
+        if let model = sender.representedObject as? ModelStore.WhisperModel { chooseModel(model) }
+    }
     var openSettings: () -> Void = {}
     /// „Nach Updates suchen …“ bzw. „Update auf X verfügbar …“: Einstellungen → Allgemein, ggf. Prüfung anstoßen.
     var checkForUpdates: () -> Void = {}
@@ -64,6 +68,9 @@ enum AppMenus {
         var setupStepsOpen = false
         /// Gefundenes, angebotenes Update (Version). nil = „Nach Updates suchen …“.
         var updateVersion: String?
+        var selectedModel: ModelStore.WhisperModel?
+        var installedModels: Set<ModelStore.WhisperModel> = []
+        var canChooseModel = false
     }
 
     static func bellyStatus(_ count: Int) -> String {
@@ -93,7 +100,7 @@ enum AppMenus {
 
     static func clip(_ s: String, _ n: Int) -> String { s.count > n ? String(s.prefix(n)).trimmingCharacters(in: .whitespaces) + "…" : s }
 
-    /// Schlankes Menüleisten-Menü: Kopf/Status, Diktat-Aktionen, History, Einstellungen, Beenden – keine Untermenüs.
+    /// Schlankes Menüleisten-Menü: Kopf/Status, Diktat-Aktionen, History, Einstellungen, Beenden und Modellwahl.
     static func statusMenu(_ s: StatusState, actions: MenuActions) -> NSMenu {
         let menu = NSMenu()
         populateStatusMenu(menu, state: s, actions: actions)
@@ -143,6 +150,22 @@ enum AppMenus {
             menu.addItem(action(L10n.t("Letztes Diktat erneut einfügen"), #selector(MenuActions.repasteLastAction(_:)), actions))
         }
         menu.addItem(action(L10n.t("History …"), #selector(MenuActions.openHistoryAction(_:)), actions, key: "h"))
+        if let selected = s.selectedModel {
+            let item = NSMenuItem(title: selected.displayName, action: nil, keyEquivalent: "")
+            let choices = NSMenu(title: L10n.t("Sprachmodell"))
+            choices.autoenablesItems = false
+            for model in ModelStore.WhisperModel.allCases {
+                let title = s.installedModels.contains(model) ? model.displayName
+                    : L10n.f("%@ laden (%@) …", model.displayName, model.sizeLabel)
+                let choice = action(title, #selector(MenuActions.chooseModelAction(_:)), actions,
+                                    enabled: s.canChooseModel && s.dictation == .idle)
+                choice.state = selected == model ? .on : .off
+                choice.representedObject = model
+                choices.addItem(choice)
+            }
+            item.submenu = choices
+            menu.addItem(item)
+        }
         menu.addItem(action(s.needsSetup && !s.setupStepsOpen ? L10n.t("⚠️ Einstellungen (Einrichtung nötig) …") : L10n.t("Einstellungen …"),
                             #selector(MenuActions.openSettingsAction(_:)), actions, key: ","))
         let update = action(s.updateVersion.map { L10n.f("Update auf %@ verfügbar …", $0) } ?? L10n.t("Nach Updates suchen …"),

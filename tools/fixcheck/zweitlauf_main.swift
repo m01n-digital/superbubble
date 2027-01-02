@@ -117,7 +117,7 @@ final class Stage {
     let dir: URL
     let svc: WhisperService
 
-    init?(_ name: String, prompt: String?, guarded: Bool = true) {
+    init?(_ name: String, prompt: String?, guarded: Bool = true, cohere: Bool = false) {
         dir = field.appendingPathComponent("skript-\(name)", isDirectory: true)
         try? FileManager.default.removeItem(at: dir)
         try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
@@ -125,8 +125,9 @@ final class Stage {
         svc = WhisperService(modelPathProvider: { field.appendingPathComponent("dummy-model").path }, engineOverride: engine, port: port,
                              vadModelOverride: vad, promptProvider: { prompt }, signalOrphan: { _, _ in -1 })
         svc.languageProvider = { .de }
+        svc.usesCohere = { cohere }
         // Dieselbe Verdrahtung wie in AppDelegate.
-        if guarded { svc.loopGuard = { TranscriptGuard.verdict(text: $0, units: $1, contextFree: $2, firstPass: $3)?.summary } }
+        if guarded { svc.loopGuard = { TranscriptGuard.verdict(text: $0, units: $1, contextFree: $2, firstPass: $3, cohere: $4)?.summary } }
         var ready = false
         svc.ensureRunning { ready = $0 == nil }
         guard wait(5, until: { ready }) else { check("\(name): Listener gestartet", false, svc.state.label); return nil }
@@ -278,6 +279,20 @@ if let s = Stage("a7", prompt: "Kubernetes") {
     let r = run(s)
     check("A7 absichtliche kurze Dreifach-Wiederholung: Zweitlauf liefert dasselbe, Text gilt als gesprochen (2 Anfragen)",
           s.requests == 2 && r.callbacks == 1 && text(r.result) == tripleText, "Anfragen \(s.requests)")
+    s.close()
+}
+if let s = Stage("a7-cohere", prompt: "Kubernetes", cohere: true) {
+    s.reply(1, tripleReply)
+    let r = run(s)
+    check("A7 Cohere: kurze Dreifach-Wiederholung bleibt nach einer Anfrage erhalten",
+          s.requests == 1 && r.callbacks == 1 && text(r.result) == tripleText, "Anfragen \(s.requests)")
+    s.close()
+}
+if let s = Stage("a7-cohere-loop", prompt: "Kubernetes", cohere: true) {
+    s.reply(1, loopReply)
+    let r = run(s)
+    check("A7 Cohere: große Schleife wird nach einer Anfrage verworfen",
+          s.requests == 1 && r.callbacks == 1 && failure(r.result)?.repetitionLoop == true)
     s.close()
 }
 if let s = Stage("a8", prompt: "Kubernetes") {
@@ -452,6 +467,25 @@ func controller(_ stage: Stage, _ name: String) -> (ctrl: DictationController, h
 func recordingIntact(_ history: HistoryStore) -> Bool {
     guard let e = history.entries.first, let wav = history.wavURL(for: e) else { return false }
     return (try? Data(contentsOf: wav)) == wavBytes
+}
+
+if let s = Stage("cohere-limit", prompt: nil, cohere: true) {
+    let c = controller(s, "cohere-limit")
+    let before = c.board.changeCount
+    let partial = "Anfang […] Ende."
+    try! JSONSerialization.data(withJSONObject: ["partial": partial]).write(to: s.dir.appendingPathComponent("reply-1.partial"))
+    c.ctrl.transcribeFile(wavURL)
+    check("Cohere-Limit: Teiltext und Audio in der History, kein Einfügen, Hinweis auf Whisper",
+          wait(6) { c.ctrl.state == .idle } && c.outcomes() == [.failed] && c.board.changeCount == before
+          && c.history.entries.first?.status == .failed && c.history.entries.first?.text == partial
+          && c.ctrl.lastError?.contains("Whisper") == true && recordingIntact(c.history))
+    s.reply(2, cleanReply)
+    if let id = c.history.entries.first?.id { c.ctrl.retry(entryID: id) }
+    check("Cohere-Limit: erfolgreicher Versuch ersetzt Teiltext im selben Eintrag",
+          wait(6) { c.ctrl.state == .idle } && c.history.entries.count == 1 && c.history.entries.first?.status == .ok
+          && c.history.entries.first?.text == cleanText && c.history.entries.first?.note == nil && recordingIntact(c.history))
+    c.board.releaseGlobally()
+    s.close()
 }
 
 if let s = Stage("c1", prompt: "Kubernetes") {

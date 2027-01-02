@@ -50,7 +50,25 @@ let idle = AppMenus.statusMenu(st, actions: actions)
 check("Ruhezustand: genau Kopf, Status, Taste | Diktat starten | History, Einstellungen, Updates | Beenden",
       titles(idle) == ["Superbubble", "Bereit", "Diktier-Taste: ⌘ Rechts", "—", "Diktat starten", "—", "History …", "Einstellungen …", "Nach Updates suchen …", "—", "Superbubble beenden"],
       titles(idle).joined(separator: " / "))
-check("Keine Untermenüs mehr (Farbe, Position, Modell … sind im Einstellungsfenster)", idle.items.allSatisfy { $0.submenu == nil })
+check("Ohne Modellzustand keine Modellauswahl", idle.items.allSatisfy { $0.submenu == nil })
+do {
+    var state = st
+    state.selectedModel = .cohere
+    state.installedModels = [.largeV3, .cohere]
+    state.canChooseModel = true
+    let picker = MenuActions()
+    var picked: ModelStore.WhisperModel?
+    picker.chooseModel = { picked = $0 }
+    let menu = AppMenus.statusMenu(state, actions: picker)
+    let choices = menu.items.compactMap(\.submenu).first?.items ?? []
+    if let c = choices.last, let action = c.action { _ = c.target?.perform(action, with: c) }
+    check("Modellwahl: vier Whisper-Modelle und Cohere, Auswahl, Status und Download",
+          choices.count == 5 && choices.last?.state == .on && picked == .cohere &&
+          choices.first?.title.contains("laden") == true && choices[3].title == "Whisper Large v3")
+    state.dictation = .recording
+    check("Modellwechsel während Aufnahme gesperrt",
+          AppMenus.statusMenu(state, actions: picker).items.compactMap(\.submenu).first?.items.allSatisfy { !$0.isEnabled } == true)
+}
 let keyOf = { (m: NSMenu, t: String) in m.items.first { $0.title == t }?.keyEquivalent ?? "?" }
 check("Kürzel: History ⌘H, Einstellungen ⌘,, Beenden ⌘Q",
       keyOf(idle, "History …") == "h" && keyOf(idle, "Einstellungen …") == "," && keyOf(idle, "Superbubble beenden") == "q")
@@ -562,7 +580,7 @@ do {
     let phEN = allViews(lWin.windowForTest?.contentView).compactMap { ($0 as? NSTextField)?.placeholderString }
     check("Live auf Englisch: Fenstertitel, Seitenleiste, Bereichstitel, Knöpfe sofort englisch, ohne Neustart",
           lWin.windowForTest?.title == "Superbubble · Settings" && textsEN.contains("General") && textsEN.contains("Figure & Appearance")
-          && textsEN.contains("Dictionary") && textsEN.contains("Your Own Terms (Whisper Hint)") && !textsEN.contains("Wörterbuch")
+          && textsEN.contains("Dictionary") && textsEN.contains("Your Own Terms") && !textsEN.contains("Wörterbuch")
           && lWin.relocalizations == 1 && lWin.currentSection == .dictionary)
     check("Live auf Englisch: ungespeicherter Wörterbuch-Entwurf (Text + Regeln) bleibt vollständig erhalten, weiter ungespeichert",
           lWin.dictionaryPromptForTest == "Entwurf DE/EN: Kubernetes, Metal" && lWin.dictionaryDirty
@@ -695,16 +713,16 @@ do {
           && ws.contains("let fields = requestFields(language: language, wantsShout: wantsShout, disableContext: firstPass != nil)")
           && ws.contains("Transcription(text: composed.text, language: language, afterLoop: firstPass != nil)") && ws.contains("let plain = ShoutText.plainText(text)")
           && ws.contains("Transcription(text: plain, language: language, afterLoop: firstPass != nil)")
-          && ws.contains("DictationLanguage.effectiveForInference(selected: languageProvider(), audioSeconds: audioSeconds,")
+          && ws.contains("let chosen = languageProvider()") && ws.contains("DictationLanguage.effectiveForInference(selected: chosen, audioSeconds: audioSeconds,")
           && ws.contains("preferredLanguages: preferredLanguagesProvider())")
           && ws.contains("WhisperService.inferenceFields(language: language, wantsShout: wantsShout") && ws.contains("language: languageProvider())")
           && ad.contains("whisper.languageProvider = { [weak self] in self?.dictationLanguageSetting.stored ?? .standard }")
           && ad.contains("DictationLanguageSetting(defaults: settingsDefaults, restricted: launchOptions.grafikTest,")
           && ad.contains("preferredLanguages: launchOptions.windowTest ? { [] } : { Locale.preferredLanguages })"))
     check("Code: Schleifen-Wächter in der App gesetzt (TranscriptGuard.verdict, nur der Kurzbefund), Zweitlauf am selben Auftrag, Schleifen-Text wird nie abgeschlossen",
-          ad.contains("whisper.loopGuard = { TranscriptGuard.verdict(text: $0, units: $1, contextFree: $2, firstPass: $3)?.summary }")
+          ad.contains("whisper.loopGuard = { TranscriptGuard.verdict(text: $0, units: $1, contextFree: $2, firstPass: $3, cohere: $4)?.summary }")
           && ws.contains("let units = WhisperService.guardUnits(json: json)")
-          && ws.contains("guard let finding = self.loopGuard?(reply.plain, reply.units, contextFree, firstPass) else {")
+          && ws.contains("guard let finding = self.loopGuard?(reply.plain, reply.units, contextFree, firstPass, cohere) else {")
           && ws.contains("finish(.failure(.repetitionLoopDetected))")
           && ws.contains("language: language, firstPass: reply.plain, finish: finish)")
           && ws.contains("guard let self = self, self.activeJob == job else { return }")
@@ -1230,6 +1248,8 @@ do {
     press(ob.windowForTest, "Anderes Modell wählen …")
     check("Sprachmodell: Hauptknopf lädt das empfohlene Modell, Nebenknopf öffnet Einstellungen → Sprachmodell",
           obHost.received.last == .downloadModel(modelsEmpty.recommendedModel) && opened.count == 1 && opened.first! == .model)
+    press(ob.windowForTest, "Cohere Transcribe 2 laden (2,35 GB) …")
+    check("Einrichtung: Cohere ausdrücklich laden", obHost.received.last == .downloadModel(.cohere))
     hm = true; let act0 = log.activate
     ob.refresh()
     let flashModel = ob.grantedStep == .model && ob.hasPendingAdvance

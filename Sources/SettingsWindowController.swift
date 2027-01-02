@@ -186,7 +186,7 @@ final class SettingsWindowController: NSObject, NSWindowDelegate, NSTextViewDele
             switch self {
             case .general: return L10n.t("Diktier-Taste, Sprache, Verhalten beim Start und Berechtigungen.")
             case .appearance: return L10n.t("Stil, Farbe, Platz auf dem Bildschirm und Ausdruck der Figur.")
-            case .model: return L10n.t("Whisper-Modell für die Spracherkennung. Läuft vollständig auf diesem Mac.")
+            case .model: return L10n.t("Alle Modelle erkennen Sprache direkt auf diesem Mac.")
             case .dictionary: return L10n.t("Eigene Begriffe und feste Ersetzungen für bessere Ergebnisse.")
             case .diagnostics: return L10n.t("App-Infos, Sprach-Engine und Datenordner.")
             }
@@ -1150,8 +1150,9 @@ final class SettingsWindowController: NSObject, NSWindowDelegate, NSTextViewDele
             guard let raw = item.representedObject as? String, let l = DictationLanguage(rawValue: raw) else { return }
             self?.send(.dictationLanguage(l))
         }
+        let whisperLanguageHint = L10n.t("„Deutsch“ bleibt bei deutschen Diktaten mit englischen Fachbegriffen am stabilsten. „Automatisch erkennen“ passt, wenn ganze Diktate mal deutsch, mal englisch sind.")
         let dictLangRow = SettingsRow(title: L10n.t("Diktier-Sprache"),
-                                      detail: L10n.t("„Deutsch“ bleibt bei deutschen Diktaten mit englischen Fachbegriffen am stabilsten. „Automatisch erkennen“ passt, wenn ganze Diktate mal deutsch, mal englisch sind."),
+                                      detail: whisperLanguageHint,
                                       symbol: "waveform", accessory: dictLangPopup)
         b.heading(L10n.t("Sprache"))
         b.add(SettingsCard(rows: [appLangRow, dictLangRow]), after: 14)
@@ -1244,6 +1245,9 @@ final class SettingsWindowController: NSObject, NSWindowDelegate, NSTextViewDele
             if let i = appLangPopup.itemArray.firstIndex(where: { ($0.representedObject as? String) == s.appLanguage.rawValue }) { appLangPopup.selectItem(at: i) }
             if let i = dictLangPopup.itemArray.firstIndex(where: { ($0.representedObject as? String) == s.dictationLanguage.rawValue }) { dictLangPopup.selectItem(at: i) }
             appLangPopup.isEnabled = !self.locked
+            dictLangRow.detailLabel?.stringValue = self.models.selectedModel == .cohere
+                ? L10n.t("Bei „Automatisch erkennen“ bestimmt Cohere die Sprache selbst. Für Türkisch und Ukrainisch brauchst du Whisper.")
+                : whisperLanguageHint
             dictLangPopup.isEnabled = !self.locked && s.dictationIdle
 
             loginSwitch.state = s.launchAtLogin.isOn ? .on : .off
@@ -2022,7 +2026,8 @@ final class SettingsWindowController: NSObject, NSWindowDelegate, NSTextViewDele
         b.add(hintCard, after: 10)
 
         var cards: [ModelCardViews] = []
-        for model in ModelStore.WhisperModel.allCases {
+        let catalog = ModelStore.WhisperModel.allCases
+        for model in [.cohere] + catalog.filter({ $0 != .cohere }) {
             let title = NSTextField(labelWithString: model.displayName)
             title.font = .systemFont(ofSize: 13.5, weight: .semibold)
             let size = NSTextField(labelWithString: model.sizeLabel)
@@ -2087,8 +2092,11 @@ final class SettingsWindowController: NSObject, NSWindowDelegate, NSTextViewDele
             guard let self = self else { return }
             let m = self.models
             var hints: [String] = []
+            if m.selectedModel == .cohere && (s.dictationLanguage == .tr || s.dictationLanguage == .uk) {
+                hints.append(L10n.t("Bitte wähle für Türkisch oder Ukrainisch ein Whisper-Modell."))
+            }
             if m.usesDevOverride { hints.append(L10n.t("Testlauf mit eigenem Modellpfad (--modell): Auswahl, Download und Löschen sind gesperrt.")) }
-            if !s.engineAvailable { hints.append(L10n.t("Die Sprach-Engine (whisper-server) fehlt in diesem Entwicklungsbuild. Diktieren geht erst mit dem Release-Paket.")) }
+            if !s.engineAvailable { hints.append(L10n.t("Die Sprach-Engine fehlt in diesem Entwicklungsbuild. Diktieren geht erst mit dem Release-Paket.")) }
             if self.locked { hints.append(L10n.t("Testlauf: Auswahl, Download und Löschen ändern hier nichts.")) }
             if let p = m.lastDownloadProblem { hints.insert(L10n.display(p), at: 0) }
             hintCard.isHidden = hints.isEmpty
@@ -2197,10 +2205,11 @@ final class SettingsWindowController: NSObject, NSWindowDelegate, NSTextViewDele
         promptScroll.documentView = promptView
         promptScroll.translatesAutoresizingMaskIntoConstraints = false
         promptScroll.heightAnchor.constraint(equalToConstant: 76).isActive = true
-        let promptExpl = WrappingLabel(L10n.t("Namen oder Fachbegriffe als Kommaliste oder kurzen Beispielsatz. Whisper orientiert sich beim Erkennen daran."), size: 11.5)
+        let whisperHint = L10n.t("Namen oder Fachbegriffe als Kommaliste oder kurzen Beispielsatz. Whisper orientiert sich beim Erkennen daran.")
+        let promptExpl = WrappingLabel(whisperHint, size: 11.5)
         let promptBody = NSStackView.vertical([promptExpl, promptScroll], spacing: 8)
         promptScroll.widthAnchor.constraint(equalTo: promptBody.widthAnchor).isActive = true
-        b.heading(L10n.t("Eigene Begriffe (Whisper-Hinweis)"))
+        b.heading(L10n.t("Eigene Begriffe"))
         b.add(SettingsCard(rows: [PaddedView(promptBody, insetY: 12)]), after: 14)
 
         rulesStack.orientation = .vertical
@@ -2232,7 +2241,10 @@ final class SettingsWindowController: NSObject, NSWindowDelegate, NSTextViewDele
         footer.orientation = .horizontal
         footer.spacing = 10
         b.add(footer)
-        return { _ in }
+        return { [weak self] _ in
+            promptExpl.stringValue = self?.models.selectedModel == .cohere
+                ? L10n.t("Cohere nutzt die Wortliste nicht. Feste Ersetzungen gelten weiterhin.") : whisperHint
+        }
     }
 
     /// Füllt den Bereich mit dem gespeicherten Stand, nie über einen ungespeicherten Entwurf (außer `force` nach dem Speichern).
@@ -2369,7 +2381,7 @@ final class SettingsWindowController: NSObject, NSWindowDelegate, NSTextViewDele
         b.heading(L10n.t("App"))
         b.add(SettingsCard(rows: appRows), after: 14)
 
-        let (engineRow, engineValue) = kv("whisper-server", "", symbol: "waveform.circle")
+        let (engineRow, engineValue) = kv(L10n.t("Sprach-Engine"), "", symbol: "waveform.circle")
         let portRow = kv(L10n.t("Port (nur lokal, 127.0.0.1)"), "\(WhisperService.port)", symbol: "network").0
         let threadRow = kv(L10n.t("Threads"), "\(WhisperService.threadCount)", symbol: "cpu").0
         let vadRow = kv(L10n.t("Sprachaktivität (VAD)"), "Silero VAD v6.2.0", symbol: "waveform.path.ecg").0
@@ -2395,6 +2407,7 @@ final class SettingsWindowController: NSObject, NSWindowDelegate, NSTextViewDele
 
         return { [weak self] s in
             guard let self = self else { return }
+            engineRow.titleLabel.stringValue = self.models.selectedModel == .cohere ? "cohere-server" : "whisper-server"
             engineValue.stringValue = s.engineAvailable ? L10n.f("enthalten · %@", s.engineStateText) : L10n.t("fehlt (Entwicklungsbuild)")
             langValue.stringValue = "\(s.dictationLanguage.menuTitle) (language=\(s.dictationLanguage.whisperCode))"
             pathLabel.stringValue = (s.dataDir.path as NSString).abbreviatingWithTildeInPath

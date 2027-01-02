@@ -26,6 +26,8 @@ final class WhisperService {
         var cancelled = false
         /// Der erkannte Text war auch ohne Fenster-Kontext eine Wiederholungsschleife und wurde verworfen (`loopGuard`).
         var repetitionLoop = false
+        /// Nur für den fehlgeschlagenen History-Eintrag, niemals automatisch einfügen.
+        var partialText: String? = nil
 
         /// Fehlerfall „Schleife in beiden Läufen“: der Aufrufer liefert nichts aus, die Aufnahme bleibt erhalten.
         static var repetitionLoopDetected: WhisperError {
@@ -43,6 +45,9 @@ final class WhisperService {
     private(set) var state: State = .stopped { didSet { if state != oldValue { onStateChange?() } } }
     private var process: Process?
     private var vadTrace: VADTrace?
+    // Nur die App wählt anhand des ModelStore. Die Dienstprüfungen bleiben unabhängig davon.
+    var usesCohere: () -> Bool = { false }
+    private var cohereSession: String?
     private var runningModelPath: String?
     private var readinessAttempts = 0
     private var waiters: [(WhisperError?) -> Void] = []
@@ -82,12 +87,12 @@ final class WhisperService {
     var preferredLanguagesProvider: () -> [String] = { Locale.preferredLanguages }
     /// Schleifen-Wächter (App: `TranscriptGuard.verdict`). Bekommt den erkannten Text fortlaufend und ohne
     /// Schrei-Großschreibung, dazu die ursprünglichen Einheiten der Engine (`guardUnits`: Rohtext-Zeilen und Segment-Texte),
-    /// ob die Anfrage schon ohne Fenster-Kontext lief (`max_context=0`), und im Zweitlauf den Text des ersten Laufs.
+    /// ob die Anfrage ohne Fenster-Kontext lief (`max_context=0`), den Text des ersten Laufs und ob Cohere antwortete.
     /// nil = der Text gilt; sonst ein Kurzbefund ohne Diktatinhalt (nur er geht ins Protokoll). Meldet der Wächter eine
     /// Schleife, rechnet der Auftrag dieselbe Aufnahme genau einmal ohne Fenster-Kontext nach; bleibt die Schleife oder
     /// bleibt der Zweitlauf ohne Text, endet er mit `WhisperError.repetitionLoopDetected`. Ohne Wächter (nil) läuft jeder
     /// Auftrag genau einmal.
-    var loopGuard: ((_ text: String, _ units: [[String]], _ contextFree: Bool, _ firstPass: String?) -> String?)?
+    var loopGuard: ((_ text: String, _ units: [[String]], _ contextFree: Bool, _ firstPass: String?, _ cohere: Bool) -> String?)?
     var processID: Int32? { (process?.isRunning ?? false) ? process?.processIdentifier : nil }
     var isProcessRunning: Bool { process?.isRunning ?? false }
 
@@ -109,7 +114,7 @@ final class WhisperService {
     /// Pfad der Engine: ausdrücklicher Test-Schalter oder die im Bundle mitgelieferte Datei. Kein stiller Rückfall auf Homebrew.
     var enginePath: String? {
         if let o = engineOverride { return FileManager.default.isExecutableFile(atPath: o) ? o : nil }
-        guard let url = Bundle.main.url(forAuxiliaryExecutable: "whisper-server"),
+        guard let url = Bundle.main.url(forAuxiliaryExecutable: usesCohere() ? "cohere-server" : "whisper-server"),
               FileManager.default.isExecutableFile(atPath: url.path) else { return nil }
         return url.path
     }
@@ -165,14 +170,14 @@ final class WhisperService {
             fail(L10n.t("Das Sprachmodell fehlt. Bitte in den Einstellungen laden."))
             return
         }
-        if state == .ready, isProcessRunning, runningModelPath == model {
+        if state == .ready, isProcessRunning, !terminatedByUs, runningModelPath == model {
             completion(nil)
             return
         }
         waiters.append(completion)
-        if state == .starting, isProcessRunning, runningModelPath == model { return }
+        if state == .starting, isProcessRunning, !terminatedByUs, runningModelPath == model { return }
         if restartPending || recoveryID != nil { return }
-        if isProcessRunning, runningModelPath != model {
+        if isProcessRunning, terminatedByUs || runningModelPath != model {
             restartAfterExit = true
             if !terminatedByUs { terminateOwnProcess() }
             return
@@ -195,8 +200,9 @@ final class WhisperService {
             fail(L10n.t("Das VAD-Modell (Sprachaktivität) fehlt oder ist beschädigt. Bitte die App neu installieren.")); return
         }
         if WhisperService.isLoopbackPortInUse(port) {
-            if allowRecovery, let path = recoveryEnginePath(engine) {
-                recoverOrphans(engine: path)
+            let paths = allowRecovery ? recoveryEnginePaths(engine) : []
+            if !paths.isEmpty {
+                recoverOrphans(engines: paths)
             } else {
                 fail(portInUseMessage)
             }
@@ -205,12 +211,18 @@ final class WhisperService {
 
         let proc = Process()
         proc.executableURL = URL(fileURLWithPath: engine)
-        proc.arguments = WhisperService.serverArguments(model: model, threads: WhisperService.threadCount, port: port, vadModel: vadModel,
-                                                        language: languageProvider())
+        cohereSession = usesCohere() ? UUID().uuidString : nil
+        if let key = cohereSession {
+            proc.environment = ProcessInfo.processInfo.environment.merging(["SUPERBUBBLE_SESSION": key]) { _, new in new }
+            proc.arguments = ["-m", model, "-vm", vadModel, "--host", "127.0.0.1", "--port", String(port)]
+        } else {
+            proc.arguments = WhisperService.serverArguments(model: model, threads: WhisperService.threadCount, port: port,
+                                                            vadModel: vadModel, language: languageProvider())
+        }
         proc.standardOutput = FileHandle.nullDevice
         let stderr = Pipe()
-        let trace = VADTrace(reader: stderr.fileHandleForReading)
-        if trace != nil { proc.standardError = stderr } else { proc.standardError = FileHandle.nullDevice }
+        let trace = cohereSession == nil ? VADTrace(reader: stderr.fileHandleForReading) : nil
+        if cohereSession == nil, trace != nil { proc.standardError = stderr } else { proc.standardError = FileHandle.nullDevice }
         proc.terminationHandler = { [weak self] p in
             DispatchQueue.main.async { self?.processDidExit(p) }
         }
@@ -231,15 +243,23 @@ final class WhisperService {
 
     var portInUseMessage: String { L10n.f("Port %@ ist von einem anderen Programm belegt", String(port)) }
 
-    // Im Paket ausschließlich die eigene eingebettete Engine. Entwicklertests dürfen zusätzlich
-    // ein isoliertes Testprogramm im temporären Verzeichnis verwenden.
-    private func recoveryEnginePath(_ engine: String) -> String? {
+    static func bundledEnginePath(_ name: String, in bundle: URL) -> String? {
+        let url = bundle.resolvingSymlinksInPath().appendingPathComponent("Contents/MacOS/" + name)
+        guard url.resolvingSymlinksInPath().path == url.path else { return nil }
+        return url.path
+    }
+
+    // Im Paket zählen beide eingebetteten Engines, auch die des vorher gewählten Modells.
+    private func recoveryEnginePaths(_ engine: String) -> [String] {
+        let bundled = ["whisper-server", "cohere-server"].compactMap {
+            Self.bundledEnginePath($0, in: Bundle.main.bundleURL)
+        }
         let path = URL(fileURLWithPath: engine).resolvingSymlinksInPath().path
-        let bundle = Bundle.main.bundleURL.resolvingSymlinksInPath()
-        if path == bundle.appendingPathComponent("Contents/MacOS/whisper-server").path { return path }
-        guard engineOverride != nil, !path.split(separator: "/").contains(where: { $0.hasSuffix(".app") }) else { return nil }
+        if bundled.contains(path) { return bundled }
+        // Entwicklertests dürfen zusätzlich ihr isoliertes Programm im temporären Verzeichnis verwenden.
+        guard engineOverride != nil, !path.split(separator: "/").contains(where: { $0.hasSuffix(".app") }) else { return [] }
         let roots = [URL(fileURLWithPath: "/tmp"), FileManager.default.temporaryDirectory]
-        return roots.contains { path.hasPrefix($0.resolvingSymlinksInPath().path + "/") } ? path : nil
+        return roots.contains { path.hasPrefix($0.resolvingSymlinksInPath().path + "/") } ? [path] : []
     }
 
     struct OrphanSnapshot: Equatable {
@@ -306,7 +326,7 @@ final class WhisperService {
         return candidate.matches(engine: engine, port: port) ? candidate : nil
     }
 
-    private static func orphans(engine: String, port: Int) -> [OrphanSnapshot] {
+    static func orphans(engine: String, port: Int) -> [OrphanSnapshot] {
         let count = proc_listallpids(nil, 0)
         guard count > 0 else { return [] }
         var pids = [pid_t](repeating: 0, count: Int(count) + 128)
@@ -315,19 +335,24 @@ final class WhisperService {
         return pids.prefix(max(0, Int(found))).compactMap { orphan($0, engine: engine, port: port) }
     }
 
-    private func recoverOrphans(engine: String) {
+    static func signalOrphanIfCurrent(_ candidate: OrphanSnapshot, port: Int,
+                                      signal: (pid_t, Int32) -> Int32 = Darwin.kill) -> Bool {
+        // PID-Recycling und exec zwischen Suche und Signal ausschließen, soweit Darwin dies zulässt.
+        guard orphan(candidate.pid, engine: candidate.path, port: port) == candidate else { return false }
+        return signal(candidate.pid, SIGTERM) == 0
+    }
+
+    private func recoverOrphans(engines: [String]) {
         let id = UUID(), port = self.port
         recoveryID = id
         state = .starting
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
-            let candidates = Self.orphans(engine: engine, port: port)
+            let candidates = engines.flatMap { Self.orphans(engine: $0, port: port) }
             DispatchQueue.main.async { [weak self] in
                 guard let self, self.recoveryID == id else { return }
                 var signalled = false
                 for candidate in candidates {
-                    // PID-Recycling und exec zwischen Suche und Signal ausschließen, soweit Darwin dies zulässt.
-                    guard Self.orphan(candidate.pid, engine: engine, port: port) == candidate else { continue }
-                    if self.signalOrphan(candidate.pid, SIGTERM) == 0 { signalled = true }
+                    if Self.signalOrphanIfCurrent(candidate, port: port, signal: self.signalOrphan) { signalled = true }
                 }
                 guard signalled else { self.fail(self.portInUseMessage); return }
                 self.waitForPort(id: id, deadline: .now() + 2.5)
@@ -408,13 +433,15 @@ final class WhisperService {
     /// Sprache, die eine Anfrage für eine Aufnahme dieser Länge bekommt. Kurzdiktat-Schutz: bei „Automatisch“ und einer
     /// Aufnahme unter 2 s die Systemsprache (sonst wurde ein kurzes „Ja“ als Englisch erkannt und zu „Yeah.“).
     func effectiveLanguage(audioSeconds: Double) -> DictationLanguage {
-        DictationLanguage.effectiveForInference(selected: languageProvider(), audioSeconds: audioSeconds,
+        let chosen = languageProvider()
+        if usesCohere() { return chosen }
+        return DictationLanguage.effectiveForInference(selected: chosen, audioSeconds: audioSeconds,
                                                 preferredLanguages: preferredLanguagesProvider())
     }
 
     /// Formularfelder einer konkreten Anfrage in genau dieser Sprache. `disableContext`: Zweitlauf ohne Fenster-Kontext.
     func requestFields(language: DictationLanguage, wantsShout: Bool, disableContext: Bool = false) -> [(name: String, value: String)] {
-        WhisperService.inferenceFields(language: language, wantsShout: wantsShout, prompt: promptProvider?(), disableContext: disableContext)
+        WhisperService.inferenceFields(language: language, wantsShout: wantsShout, prompt: usesCohere() ? nil : promptProvider?(), disableContext: disableContext)
     }
 
     /// Ergebnis einer Transkription: Text und die Sprache, die genau diese Anfrage an die Engine geschickt hat.
@@ -448,7 +475,8 @@ final class WhisperService {
         session.dataTask(with: req) { [weak self] _, response, error in
             DispatchQueue.main.async {
                 guard let self = self, self.process === proc, self.state == .starting else { return }
-                if error == nil, response is HTTPURLResponse, proc.isRunning {
+                if error == nil, let http = response as? HTTPURLResponse, proc.isRunning,
+                   self.cohereSession == nil || http.value(forHTTPHeaderField: "X-Superbubble-Session") == self.cohereSession {
                     self.state = .ready
                     self.flushWaiters(nil)
                     return
@@ -621,6 +649,10 @@ final class WhisperService {
             }
             // Sprache genau einmal festlegen: sie geht in jede Anfrage dieses Auftrags und mit dem Ergebnis zurück.
             let language = self.effectiveLanguage(audioSeconds: audioSeconds)
+            if self.cohereSession != nil && (language == .tr || language == .uk) {
+                finish(.failure(WhisperError(description: L10n.t("Bitte wähle für Türkisch oder Ukrainisch ein Whisper-Modell."))))
+                return
+            }
             self.sendInference(job: job, audioData: audioData, audioSeconds: audioSeconds, shoutIntervals: shoutIntervals,
                                language: language, firstPass: nil, finish: finish)
         }
@@ -635,6 +667,8 @@ final class WhisperService {
                                finish: @escaping (Swift.Result<Transcription, WhisperError>) -> Void) {
         let boundary = "Boundary-\(UUID().uuidString)"
         var request = URLRequest(url: URL(string: "http://127.0.0.1:\(port)/inference")!)
+        let cohere = cohereSession != nil
+        if let key = cohereSession { request.setValue(key, forHTTPHeaderField: "X-Superbubble-Session") }
         request.httpMethod = "POST"
         request.setValue("multipart/form-data; boundary=\(boundary)", forHTTPHeaderField: "Content-Type")
         request.timeoutInterval = WhisperService.inferenceTimeout(audioSeconds: audioSeconds)
@@ -674,7 +708,13 @@ final class WhisperService {
                     result = .failure(WhisperError(description: L10n.f("Transkription fehlgeschlagen: %@", error.localizedDescription)))
                 }
             } else if let http = response as? HTTPURLResponse, http.statusCode != 200 {
-                result = .failure(WhisperError(description: L10n.f("Die Sprach-Engine antwortet mit HTTP %d", http.statusCode)))
+                if cohere && http.statusCode == 422 {
+                    let partial = data.flatMap { try? JSONDecoder().decode([String: String].self, from: $0) }?["partial"]
+                    result = .failure(WhisperError(description: L10n.t("Cohere konnte einen Abschnitt nicht vollständig erkennen. Wähle Whisper und versuche es erneut"),
+                                                   partialText: partial.flatMap { WhisperService.hasWords($0) ? $0 : nil }))
+                } else {
+                    result = .failure(WhisperError(description: L10n.f("Die Sprach-Engine antwortet mit HTTP %d", http.statusCode)))
+                }
             } else if let data = data,
                       let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
                       let text = json["text"] as? String {
@@ -683,7 +723,7 @@ final class WhisperService {
                 let plain = ShoutText.plainText(text)
                 let units = WhisperService.guardUnits(json: json)
                 if wantsShout, let composed = ShoutText.compose(json: json, shout: shoutIntervals,
-                        timeline: trace?.timeline(for: filename) ?? .unavailable, wav: audioData) {
+                        timeline: cohere ? .original : (trace?.timeline(for: filename) ?? .unavailable), wav: audioData) {
                     result = .success((Transcription(text: composed.text, language: language, afterLoop: firstPass != nil), plain, units))
                 } else {
                     result = .success((Transcription(text: plain, language: language, afterLoop: firstPass != nil), plain, units))
@@ -710,7 +750,7 @@ final class WhisperService {
                         finish(.failure(.repetitionLoopDetected))
                         return
                     }
-                    guard let finding = self.loopGuard?(reply.plain, reply.units, contextFree, firstPass) else {
+                    guard let finding = self.loopGuard?(reply.plain, reply.units, contextFree, firstPass, cohere) else {
                         finish(.success(reply.transcription))
                         return
                     }

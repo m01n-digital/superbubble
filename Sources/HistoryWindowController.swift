@@ -157,6 +157,10 @@ final class HistoryWindowController: NSObject, NSSearchFieldDelegate {
         } else {
             // Gespeicherte App-Meldung in der aktuellen Sprache (auch alte Einträge); fremde Fehlertexte bleiben unverändert.
             body = NSTextField(wrappingLabelWithString: L10n.f("⚠️ Nicht transkribiert: %@", entry.note.map { L10n.display($0) } ?? L10n.t("unbekannter Fehler")))
+            if !entry.text.isEmpty {
+                body.stringValue += "\n" + L10n.t("Unvollständiger Text") + "\n" + entry.text
+                body.isSelectable = true
+            }
             body.textColor = .systemOrange
         }
         body.font = .systemFont(ofSize: 13)

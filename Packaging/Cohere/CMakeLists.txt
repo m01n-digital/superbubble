@@ -1,0 +1,8 @@
+cmake_minimum_required(VERSION 3.21)
+project(SuperbubbleCohere LANGUAGES C CXX)
+add_subdirectory("${SOURCES}/transcribe.cpp" transcribe EXCLUDE_FROM_ALL)
+add_executable(cohere-server server.cpp)
+target_compile_features(cohere-server PRIVATE cxx_std_17)
+target_include_directories(cohere-server PRIVATE "${SOURCES}/whisper.cpp/examples")
+target_link_libraries(cohere-server PRIVATE transcribe)
+target_include_directories(transcribe PUBLIC "${SOURCES}/transcribe.cpp/include" PRIVATE "${SOURCES}/transcribe.cpp/src")

@@ -74,12 +74,13 @@ let want: [(M, String, Int64, String, Int64)] = [
     (.small, "ggml-small.bin", 487_601_967, "1be3a9b2063867b937e64e2ec7483364a79917e157fa98c5d94b5c1fffea987b", 700_000_000),
     (.largeV3TurboQ5, "ggml-large-v3-turbo-q5_0.bin", 574_041_195, "394221709cd5ad1f40c46e6031ca61bce88931e6e088c188294c6d5a55ffa7e2", 850_000_000),
     (.largeV3Turbo, "ggml-large-v3-turbo.bin", 1_624_555_275, "1fc70f774d38eb169993ac391eea357ef47c88757ef72ee5943879b7e8e2bc69", 2_000_000_000),
-    (.largeV3, "ggml-large-v3.bin", 3_095_033_483, "64d182b440b98d5203c4f9bd541544d84c605196c4f7b845dfa11fb23594d1e2", 3_500_000_000)]
-check("Katalog: genau 4 Modelle in Reihenfolge klein -> groß", M.allCases == want.map { $0.0 })
+    (.largeV3, "ggml-large-v3.bin", 3_095_033_483, "64d182b440b98d5203c4f9bd541544d84c605196c4f7b845dfa11fb23594d1e2", 3_500_000_000),
+    (.cohere, "cohere-transcribe-2.0-Q8_0.gguf", 2_352_361_856, "5541edf296d1c2eac72aa299d653ad750dc1161c8986e1a3df560c3f1507d9ca", 2_800_000_000)]
+check("Katalog: vier Whisper-Modelle und Cohere", M.allCases == want.map { $0.0 })
 for (m, file, size, sha, free) in want {
     check("Katalog \(m.rawValue): Datei, Größe, SHA-256, freier Speicher, gepinnter Commit",
           m.fileName == file && m.expectedSize == size && m.expectedSHA256 == sha && m.requiredFreeBytes == free && free > size
-          && m.downloadURL.absoluteString == "https://huggingface.co/ggerganov/whisper.cpp/resolve/\(pin)/\(file)",
+          && m.downloadURL.absoluteString == (m == .cohere ? "https://huggingface.co/handy-computer/cohere-transcribe-2.0-gguf/resolve/c5ee570b152bafdede71a08da15a10526d889209/\(file)" : "https://huggingface.co/ggerganov/whisper.cpp/resolve/\(pin)/\(file)"),
           "\(m.sizeLabel), \(m.downloadURL.absoluteString)")
 }
 check("Gespeicherte Rohwerte der bisherigen Modelle unverändert", M(rawValue: "largeV3Turbo") == .largeV3Turbo && M(rawValue: "largeV3") == .largeV3)

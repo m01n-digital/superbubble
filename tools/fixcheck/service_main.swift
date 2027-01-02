@@ -90,7 +90,7 @@ func secondPass() {
     hint = "Diktierfunktion"
     var passes: [(contextFree: Bool, hadFirstPass: Bool)] = []
     // E: erster Lauf gilt als Schleife, der Zweitlauf gilt
-    svc.loopGuard = { _, _, contextFree, firstPass in passes.append((contextFree, firstPass != nil)); return contextFree ? nil : "Prüf-Wächter" }
+    svc.loopGuard = { _, _, contextFree, firstPass, _ in passes.append((contextFree, firstPass != nil)); return contextFree ? nil : "Prüf-Wächter" }
     var countE = 0
     svc.transcribe(wavURL: kurz, audioSeconds: 5) { r in
         countE += 1
@@ -102,7 +102,7 @@ func secondPass() {
         // F: Abbruch, während der Zweitlauf an der echten Engine rechnet
         passes.removeAll()
         var countF = 0, resultF: Result<String, WhisperService.WhisperError>?
-        svc.loopGuard = { _, _, contextFree, firstPass in
+        svc.loopGuard = { _, _, contextFree, firstPass, _ in
             passes.append((contextFree, firstPass != nil))
             if !contextFree {
                 after(0.25) {
@@ -125,7 +125,7 @@ func secondPass() {
 func doubleLoop() {
     // G: beide Läufe gelten als Schleife -> eigener Fehlerfall, kein Text, genau zwei Läufe
     var passes: [Bool] = []
-    svc.loopGuard = { _, _, contextFree, _ in passes.append(contextFree); return "Prüf-Wächter" }
+    svc.loopGuard = { _, _, contextFree, _, _ in passes.append(contextFree); return "Prüf-Wächter" }
     var countG = 0
     svc.transcribe(wavURL: kurz, audioSeconds: 5) { r in
         countG += 1
@@ -133,7 +133,7 @@ func doubleLoop() {
         var loop = false; if case .failure(let e) = r { loop = e.repetitionLoop && !e.cancelled }
         check("G: Schleife in beiden Läufen: Fehler repetitionLoop statt Text, genau zwei Läufe, ein Rückruf", loop && countG == 1 && passes == [false, true], "\(passes)")
         // H: echter Wächter, normaler Auftrag danach
-        svc.loopGuard = { TranscriptGuard.verdict(text: $0, units: $1, contextFree: $2, firstPass: $3)?.summary }
+        svc.loopGuard = { TranscriptGuard.verdict(text: $0, units: $1, contextFree: $2, firstPass: $3, cohere: $4)?.summary }
         var countH = 0
         svc.transcribe(wavURL: kurz, audioSeconds: 5) { r in
             countH += 1

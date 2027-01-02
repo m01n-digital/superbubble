@@ -649,11 +649,16 @@ final class OnboardingWindowController: NSObject, NSWindowDelegate {
         progressRow.spacing = 10
         progress.widthAnchor.constraint(greaterThanOrEqualToConstant: 220).isActive = true
         let card = stepCard(symbol: "waveform", color: .systemBlue, title: L10n.t("Sprachmodell laden"),
-                            text: L10n.t("Superbubble erkennt Sprache mit einem Whisper-Modell direkt auf diesem Mac. Es wird einmalig von huggingface.co geladen und per SHA-256 geprüft."),
+                            text: L10n.t("Die Spracherkennung läuft auf diesem Mac. Superbubble lädt das gewählte Modell von huggingface.co und prüft die SHA-256-Prüfsumme."),
                             extra: [modelLine, desc, status, progressRow])
         let load = primaryButton(L10n.t("Empfohlenes Modell laden")) { [weak self] in self?.loadRecommendedModel() }
         let other = secondaryButton(L10n.t("Anderes Modell wählen …")) { [weak self] in self?.chooseOtherModel() }
-        let actions = NSStackView.horizontal([load, other], spacing: 10)
+        let cohere = secondaryButton("") { [weak self] in
+            guard let self, self.guardUnlocked() else { return }
+            self.send(self.models.isInstalled(.cohere) ? .selectModel(.cohere) : .downloadModel(.cohere))
+            self.refresh()
+        }
+        let actions = NSStackView.vertical([NSStackView.horizontal([load, other], spacing: 10), cohere], spacing: 8)
         let problem = WrappingLabel("", size: 11.5, color: .systemOrange)
         let view = body([card, actions, problem])
 
@@ -663,6 +668,16 @@ final class OnboardingWindowController: NSObject, NSWindowDelegate {
             progressRow.isHidden = true
             load.title = L10n.t("Empfohlenes Modell laden")
             let busy = m.isDownloading || m.state == .verifying
+            cohere.title = m.isInstalled(.cohere) ? L10n.t("Cohere Transcribe 2 auswählen")
+                : L10n.f("%@ laden (%@) …", ModelStore.WhisperModel.cohere.displayName, ModelStore.WhisperModel.cohere.sizeLabel)
+            cohere.isEnabled = (!self.locked || self.snapshotMode) && !busy
+            cohere.isHidden = self.hasModel()
+            let shown = self.hasModel() || busy ? m.selectedModel : rec
+            name.stringValue = shown.displayName
+            size.stringValue = shown.sizeLabel
+            badge.isHidden = shown != rec
+            desc.stringValue = shown.shortDescription.prefix(1).uppercased() + shown.shortDescription.dropFirst() + ". "
+                + L10n.f("Dieser Mac hat %.0f GB Arbeitsspeicher", gb) + "."
             if self.hasModel() {
                 self.setStatus(statusIcon, statusLabel, symbol: "checkmark.circle.fill", color: .systemGreen, text: L10n.t("Geladen und geprüft"))
                 load.isHidden = true

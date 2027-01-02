@@ -6,14 +6,15 @@ import CryptoKit
 /// Erst nach bestandener Prüfung wird die Datei auf den Zielnamen umbenannt; die Engine startet nie mit einer ungeprüften Datei.
 /// Werte laut Release-Schnittstelle des Packaging (bubblehead-release-contract.md, Stand 17.11.2026).
 final class ModelStore: NSObject, URLSessionDownloadDelegate {
-    /// Die vier offiziellen mehrsprachigen Whisper-Modelle, alle aus demselben gepinnten Commit von ggerganov/whisper.cpp
-    /// (Größe und SHA-256 laut HuggingFace-LFS, 24.11.2026 geprüft). Reihenfolge = Anzeige-Reihenfolge (klein -> groß).
+    /// Vier Whisper-Modelle aus ggerganov/whisper.cpp und Cohere Transcribe 2 aus
+    /// handy-computer/cohere-transcribe-2.0-gguf. Beide Quellen sind auf feste Revisionen gesetzt.
     /// Die Rohwerte `largeV3Turbo`/`largeV3` sind die bisher gespeicherten Werte und dürfen sich nicht ändern.
     enum WhisperModel: String, CaseIterable {
         case small
         case largeV3TurboQ5
         case largeV3Turbo
         case largeV3
+        case cohere
 
         static let pinnedCommit = "5359861c739e955e79d9a303bcbc70fb988958b1"
 
@@ -23,6 +24,7 @@ final class ModelStore: NSObject, URLSessionDownloadDelegate {
             case .largeV3TurboQ5: return "ggml-large-v3-turbo-q5_0.bin"
             case .largeV3Turbo: return "ggml-large-v3-turbo.bin"
             case .largeV3: return "ggml-large-v3.bin"
+            case .cohere: return "cohere-transcribe-2.0-Q8_0.gguf"
             }
         }
 
@@ -32,6 +34,7 @@ final class ModelStore: NSObject, URLSessionDownloadDelegate {
             case .largeV3TurboQ5: return L10n.t("Whisper Large v3 Turbo (kompakt, Q5)")
             case .largeV3Turbo: return "Whisper Large v3 Turbo"
             case .largeV3: return "Whisper Large v3"
+            case .cohere: return "Cohere Transcribe 2"
             }
         }
 
@@ -41,7 +44,8 @@ final class ModelStore: NSObject, URLSessionDownloadDelegate {
             case .small: return L10n.t("klein und flott, merklich ungenauer, nur für sehr knappen Speicher")
             case .largeV3TurboQ5: return L10n.t("komprimiertes Turbo-Modell: fast so genau wie Turbo bei einem Drittel der Größe")
             case .largeV3Turbo: return L10n.t("schnell und genau, guter Standard")
-            case .largeV3: return L10n.t("am genauesten, braucht mehr Speicher und Rechenzeit")
+            case .largeV3: return L10n.t("braucht mehr Speicher und Rechenzeit als Turbo")
+            case .cohere: return L10n.t("wörtliches Diktat mit Füllwörtern, ohne Wortliste")
             }
         }
 
@@ -52,16 +56,18 @@ final class ModelStore: NSObject, URLSessionDownloadDelegate {
             case .largeV3TurboQ5: return L10n.t("empfohlen unter 12 GB RAM (z. B. 8-GB-Mac)")
             case .largeV3Turbo: return L10n.t("empfohlen ab 12 GB RAM (z. B. 16/18 GB)")
             case .largeV3: return L10n.t("empfohlen ab 24 GB RAM")
+            case .cohere: return L10n.t("bisher nur auf einem Mac mit 64 GB RAM getestet")
             }
         }
 
-        /// Kurzer Zusatz im Menü (wie bisher „schnell“/„genauer“).
+        /// Kurzer Zusatz im Menü (wie bisher „schnell“/„mehr Speicher“).
         private var tag: String {
             switch self {
             case .small: return L10n.t("klein")
             case .largeV3TurboQ5: return L10n.t("sparsam")
             case .largeV3Turbo: return L10n.t("schnell")
-            case .largeV3: return L10n.t("genauer")
+            case .largeV3: return L10n.t("mehr Speicher")
+            case .cohere: return L10n.t("wörtlich")
             }
         }
 
@@ -80,11 +86,13 @@ final class ModelStore: NSObject, URLSessionDownloadDelegate {
             case .largeV3TurboQ5: return "574 MB"
             case .largeV3Turbo: return L10n.f("%.2f GB", 1.62)   // Dezimalzeichen der Anzeigesprache (1,62 / 1.62)
             case .largeV3: return L10n.f("%.2f GB", 3.10)
+            case .cohere: return L10n.f("%.2f GB", 2.35)
             }
         }
 
         var downloadURL: URL {
-            URL(string: "https://huggingface.co/ggerganov/whisper.cpp/resolve/\(WhisperModel.pinnedCommit)/\(fileName)")!
+            if self == .cohere { return URL(string: "https://huggingface.co/handy-computer/cohere-transcribe-2.0-gguf/resolve/c5ee570b152bafdede71a08da15a10526d889209/\(fileName)")! }
+            return URL(string: "https://huggingface.co/ggerganov/whisper.cpp/resolve/\(WhisperModel.pinnedCommit)/\(fileName)")!
         }
 
         var expectedSize: Int64 {
@@ -93,6 +101,7 @@ final class ModelStore: NSObject, URLSessionDownloadDelegate {
             case .largeV3TurboQ5: return 574_041_195
             case .largeV3Turbo: return 1_624_555_275
             case .largeV3: return 3_095_033_483
+            case .cohere: return 2_352_361_856
             }
         }
 
@@ -102,6 +111,7 @@ final class ModelStore: NSObject, URLSessionDownloadDelegate {
             case .largeV3TurboQ5: return "394221709cd5ad1f40c46e6031ca61bce88931e6e088c188294c6d5a55ffa7e2"
             case .largeV3Turbo: return "1fc70f774d38eb169993ac391eea357ef47c88757ef72ee5943879b7e8e2bc69"
             case .largeV3: return "64d182b440b98d5203c4f9bd541544d84c605196c4f7b845dfa11fb23594d1e2"
+            case .cohere: return "5541edf296d1c2eac72aa299d653ad750dc1161c8986e1a3df560c3f1507d9ca"
             }
         }
 
@@ -111,6 +121,7 @@ final class ModelStore: NSObject, URLSessionDownloadDelegate {
             case .largeV3TurboQ5: return 850_000_000
             case .largeV3Turbo: return 2_000_000_000
             case .largeV3: return 3_500_000_000
+            case .cohere: return 2_800_000_000
             }
         }
     }
@@ -123,9 +134,9 @@ final class ModelStore: NSObject, URLSessionDownloadDelegate {
         return .largeV3
     }
 
-    /// Bestes Modell aus einer Menge installierter Modelle (genauestes zuerst), nil = keins.
+    /// Bestes Modell aus einer Menge installierter Modelle (Whisper zuerst), nil = keins.
     static func bestInstalled(_ installed: Set<WhisperModel>) -> WhisperModel? {
-        [WhisperModel.largeV3, .largeV3Turbo, .largeV3TurboQ5, .small].first { installed.contains($0) }
+        [WhisperModel.largeV3, .largeV3Turbo, .largeV3TurboQ5, .small, .cohere].first { installed.contains($0) }
     }
 
     /// Erstwahl: 1. ausdrücklich übergeben, 2. gespeichert, 3. bestes bereits installiertes (bestehende Nutzer ohne

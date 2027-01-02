@@ -44,7 +44,7 @@ func waitReady(_ then: @escaping () -> Void, _ tries: Int = 0) {
 func doubleLoop(_ then: @escaping () -> Void) {
     hint = "Diktierfunktion"
     var passes: [Bool] = []
-    whisper.loopGuard = { _, _, contextFree, _ in passes.append(contextFree); return "Prüf-Wächter" }
+    whisper.loopGuard = { _, _, contextFree, _, _ in passes.append(contextFree); return "Prüf-Wächter" }
     var outcomes: [DictationController.Outcome] = []
     ctrl.onOutcome = { outcomes.append($0) }
     ctrl.transcribeFile(source)

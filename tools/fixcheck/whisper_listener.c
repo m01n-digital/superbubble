@@ -4,7 +4,7 @@
 // Die n-te Anfrage (n ab 1) wird ohne die Audiodaten als <Ordner>/request-<n>.txt abgelegt, dann antwortet er mit
 //   <Ordner>/reply-<n>.delay   optional: Wartezeit in Millisekunden vor der Antwort
 //   <Ordner>/reply-<n>.stderr  optional: Zeilen für stderr (VAD-Zuordnung der Engine); {FILE} = Dateiname der Anfrage
-//   <Ordner>/reply-<n>.json    Antwort mit HTTP 200; fehlt die Datei, HTTP 500
+//   <Ordner>/reply-<n>.json    Antwort mit HTTP 200, alternativ .partial mit HTTP 422, sonst HTTP 500
 #include <arpa/inet.h>
 #include <errno.h>
 #include <signal.h>
@@ -85,8 +85,10 @@ static void inference(int fd, const char *dir, int n, char *request, size_t leng
         free(trace);
     }
     char *reply = slurp(dir, n, "json", &size);
+    const char *status = reply ? "200 OK" : "422 Unprocessable Entity";
+    if (!reply) reply = slurp(dir, n, "partial", &size);
     if (reply) {
-        dprintf(fd, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: %zu\r\nConnection: close\r\n\r\n", size);
+        dprintf(fd, "HTTP/1.1 %s\r\nContent-Type: application/json\r\nContent-Length: %zu\r\nConnection: close\r\n\r\n", status, size);
         for (size_t sent = 0; sent < size; ) {
             ssize_t count = write(fd, reply + sent, size - sent);
             if (count <= 0) break;
@@ -186,7 +188,10 @@ int main(int argc, char **argv) {
             } else {
                 char body[32];
                 int size = snprintf(body, sizeof(body), "%d", getpid());
-                dprintf(fd, "HTTP/1.1 200 OK\r\nContent-Length: %d\r\nConnection: close\r\n\r\n%s", size, body);
+                dprintf(fd, "HTTP/1.1 200 OK\r\nContent-Length: %d\r\n", size);
+                const char *session = getenv("SUPERBUBBLE_SESSION");
+                if (session) dprintf(fd, "X-Superbubble-Session: %s\r\n", session);
+                dprintf(fd, "Connection: close\r\n\r\n%s", body);
             }
         }
         free(request);

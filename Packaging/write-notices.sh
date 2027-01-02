@@ -2,7 +2,7 @@
 # Schreibt die Drittanbieter-Hinweise für ein App-Bundle MIT eingebetteter Sprach-Engine (whisper-server).
 # Wird von build.sh (Eigenbau mit SUPERBUBBLE_ENGINE) und Packaging/build-release.sh benutzt, damit beide Wege
 # dieselben Hinweise und Lizenztexte ins Bundle legen.
-# Aufruf: write-notices.sh <ausgabedatei> <engine-manifest.txt>
+# Aufruf: write-notices.sh <ausgabedatei> <engine-manifest.txt> [transcribe.cpp]
 #   engine-manifest.txt ist die Datei, die Packaging/build-engine.sh neben whisper-server schreibt. Ihre erste Zeile muss
 #   den gepinnten whisper.cpp-Stand nennen; nur für genau diesen Stand sind die Angaben unten geprüft.
 set -euo pipefail
@@ -14,7 +14,7 @@ WHISPER_COMMIT="d1be6fde11ac6e0407606b4e42fe72d34add8037"
 
 OUT="${1:-}"
 MANIFEST="${2:-}"
-[[ -n "$OUT" && -n "$MANIFEST" ]] || { echo "Aufruf: write-notices.sh <ausgabedatei> <engine-manifest.txt>" >&2; exit 2; }
+[[ -n "$OUT" && -n "$MANIFEST" ]] || { echo "Aufruf: write-notices.sh <ausgabedatei> <engine-manifest.txt> [transcribe.cpp]" >&2; exit 2; }
 [[ -f "$MANIFEST" ]] || { echo "FEHLER: Engine-Manifest '$MANIFEST' fehlt (wird von Packaging/build-engine.sh geschrieben)." >&2; exit 2; }
 if [[ "$(head -1 "$MANIFEST")" != "whisper.cpp $WHISPER_TAG $WHISPER_COMMIT" ]]; then
   echo "FEHLER: Engine-Manifest nennt '$(head -1 "$MANIFEST")', erwartet 'whisper.cpp $WHISPER_TAG $WHISPER_COMMIT'." >&2
@@ -59,3 +59,24 @@ done
     cat "$LIC/$f-LICENSE.txt"
   done
 } > "$OUT"
+
+# Cohere: Lizenztexte direkt aus der geprüften Quelle.
+if [[ -n "${3:-}" ]]; then
+  src="$3"
+  pin=ca0b6865da8b0e49237cb9d710c37000b814a95c
+  [[ "$(git -C "$src" rev-parse HEAD)" == "$pin" && -z "$(git -C "$src" status --porcelain)" ]] || exit 3
+  {
+    echo
+    echo "cohere-server: https://github.com/handy-computer/transcribe.cpp ($pin)"
+    echo "MIT: transcribe.cpp, ggml, Silero VAD, miniz. cpp-httplib und nlohmann/json wie oben."
+    for f in LICENSE ggml/LICENSE src/third_party/silero_vad/LICENSE src/third_party/miniz/LICENSE; do
+      echo; echo "transcribe.cpp/$f"; cat "$src/$f"
+    done
+    echo
+    echo "Cohere Transcribe 2 (Cohere Labs), Apache-2.0. Separater Download, nicht im App-Bundle."
+    echo "https://huggingface.co/CohereLabs/cohere-transcribe-2.0"
+    echo "GGUF-Konvertierung und Q8_0-Quantisierung von handy-computer:"
+    echo "https://huggingface.co/handy-computer/cohere-transcribe-2.0-gguf/tree/c5ee570b152bafdede71a08da15a10526d889209"
+    cat "$src/scripts/lib/phonon-LICENSE-Apache-2.0.txt"
+  } >> "$OUT"
+fi

@@ -59,6 +59,11 @@ if [[ ! -x "$ENGINE" ]] || ! grep -q d1be6fde11ac6e0407606b4e42fe72d34add8037 "$
 fi
 ENGINE_SHA="$(shasum -a 256 "$ENGINE" | awk '{print $1}')"
 
+# Cohere verwendet die geprüften Whisper-Header und das lokale CMake.
+PKG_WORK_DIR="$WORK" bash "$PKG_DIR/build-cohere.sh"
+COHERE="$WORK/engine/cohere-server"
+COHERE_SHA="$(shasum -a 256 "$COHERE" | awk '{print $1}')"
+
 # 2. Snapshot der Native-Quellen (read-only Kopie), Hashes vorher
 SNAP="$RUN/source-snapshot"
 mkdir -p "$SNAP"
@@ -85,15 +90,16 @@ mkdir -p "$CAND"
 ditto "$BUILT" "$APP"
 cp "$ENGINE" "$APP/Contents/MacOS/whisper-server"
 chmod 755 "$APP/Contents/MacOS/whisper-server"
+install -m 755 "$COHERE" "$APP/Contents/MacOS/cohere-server"
 NOTICES="$APP/Contents/Resources/THIRD-PARTY-NOTICES.txt"
-bash "$PKG_DIR/write-notices.sh" "$NOTICES" "$WORK/engine/engine-manifest.txt"
+bash "$PKG_DIR/write-notices.sh" "$NOTICES" "$WORK/engine/engine-manifest.txt" "$WORK/src/transcribe.cpp"
 
 # 5. Datenschutz-/Pfadprüfung des ausgelieferten Inhalts
 PRIVATE_RE='/Users/[^/ ]+/|/opt/homebrew|Application Support/Bubblehead/'
 [[ -n "${PKG_PRIVATE_RE:-}" ]] && PRIVATE_RE="$PRIVATE_RE|$PKG_PRIVATE_RE"
 LPROJ_STRINGS=("$APP"/Contents/Resources/*.lproj/*.strings)
 [[ -f "${LPROJ_STRINGS[0]}" ]] || block "keine .lproj/*.strings im Bundle (Lokalisierung fehlt)"
-for f in "$APP/Contents/MacOS/$EXE" "$APP/Contents/MacOS/whisper-server" "$APP/Contents/Info.plist" "$APP/Contents/Resources/Shaders.metal" "${LPROJ_STRINGS[@]}"; do
+for f in "$APP/Contents/MacOS/$EXE" "$APP/Contents/MacOS/whisper-server" "$APP/Contents/MacOS/cohere-server" "$APP/Contents/Info.plist" "$APP/Contents/Resources/Shaders.metal" "${LPROJ_STRINGS[@]}"; do
   HITS="$(strings -a "$f" | grep -E "$PRIVATE_RE" | sort -u || true)"
   if [[ -n "$HITS" ]]; then
     block "$(basename "$f") enthält private Namen/Entwicklerpfade: $(echo "$HITS" | tr '\n' ' ' | cut -c1-300)"
@@ -111,6 +117,8 @@ fi
 # 6. Signieren: innen nach außen, Hardened Runtime, Zeitstempel, kein --deep
 codesign --force --options runtime --timestamp --sign "$SIGN_ID" \
   --identifier "$BUNDLE_ID.whisper-server" "$APP/Contents/MacOS/whisper-server"
+codesign --force --options runtime --timestamp --sign "$SIGN_ID" \
+  --identifier "$BUNDLE_ID.cohere-server" "$APP/Contents/MacOS/cohere-server"
 codesign --force --options runtime --timestamp --sign "$SIGN_ID" \
   --entitlements "$PKG_DIR/Superbubble.entitlements" "$APP"
 codesign --verify --deep --strict --verbose=2 "$APP"
@@ -246,9 +254,10 @@ DMG_SHA="$(shasum -a 256 "$DIST/$NAME.dmg" | awk '{print $1}')"
   echo "groesse      $(stat -f %z "$DIST/$NAME.dmg")"
   echo "gebaut       $(date '+%Y-%m-%d %H:%M:%S %z')"
   echo "quellen      snapshot $SNAP_ID, nach dem Build geaendert: $SRC_CHANGED"
+  echo "cohere       $COHERE_SHA  ($(head -1 "$WORK/engine/cohere-manifest.txt"))"
   echo "engine       $ENGINE_SHA  ($(head -1 "$WORK/engine/engine-manifest.txt"))"
   echo "ziel         arm64, LSMinimumSystemVersion $(/usr/libexec/PlistBuddy -c 'Print :LSMinimumSystemVersion' "$APP/Contents/Info.plist")"
-  for b in "$APP/Contents/MacOS/$EXE" "$APP/Contents/MacOS/whisper-server"; do
+  for b in "$APP/Contents/MacOS/$EXE" "$APP/Contents/MacOS/whisper-server" "$APP/Contents/MacOS/cohere-server"; do
     echo "minos        $(basename "$b"): $(xcrun vtool -show-build "$b" | awk '/minos/{print $2}') $(lipo -archs "$b")"
   done
   echo "notarisiert  $([[ "${PKG_NO_NOTARIZE:-0}" == "1" ]] && echo nein || echo 'ja (App + DMG geheftet)')"

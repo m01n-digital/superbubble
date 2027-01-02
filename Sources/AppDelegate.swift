@@ -296,10 +296,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, Settin
         history = HistoryStore(supportDir: support, readOnly: options.windowTest || options.grafikTest, containmentRoot: LabIdentity.supportDirOverride)
         let dictionary = DictionaryStore(supportDir: support, containmentRoot: LabIdentity.supportDirOverride)
         self.dictionary = dictionary
-        whisper = WhisperService(modelPathProvider: { models.usablePath }, engineOverride: options.enginePath, promptProvider: { dictionary.currentPrompt() })
+        whisper = WhisperService(modelPathProvider: { models.usablePath }, engineOverride: options.enginePath, port: options.isTestRun ? 19346 : WhisperService.port, promptProvider: { dictionary.currentPrompt() })
+        whisper.usesCohere = { models.selectedModel == .cohere && !models.usesDevOverride }
         // Schleifen-Wächter: erkennt Wiederholungsschleifen der Engine, löst den Zweitlauf ohne Fenster-Kontext aus und
         // verhindert, dass Schleifen-Text ausgeliefert wird. Ins Protokoll geht nur der Kurzbefund ohne Diktatinhalt.
-        whisper.loopGuard = { TranscriptGuard.verdict(text: $0, units: $1, contextFree: $2, firstPass: $3)?.summary }
+        whisper.loopGuard = { TranscriptGuard.verdict(text: $0, units: $1, contextFree: $2, firstPass: $3, cohere: $4)?.summary }
         let pb = TestRunIsolation.pasteboard(testRun: options.isTestRun)
         pasteboard = pb
         dictation = DictationController(whisper: whisper, models: models, history: history, textTransform: { dictionary.apply(to: $0) },
@@ -972,6 +973,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, Settin
         menuActions.toggleDictation = { [weak self] in self?.toggleRecordingFromMenu() }
         menuActions.cancelDictation = { [weak self] in self?.cancelFromMenu() }
         menuActions.openHistory = { [weak self] in self?.openHistory() }
+        menuActions.chooseModel = { [weak self] model in
+            guard let self, !self.settingsLocked else { return }
+            if self.models.isInstalled(model) { self.selectModel(model) }
+            else { self.downloadModel(model); self.openSettingsFromOnboarding(.model) }
+        }
         menuActions.openSettings = { [weak self] in self?.openSettings() }
         menuActions.checkForUpdates = { [weak self] in self?.menuCheckForUpdates() }
         menuActions.openOnboarding = { [weak self] in self?.openOnboarding() }
@@ -1076,6 +1082,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, Settin
         st.hasLastDictation = dictation.lastDictation != nil
         if let notice = microphoneNotice { st.notices.append(notice) }
         st.hotkeyLine = hotkeyMenuLine
+        st.selectedModel = models.selectedModel
+        st.installedModels = models.installedModels
+        st.canChooseModel = !settingsLocked && !models.isDownloading && models.state != .verifying && !models.usesDevOverride
         st.needsSetup = needsSetup
         st.setupStepsOpen = onboardingStepsOpen
         if let m = updates.phase.manifest, !isIncompatibleUpdate { st.updateVersion = m.version }
@@ -1683,7 +1692,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, Settin
             "dictionaryHasPrompt": !dictionary.currentPrompt().isEmpty,
             "engineAvailable": whisper.enginePath != nil,
             "whisperState": whisper.state.label,
-            "whisperPort": WhisperService.port,
+            "whisperPort": whisper.port,
             "whisperThreads": WhisperService.threadCount,
             "whisperOwnProcessRunning": whisper.isProcessRunning,
             "historyEntries": history.entries.count,

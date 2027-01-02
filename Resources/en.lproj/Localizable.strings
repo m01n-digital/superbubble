@@ -26,7 +26,7 @@
 "Alle löschen …" = "Delete All…";
 "Alles auswählen" = "Select All";
 "Allgemein" = "General";
-"am genauesten, braucht mehr Speicher und Rechenzeit" = "most accurate, needs more memory and processing time";
+"braucht mehr Speicher und Rechenzeit als Turbo" = "uses more memory and processing time than Turbo";
 "Anmeldeobjekte öffnen …" = "Open Login Items…";
 "App" = "App";
 "App-Infos, Sprach-Engine und Datenordner." = "App info, speech engine and data folder.";
@@ -95,7 +95,7 @@
 "Die History-Datei war nicht lesbar" = "The history file couldn’t be read";
 "Die History-Datei war nicht lesbar und wurde als %@ beiseitegelegt" = "The history file couldn’t be read and was set aside as %@";
 "Die Prüfsumme der geladenen Datei stimmt nicht. Datei verworfen." = "The checksum of the downloaded file doesn’t match. File discarded.";
-"Die Sprach-Engine (whisper-server) fehlt in diesem Entwicklungsbuild. Diktieren geht erst mit dem Release-Paket." = "The speech engine (whisper-server) is missing from this development build. Dictation works with the release package.";
+"Die Sprach-Engine fehlt in diesem Entwicklungsbuild. Diktieren geht erst mit dem Release-Paket." = "The speech engine is missing from this development build. Dictation works with the release package.";
 "Die Sprach-Engine antwortet mit HTTP %d" = "The speech engine responded with HTTP %d";
 "Die Sprach-Engine fehlt in dieser App" = "The speech engine is missing from this app";
 "Die Sprach-Engine fehlt in dieser App (whisper-server nicht im App-Bundle)" = "The speech engine is missing from this app (whisper-server not in the app bundle)";
@@ -119,7 +119,7 @@
 "Download fehlgeschlagen: %@" = "Download failed: %@";
 "Download ohne Datei beendet" = "Download finished without a file";
 "Dunkelmodus" = "Dark Mode";
-"Eigene Begriffe (Whisper-Hinweis)" = "Your Own Terms (Whisper Hint)";
+"Eigene Begriffe" = "Your Own Terms";
 "Eigene Begriffe und feste Ersetzungen für bessere Ergebnisse." = "Your own terms and fixed replacements for better results.";
 "Ein Diktat läuft" = "A dictation is in progress";
 "Ein Download bzw. eine Prüfung läuft" = "A download or verification is in progress";
@@ -163,7 +163,7 @@
 "Gel-Farbe" = "Gel Color";
 "Geladen" = "Downloaded";
 "Gemerkter Bildschirm (nicht angeschlossen)" = "Remembered Display (Not Connected)";
-"genauer" = "more accurate";
+"mehr Speicher" = "more memory";
 "Gerade nicht möglich: %@" = "Not possible right now: %@";
 "Gespeichert" = "Saved";
 "Gesperrt, solange ein Diktat läuft." = "Locked while a dictation is in progress.";
@@ -586,3 +586,15 @@
 "Mikrofon getrennt. Die Aufnahme wurde beendet." = "Microphone disconnected. Recording stopped.";
 "Mikrofon getrennt. Bereits Gesprochenes wird eingefügt." = "Microphone disconnected. What you already said is being inserted.";
 "Anderes Mikrofon aktiv: „%@“ ist nicht verfügbar." = "Using another microphone: “%@” is not available.";
+"wörtliches Diktat mit Füllwörtern, ohne Wortliste" = "verbatim dictation including filler words, without a word list";
+"bisher nur auf einem Mac mit 64 GB RAM getestet" = "tested only on a Mac with 64 GB of RAM so far";
+"wörtlich" = "verbatim";
+"Bitte wähle für Türkisch oder Ukrainisch ein Whisper-Modell." = "Please choose a Whisper model for Turkish or Ukrainian.";
+"%@ laden (%@) …" = "Download %@ (%@)…";
+"Die Spracherkennung läuft auf diesem Mac. Superbubble lädt das gewählte Modell von huggingface.co und prüft die SHA-256-Prüfsumme." = "Speech recognition runs on this Mac. Superbubble downloads the selected model from huggingface.co and verifies its SHA-256 checksum.";
+"Cohere Transcribe 2 auswählen" = "Select Cohere Transcribe 2";
+"Alle Modelle erkennen Sprache direkt auf diesem Mac." = "All models recognize speech locally on this Mac.";
+"Bei „Automatisch erkennen“ bestimmt Cohere die Sprache selbst. Für Türkisch und Ukrainisch brauchst du Whisper." = "With automatic detection, Cohere identifies the language. Use Whisper for Turkish and Ukrainian.";
+"Cohere nutzt die Wortliste nicht. Feste Ersetzungen gelten weiterhin." = "Cohere ignores the word list. Your replacement rules still apply.";
+"Cohere konnte einen Abschnitt nicht vollständig erkennen. Wähle Whisper und versuche es erneut" = "Cohere could not fully transcribe a passage. Select Whisper and try again";
+"Unvollständiger Text" = "Partial transcript";
